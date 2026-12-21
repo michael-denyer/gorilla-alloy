@@ -15,8 +15,7 @@
   <a href="#benchmarks"><strong>Benchmarks</strong></a> &nbsp;·&nbsp;
   <a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
   <a href="#openai-compatible-http-server"><strong>HTTP server</strong></a> &nbsp;·&nbsp;
-  <a href="#how-correctness-is-verified"><strong>Verification</strong></a> &nbsp;·&nbsp;
-  <a href="#links--branding"><strong>Links</strong></a>
+  <a href="#how-correctness-is-verified"><strong>Verification</strong></a>
 </p>
 
 ---
@@ -225,24 +224,6 @@ Every optimization is gated against automated tests:
 - **`tools/server_test.py`** — 10/10 end-to-end checks including exact `T=0` match, SSE streaming, sampling determinism, stop sequences, multi-turn live prefix reuse (including `max_tokens` cutoffs), and clean SIGTERM shutdown.
 
 See [docs/design.md](docs/design.md) for the deep-dive architecture and [docs/results.md](docs/results.md) for the full benchmark and kernel history.
-
----
-
-## Links & Branding
-
-<p>
-  <img src="assets/github-icon.png" width="28" height="28" align="absmiddle" alt="gorilla-alloy icon">&nbsp;
-  <strong><a href="https://github.com/michael-denyer/gorilla-alloy">github.com/michael-denyer/gorilla-alloy</a></strong> &nbsp;·&nbsp;
-  <a href="https://github.com/michael-denyer/gorilla-alloy/issues">Issues</a> &nbsp;·&nbsp;
-  <a href="https://github.com/michael-denyer">Michael Denyer on GitHub</a> &nbsp;·&nbsp;
-  <a href="https://michael-denyer.github.io/">Website ↗</a>
-</p>
-
-Branding assets included in [`assets/`](assets/):
-- [`assets/github-icon.png`](assets/github-icon.png) — 512×512 PNG repository/profile icon
-- [`assets/logo.png`](assets/logo.png) — 1200×375 horizontal hero banner
-- [`assets/social-preview.png`](assets/social-preview.png) — 1280×640 GitHub Social Preview image
-- [`assets/overview.png`](assets/overview.png) — plain-English "what it does" overview graphic
 
 ## License
 
