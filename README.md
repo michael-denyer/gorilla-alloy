@@ -1,0 +1,248 @@
+<p align="center">
+  <img src="assets/logo.png" width="560" alt="gorilla-alloy — bare-metal Metal 4 inference for Apple Silicon">
+</p>
+
+<p align="center">
+  <a href="https://github.com/michael-denyer/gorilla-alloy"><img src="https://img.shields.io/badge/GitHub-gorilla--alloy-0F172A?logo=github&logoColor=white" alt="GitHub repository"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-16A34A" alt="Apache-2.0 License"></a>
+  <img src="https://img.shields.io/badge/Apple_Silicon-Metal_4-F97316?logo=apple&logoColor=white" alt="Apple Silicon Metal 4">
+  <img src="https://img.shields.io/badge/C%2B%2B20_%2F_Obj--C%2B%2B-0-runtime-deps-38BDF8" alt="C++20 / Objective-C++ zero runtime dependencies">
+  <a href="https://michael-denyer.github.io/"><img src="https://img.shields.io/badge/website-michael--denyer.github.io-475569" alt="Personal website"></a>
+</p>
+
+<p align="center">
+  <a href="#what-is-gorilla-alloy"><strong>What it is</strong></a> &nbsp;·&nbsp;
+  <a href="#how-it-works"><strong>How it works</strong></a> &nbsp;·&nbsp;
+  <a href="#benchmarks"><strong>Benchmarks</strong></a> &nbsp;·&nbsp;
+  <a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
+  <a href="#openai-compatible-http-server"><strong>HTTP server</strong></a> &nbsp;·&nbsp;
+  <a href="#how-correctness-is-verified"><strong>Verification</strong></a> &nbsp;·&nbsp;
+  <a href="#links--branding"><strong>Links</strong></a>
+</p>
+
+---
+
+## What is gorilla-alloy?
+
+**gorilla-alloy** runs the 35-billion-parameter **Qwen4-35B-A3B** language model (`oracomputing/Qwen4-35B-A3B-Ora-GGUF`, 3.5-bit GGUF) locally on your Apple Silicon Mac at **over 270 tokens per second**.
+
+It is written directly in C++20, Objective-C++, and hand-tuned **Metal 4** GPU shaders. Nothing from llama.cpp, MLX, PyTorch, or Python runs during inference — just one native binary and its compiled Metal shader library.
+
+Why use it:
+
+- **Fast local generation:** **270.3 tok/s** median on an M5 Pro (6-prompt greedy benchmark), beating Splash 1.9.0 on 6 out of 6 prompts.
+- **Near-instant warm startup:** After the first run builds a page-aligned disk cache, warm CLI startup takes **~0.59 s** (and the server is ready in **~1.25 s** with a **48.8 ms** first-request TTFT) while using **95% less anonymous RAM**.
+- **Long context without slowing down:** Dense attention up to 2,048 tokens, switching seamlessly to sparse QSA attention past 2,048 tokens for **32K+** conversations (up to `131,072` via `--max-context`).
+- **Drop-in OpenAI-compatible server:** `gorilla-alloy serve` exposes `/v1/chat/completions` (streaming SSE and non-streaming) with **multi-turn prefix reuse**, cutting follow-up prompt latency by **6.6×–19.4×**.
+- **Exact outputs, not approximations:** Target weights are never re-quantized on disk, speculative decoding matches greedy output token-for-token, and stochastic sampling preserves the exact target distribution.
+
+---
+
+## How it works
+
+### 1. The model: big brain, small active footprint
+
+![How Qwen4-35B-A3B works: 30 GDN layers and 10 attention layers, 256 Mixture-of-Experts with only 8 routed plus 1 shared expert active per token, and compact 3.5-bit weights repacked losslessly to a 12.95 GB zero-copy mmap cache](assets/diagram-model-architecture.png)
+
+Qwen4-35B-A3B has 35 billion parameters in total, but it only wakes up about **3 billion** of them for each token it writes:
+
+- **Mixture of Experts (MoE):** Every layer contains 256 small "specialist" neural networks (experts). For each token, a router picks the **8 best specialists** plus **1 always-on shared expert**. You get the knowledge of a large model at the memory cost of a small one.
+- **Mostly linear memory (GDN) instead of full attention:** 30 of the 40 layers are **Gated Delta Net (GDN)** layers that keep a compact, fixed-size `fp32` running summary instead of re-reading every past token. The other 10 layers use full attention up to 2,048 tokens and switch to **QSA sparse attention** past that point — picking only the top 512 most relevant 64-token blocks so 32K+ context stays fast.
+- **Losslessly repacked 3.5-bit weights:** The original `~15.5 GB` GGUF download is rearranged once (with zero loss of precision) into GPU-friendly tile-of-64 planes (`12.95 GB`) stored at `~/.cache/gorilla-alloy/`.
+
+---
+
+### 2. Why it generates 4+ words at once (speculative decoding)
+
+![How one decode cycle works in gorilla-alloy: a tiny 4-bit DFlash2 drafter and prompt lookup cache guess ahead in 1.4 ms, the 35B target model checks all 8 tree positions in one 16.8 ms GPU pass, and every exact match is kept for 270.3 tok/s median](assets/diagram-speculative-decoding.png)
+
+Writing one token at a time forces the GPU to re-read gigabytes of weights for every single word. **Speculative decoding** breaks that bottleneck without changing the model's answer:
+
+1. **Guess ahead (`1.4 ms`, overlapped in the background):** A tiny 4-bit **DFlash2** draft model (paired with a **prompt lookup cache** that spots repeated phrases or code from your prompt) sketches a small branching tree of up to **7 candidate next tokens** while the main model is still finishing the previous GPU pass.
+2. **Check all guesses at once (`16.8 ms`):** The 35B target model verifies **all 8 tree positions in one parallel Metal 4 forward pass** — reading the expert weights once instead of eight times.
+3. **Keep every exact match:** We walk down the branch and keep every token the 35B model agrees with, plus one bonus token it produces naturally. On real prompts that averages **3.6–4.9 tokens per cycle** — completely identical output to slow one-token-at-a-time decoding, just much faster.
+
+When you enable `temperature > 0`, **exact tree rejection sampling** preserves the exact target probability distribution across the whole tree using a deterministic `SplitMix64` RNG.
+
+---
+
+### 3. Built for Apple Silicon's GPU and unified memory
+
+![Inside gorilla-alloy on Apple Silicon Metal 4: zero-copy mmap repack cache, Metal 4 matmul2d compute shaders with chained MoE and single-dispatch GDN, and zero-dependency OpenAI HTTP/SSE server with multi-turn prefix reuse](assets/diagram-engine-architecture.png)
+
+Every layer of the engine is shaped around how Apple Silicon works:
+
+- **Zero-copy unified memory cache:** Because Apple Silicon shares RAM between CPU and GPU, the 16 KB page-aligned repack cache (`$HOME/.cache/gorilla-alloy/repack-v1-<hash>.bin`) is mapped straight into memory with `mmap` and handed directly to Metal via `newBufferWithBytesNoCopy` — no copying, **95.4% less anonymous RAM** (`13.60 -> 0.63 GiB`), and ~0.6 s warm startup.
+- **Metal 4 `matmul2d` hardware tensor ops:** Dense projections, hyper-connections, the LM head, routed + shared experts, the draft model, and chunked prefill all run directly on Metal 4 cooperative-tensor matrix units.
+- **Fewer GPU dispatches (less overhead):** Each MoE layer folds the shared expert into the routed expert kernel (`moe_m2d_chained`) and fuses the exact `BF16 -> FP32` router. Each of the 30 GDN layers runs in a single fused `fp32` dispatch (`gdn_fused_r8` / `r16`).
+- **Fast short and long prompt reading (prefill):** Prompts of 33+ tokens use chunked prefill (up to 2,048 tokens/chunk) with an aliased **345 MiB** scratch arena (`-444 MiB` vs unaliased), `Layer 39` last-token-only FFN/MoE, and small-batch `hc_down_ksplit` + exact `BF16 -> FP32` `moe_router_16x32` kernels (`rows <= 512`) so short prompts start in **~55 ms** and 2K prompts fly at **~2,700 tok/s**.
+- **Zero-dependency HTTP server with live multi-turn memory:** `gorilla-alloy serve` runs directly on POSIX sockets and keeps the live KV, GDN, and draft ring state synced across turns (including `max_tokens` cutoffs) plus a prompt snapshot fallback, cutting repeat-context TTFT by **6.6×–19.4×**.
+
+---
+
+### 4. Performance on Apple M5 Pro
+
+![gorilla-alloy performance chart on Apple M5 Pro 64 GB: wins 6/6 prompts against Splash 1.9.0 with 270.3 tok/s median decode, 55.6 ms 48-token prefill, 2,666-2,753 tok/s 2K prefill, 0.59 s warm CLI start, and 54.1 ms warm multi-turn follow-up](assets/diagram-optimization-journey.png)
+
+---
+
+## Benchmarks
+
+Measured on an **Apple M5 Pro (20 GPU cores, 64 GB unified memory, macOS SDK 27.3)** with no other GPU workloads running, comparing against **Splash 1.9.0** (plus contended ABA checks vs **Splash 1.9.1**) on the same 3.5 bpw GGUF and `incoai/Qwen4-35B-A3B-DFlash2` draft (`max_tokens=512`, greedy, thinking off, `rows=7`, `lookup-rows=15`, 4-bit draft). Full per-commit logs live in [docs/results.md](docs/results.md).
+
+### Headline Metrics
+
+| Metric | `gorilla-alloy` | Splash 1.9.0 / 1.9.1 | Notes |
+| --- | ---: | ---: | --- |
+| **Short-prompt greedy decode** (6-prompt median, cooled) | **270.3 tok/s** (253.4–274.1) | 259.2 tok/s (1.9.0) | **104.3% of Splash 1.9.0**, wins **6/6 prompts** (uncooled peak **280.3 tok/s**); vs 1.9.1 contended ABA: **+4.1–4.3%** |
+| **8-row verify + draft cycle** | **16.84 ms** step + **1.39 ms** draft | 20.60 ms/cycle (1.9.0) | **18.57 ms/cycle** total (`16.84–17.08 ms` verify GPU) |
+| **Short-prompt prefill** (`48` / `512` tok) | **55.6 ms** (min **54.3 ms**) / **214.1 ms** (**2,392 tok/s**) | ~54 ms short (1.9.1) | `prefill_hc_down_ksplit` + `prefill_moe_router_16x32` (`rows <= 512`), `>= 33` threshold |
+| **Long-context prefill** (`1K / 2K / 4K / 16K`, `c2048`) | **2,636 / 2,753 / 2,482 / 2,098 tok/s** | 3,339 (2K) / 3,167 (8K) | **4.2×–4.7×** faster than 16-row decode prefill; latest `c2048`: **2,666 tok/s** (min `758 ms` = `2,702 tok/s`) |
+| **Long-context QSA decode** (`T=8`, `2K / 32K`) | **17.46 / 17.65 ms** (~19.06 ms/cyc at 32K) | 18.78 / 19.43 ms/cyc | Sparse QSA (`p >= 2051`), 38 experts/layer |
+| **Multi-turn prefix reuse (`serve`)** | **54.1 ms** warm vs **356.2 ms** cold (**6.6×**) | — | Live `liveValid` (incl. `max_tokens` cutoffs) + `promptSnap` (`15.5×–19.4×` on 2.7K prompts) |
+| **Exact tree sampling** (`T=0.7`, `--seed 42`) | **235.1 tok/s** (214.7–247.3) | — | 4.38 tok/cyc, exact target distribution |
+| **Warm startup / ready TTFT** | **0.593 s** CLI / **1.25 s** `ready` / **48.8 ms** 1st-req TTFT | 27.1 s startup (1.9.1) | `MADV_WILLNEED`, `Speculator::warmup()`, `-95.4%` anon footprint (`13.60 -> 0.63 GiB`) |
+
+### Per-Prompt Greedy Decode (Short Prompts, Cooled Median)
+
+| Prompt | `gorilla-alloy` (tok/s) | Accepted / cycle | Splash 1.9.0 (tok/s) |
+| --- | ---: | ---: | ---: |
+| prose | **151.7** (146.6–152.4) | 1.73 | 145 |
+| code | **272.5** (267.7–288.4) | 4.11 | 257 |
+| json | **285.7** (274.8–297.0) | 4.43 | 259 |
+| edit | **364.4** (249.3–378.5) | 4.50 | 354 |
+| math | **314.0** (301.2–324.1) | 4.93 | 306 |
+| sql | **241.5** (233.8–250.5) | 3.60 | 240 |
+| **All short prompts** | **270.3** (253.4–274.1) | **3.57** (51.1% of draft rows) | **259.2** |
+
+---
+
+## Quickstart
+
+### Requirements
+
+- An Apple Silicon Mac with **Metal 4** support (tested on M5 Pro, 64 GB unified memory)
+- macOS with Xcode Command Line Tools (`clang++` with C++20, `xcrun metal -std=metal4.0`, `xcrun metallib`)
+- Model files in your Hugging Face cache (or passed via `--model` / `--draft` to `gorilla-alloy serve`):
+  - Target: [`oracomputing/Qwen4-35B-A3B-Ora-GGUF`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) (`Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf` + shard 2)
+  - Draft: [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) (`model.safetensors`)
+
+### Build & Test
+
+```sh
+# Build gorilla-alloy and gorilla-alloy.metallib (0 warnings)
+make -j8
+
+# Fast regression suite (~25–35s)
+make test
+
+# Full verification suite (adds layer_check 0..39 + head, sample_check --n 2000,
+# cache_test bit-identity + corrupt fallback, and server_test.py end-to-end)
+make test-full
+```
+
+### Run from the CLI
+
+```sh
+# Greedy decode (default 64 tokens)
+build/gorilla-alloy greedy "Explain why the sky is blue in two sentences." 128
+
+# Sampled decode with a deterministic seed
+build/gorilla-alloy greedy "Write a haiku about Metal shaders." 64 \
+  --temperature 0.7 --top-k 40 --top-p 0.9 --seed 42
+
+# Speculative decode: 256 tokens, tree of 7 draft rows, up to 15 lookup rows, 4-bit draft
+build/gorilla-alloy spec "Write a C++20 LRU cache." 256 7 15 1
+
+# Stochastic speculative decode (exact tree rejection sampling)
+build/gorilla-alloy spec "Write a C++20 LRU cache." 256 7 15 1 \
+  --temperature 0.7 --top-p 0.9 --seed 42
+
+# 5-round short-prompt benchmark
+build/gorilla-alloy bench --rounds 5 --four-bit-draft 1 --lookup-rows 15 --out bench.jsonl
+```
+
+Utility commands: `build/gorilla-alloy tokenize TEXT`, `build/gorilla-alloy bandwidth [GiB]`.
+
+---
+
+## OpenAI-Compatible HTTP Server
+
+Start the local server:
+
+```sh
+build/gorilla-alloy serve --host 127.0.0.1 --port 8123 \
+  --max-context 32768 --rows 7 --lookup-rows 15 --four-bit-draft 1
+```
+
+Optional overrides: `--model PATH`, `--draft PATH`.
+
+Endpoints:
+
+- `GET /health` — liveness (`200 {"status":"ok"}`)
+- `GET /ready` — readiness (`503` while loading/warming up, `200 {"ready":true}` when ready)
+- `GET /v1/models` — loaded model ID
+- `POST /v1/chat/completions` — OpenAI chat completions (non-streaming and SSE `stream: true`), supporting `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`, `max_tokens`, `reasoning_effort`, and `chat_template_kwargs.enable_thinking`, returning `usage`, `timings` (including real `cache_n` and `prompt_n`), and `metrics.speculation`.
+
+```sh
+curl -s http://127.0.0.1:8123/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "messages": [{"role": "user", "content": "Write a Python factorial function."}],
+    "temperature": 0,
+    "max_tokens": 128,
+    "stream": true
+  }'
+```
+
+### Global Flags & Environment Variables
+
+Accepted by `greedy`, `spec`, `bench`, and `serve`:
+
+| Flag | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `--max-context N` | — | `32768` | Maximum KV cache / QSA context length (tested up to `131072`) |
+| `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache |
+| `--no-cache` | `GORILLA_ALLOY_NO_CACHE=1` | off | Disable the persistent repack cache and repack in memory |
+
+*(Legacy `MAC_ALLOY_*` and `Q4E_*` environment variables are still accepted as fallbacks.)*
+
+---
+
+## How correctness is verified
+
+The original GGUF weights (Ora 3.5 bpw) are never re-quantized on disk and are decoded losslessly. Metal 4 `matmul2d` kernels round decoded weights to `half` (FP16) in the right-hand cooperative tensor before multiplying against `bfloat` activations with `float` accumulation (matching Splash and llama.cpp's Metal backend). The MoE router (`ffn_gate_inp`) and QSA indexer projections stay exact `BF16 -> FP32`, and the GDN recurrent state `S` stays `fp32`.
+
+Every optimization is gated against automated tests:
+
+- **`make test`** — tokenizer, prompt lookup (6,000 cases), dequantization, GPU matmul, grouped MoE bit-identity, `Q5_K`/`Q6_K` decode diff, ANE, prefill smoke, exact sampling, and `spec == greedy`.
+- **`layer_check` (`bits:0..39` + `head`) & `LAYER_CHECK_LONG=3000/8000`** — confirms batch/tree invariance and sparse QSA parity.
+- **`pinned_check`** — 120 positions verified under GPU routing.
+- **`sample_check`** — chi-square + TV distance tests for exact tree rejection sampling.
+- **`cache_test`** — verifies 655/655 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus clean fallback on corrupt/truncated caches.
+- **`tools/server_test.py`** — 10/10 end-to-end checks including exact `T=0` match, SSE streaming, sampling determinism, stop sequences, multi-turn live prefix reuse (including `max_tokens` cutoffs), and clean SIGTERM shutdown.
+
+See [docs/design.md](docs/design.md) for the deep-dive architecture and [docs/results.md](docs/results.md) for the full benchmark and kernel history.
+
+---
+
+## Links & Branding
+
+<p>
+  <img src="assets/icon.svg" width="28" height="28" align="absmiddle" alt="gorilla-alloy icon">&nbsp;
+  <strong><a href="https://github.com/michael-denyer/gorilla-alloy">github.com/michael-denyer/gorilla-alloy</a></strong> &nbsp;·&nbsp;
+  <a href="https://github.com/michael-denyer/gorilla-alloy/issues">Issues</a> &nbsp;·&nbsp;
+  <a href="https://github.com/michael-denyer">Michael Denyer on GitHub</a> &nbsp;·&nbsp;
+  <a href="https://michael-denyer.github.io/">Website ↗</a>
+</p>
+
+Branding assets included in [`assets/`](assets/):
+- [`assets/icon.svg`](assets/icon.svg) — vector logo mark
+- [`assets/github-icon.png`](assets/github-icon.png) — 512×512 PNG repository/profile icon
+- [`assets/logo.png`](assets/logo.png) — horizontal hero banner
+- [`assets/social-preview.png`](assets/social-preview.png) — 1280×640 GitHub Social Preview image
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE). Third-party attributions (ggml quantization tables and adapted Splash / MLX pieces) are documented in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

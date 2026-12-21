@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""End-to-end test suite for `gorilla-alloy serve`.
+
+Verifies:
+  1. GET /health returns 200 {"status":"ok"} during startup and after ready.
+  2. GET /ready returns 503 {"ready":false} before load completes, then 200 {"ready":true}.
+  3. GET /v1/models returns OpenAI model list JSON.
+  4. Error handling: 404 on unknown route, 400 on malformed JSON / invalid params.
+  5. Non-streaming POST /v1/chat/completions (temperature=0):
+     - Valid OpenAI response fields, usage, timings, metrics.
+     - Exact text & token match against `gorilla-alloy spec`.
+  6. Streaming SSE POST /v1/chat/completions (stream=true, temperature=0):
+     - Valid `data: {...}\n\n` chunks + `data: [DONE]\n\n`.
+     - Reassembled content matches non-streaming output byte-for-byte.
+  7. Sampling determinism: temperature=0.7 + seed=42 produces identical output
+     across two requests (and differs from a different seed).
+  8. Stop sequences (string and array, non-streaming and streaming) truncate
+     before the stop string with finish_reason="stop".
+  9. max_tokens enforcement with finish_reason="length".
+ 10. Clean SIGTERM shutdown (exit code 0).
+
+Standard library only (Python 3.9+).
+"""
+
+import argparse
+import concurrent.futures
+import http.client
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def pick_free_port(host="127.0.0.1"):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return s.getsockname()[1]
+
+
+def http_req(base, method, path, body=None, timeout=120.0):
+    data = None
+    headers = {}
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        elif isinstance(body, str):
+            data = body.encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        else:
+            data = body
+    req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+    try:
+        with DIRECT.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else None
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else None
+        except json.JSONDecodeError:
+            parsed = raw
+        return e.code, parsed
+
+
+def http_sse(host, port, path, body, timeout=120.0):
+    payload = json.dumps(body).encode("utf-8")
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    conn.request(
+        "POST",
+        path,
+        body=payload,
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+    )
+    resp = conn.getresponse()
+    assert resp.status == 200, f"SSE expected 200, got {resp.status}: {resp.read()}"
+    ctype = resp.getheader("Content-Type", "")
+    assert "text/event-stream" in ctype, f"expected text/event-stream, got {ctype!r}"
+    chunks = []
+    saw_done = False
+    while True:
+        line = resp.readline()
+        if not line:
+            break
+        line = line.decode("utf-8").rstrip("\r\n")
+        if not line:
+            continue
+        assert line.startswith("data: "), f"unexpected SSE line: {line!r}"
+        data_str = line[6:]
+        if data_str == "[DONE]":
+            saw_done = True
+            break
+        chunks.append(json.loads(data_str))
+    conn.close()
+    assert saw_done, "SSE stream did not end with data: [DONE]"
+    return chunks
+
+
+def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, four_bit):
+    cmd = [
+        q4e_bin,
+        "spec",
+        prompt_text,
+        str(max_tokens),
+        str(rows),
+        str(lookup_rows),
+        str(four_bit),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    ids = None
+    for line in res.stderr.splitlines():
+        if line.startswith("ids ") or line == "ids":
+            ids = [int(x) for x in line.split()[1:]]
+            break
+    assert ids is not None, f"q4e spec stderr missing 'ids' line:\n{res.stderr}"
+    return res.stdout, ids
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Test gorilla-alloy serve HTTP/1.1 OpenAI server")
+    ap.add_argument("--bin", "--q4e", dest="bin", default="build/gorilla-alloy", help="path to gorilla-alloy binary")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=0, help="port (0 = auto free port)")
+    ap.add_argument("--model", default=None, help="optional --model PATH")
+    ap.add_argument("--draft", default=None, help="optional --draft PATH")
+    ap.add_argument("--max-context", type=int, default=4096)
+    ap.add_argument("--rows", type=int, default=7)
+    ap.add_argument("--lookup-rows", type=int, default=15)
+    ap.add_argument("--four-bit-draft", type=int, default=1)
+    ap.add_argument("--ready-timeout", type=float, default=180.0)
+    args = ap.parse_args()
+
+    q4e_bin = os.path.abspath(args.bin)
+    assert os.path.isfile(q4e_bin), f"gorilla-alloy binary not found: {q4e_bin}"
+
+    prompt_text = "Write a Python function to compute the factorial of n iteratively."
+    max_toks_match = 48
+
+    print("[1/9] Running gorilla-alloy spec reference for T=0 exact match...", flush=True)
+    spec_text, spec_ids = run_q4e_spec(
+        q4e_bin, prompt_text, max_toks_match, args.rows, args.lookup_rows, args.four_bit_draft
+    )
+    print(f"      gorilla-alloy spec produced {len(spec_ids)} tokens ({len(spec_text)} chars)", flush=True)
+
+    port = args.port or pick_free_port(args.host)
+    base = f"http://{args.host}:{port}"
+    cmd = [
+        q4e_bin,
+        "serve",
+        "--host",
+        args.host,
+        "--port",
+        str(port),
+        "--max-context",
+        str(args.max_context),
+        "--rows",
+        str(args.rows),
+        "--lookup-rows",
+        str(args.lookup_rows),
+        "--four-bit-draft",
+        str(args.four_bit_draft),
+    ]
+    if args.model:
+        cmd += ["--model", args.model]
+    if args.draft:
+        cmd += ["--draft", args.draft]
+
+    print(f"[2/9] Starting server on {base}...", flush=True)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    try:
+        # Poll until socket accepts; verify /health=200 and /ready=503 -> 200.
+        t0 = time.monotonic()
+        saw_health_pre = False
+        saw_not_ready = False
+        is_ready = False
+        while time.monotonic() - t0 < args.ready_timeout:
+            if proc.poll() is not None:
+                err = proc.stderr.read()
+                raise RuntimeError(f"server exited early ({proc.returncode}):\n{err}")
+            try:
+                st_h, body_h = http_req(base, "GET", "/health", timeout=2.0)
+                assert st_h == 200 and body_h == {"status": "ok"}, f"/health bad: {st_h} {body_h}"
+                saw_health_pre = True
+                st_r, body_r = http_req(base, "GET", "/ready", timeout=2.0)
+                if st_r == 503:
+                    assert body_r == {"ready": False}, f"/ready 503 bad: {body_r}"
+                    saw_not_ready = True
+                elif st_r == 200:
+                    assert body_r == {"ready": True}, f"/ready 200 bad: {body_r}"
+                    is_ready = True
+                    break
+                else:
+                    raise AssertionError(f"unexpected /ready status: {st_r} {body_r}")
+            except OSError:
+                pass
+            time.sleep(0.1)
+
+        assert is_ready, f"server not ready after {args.ready_timeout}s"
+        print(
+            f"      Ready in {time.monotonic() - t0:.2f}s (health_ok={saw_health_pre}, saw_503_before_ready={saw_not_ready})",
+            flush=True,
+        )
+
+        # 3. /v1/models and HTTP errors
+        print("[3/9] Testing /v1/models and HTTP error responses...", flush=True)
+        st, models = http_req(base, "GET", "/v1/models")
+        assert st == 200, f"/v1/models failed: {st} {models}"
+        assert models["object"] == "list" and len(models["data"]) == 1
+        model_id = models["data"][0]["id"]
+        assert isinstance(model_id, str) and len(model_id) > 0
+
+        st404, err404 = http_req(base, "GET", "/v1/does-not-exist")
+        assert st404 == 404 and "error" in err404, f"expected 404, got {st404} {err404}"
+
+        st400, err400 = http_req(base, "POST", "/v1/chat/completions", body="{bad json")
+        assert st400 == 400 and "error" in err400, f"expected 400 on bad json, got {st400} {err400}"
+
+        st400b, err400b = http_req(base, "POST", "/v1/chat/completions", body={"messages": []})
+        assert st400b == 400 and "error" in err400b, f"expected 400 on empty messages, got {st400b} {err400b}"
+
+        st400c, err400c = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={"messages": [{"role": "user", "content": "hi"}], "temperature": -1.0},
+        )
+        assert st400c == 400 and "error" in err400c, f"expected 400 on negative temp, got {st400c} {err400c}"
+
+        # 413 Payload Too Large (header check, no need to transmit 20 MB)
+        with socket.create_connection((args.host, port), timeout=5.0) as sock:
+            sock.sendall(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: localhost\r\n"
+                b"Content-Length: 20000000\r\n\r\n"
+            )
+            raw413 = sock.recv(4096).decode("utf-8", errors="replace")
+        assert raw413.startswith("HTTP/1.1 413 "), f"expected 413, got {raw413!r}"
+        print(f"      model_id={model_id!r}, 404/400/413 checks passed", flush=True)
+
+        # 4. Non-streaming T=0 exact match vs q4e spec
+        print("[4/9] Testing non-streaming T=0 exact match vs q4e spec...", flush=True)
+        st, resp = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={
+                "model": model_id,
+                "messages": [{"role": "user", "content": prompt_text}],
+                "max_tokens": max_toks_match,
+                "temperature": 0,
+            },
+        )
+        assert st == 200, f"non-stream failed: {st} {resp}"
+        assert resp["object"] == "chat.completion"
+        assert resp["id"].startswith("chatcmpl-")
+        assert resp["model"] == model_id
+        assert len(resp["choices"]) == 1
+        srv_text = resp["choices"][0]["message"]["content"]
+        assert resp["choices"][0]["message"]["role"] == "assistant"
+        assert resp["usage"]["completion_tokens"] == len(spec_ids), (
+            f"token count mismatch: server={resp['usage']['completion_tokens']} vs spec={len(spec_ids)}"
+        )
+        assert resp["usage"]["total_tokens"] == resp["usage"]["prompt_tokens"] + resp["usage"]["completion_tokens"]
+        for key in (
+            "prompt_ms",
+            "prompt_per_second",
+            "predicted_ms",
+            "predicted_per_second",
+            "ttft_ms",
+            "cycles",
+            "accepted_per_cycle",
+        ):
+            assert key in resp["timings"], f"missing timings.{key}"
+        assert srv_text == spec_text, (
+            f"T=0 text mismatch vs q4e spec!\n--- server ({len(srv_text)}) ---\n{srv_text!r}\n"
+            f"--- spec ({len(spec_text)}) ---\n{spec_text!r}"
+        )
+        print(
+            f"      EXACT MATCH ({len(spec_ids)} tokens, decode={resp['timings']['predicted_per_second']:.1f} tok/s)",
+            flush=True,
+        )
+
+        # 5. Streaming SSE T=0 exact match
+        print("[5/9] Testing streaming SSE T=0 exact match...", flush=True)
+        chunks = http_sse(
+            args.host,
+            port,
+            "/v1/chat/completions",
+            {
+                "model": model_id,
+                "messages": [{"role": "user", "content": prompt_text}],
+                "max_tokens": max_toks_match,
+                "temperature": 0,
+                "stream": True,
+            },
+        )
+        assert len(chunks) >= 3, f"expected >=3 SSE chunks, got {len(chunks)}"
+        assert chunks[0]["object"] == "chat.completion.chunk"
+        assert chunks[0]["choices"][0]["delta"].get("role") == "assistant"
+        streamed = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+        last = chunks[-1]
+        assert last["choices"][0]["finish_reason"] in ("stop", "length")
+        assert "usage" in last and "timings" in last
+        assert streamed == spec_text, f"SSE text mismatch!\nstreamed={streamed!r}\nspec={spec_text!r}"
+        print(f"      EXACT MATCH ({len(chunks)} SSE chunks)", flush=True)
+
+        # 6. temperature=0.7 + seed determinism
+        print("[6/9] Testing temperature=0.7 + seed determinism...", flush=True)
+        sample_prompt = "Invent three unusual names for a lighthouse on a foggy coast."
+        st1, r1 = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={
+                "model": model_id,
+                "messages": [{"role": "user", "content": sample_prompt}],
+                "max_tokens": 40,
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "seed": 42,
+            },
+        )
+        st2, r2 = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={
+                "model": model_id,
+                "messages": [{"role": "user", "content": sample_prompt}],
+                "max_tokens": 40,
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "seed": 42,
+            },
+        )
+        assert st1 == 200 and st2 == 200
+        c1 = r1["choices"][0]["message"]["content"]
+        c2 = r2["choices"][0]["message"]["content"]
+        assert c1 == c2 and len(c1) > 0, f"seed=42 not deterministic:\n{c1!r}\nvs\n{c2!r}"
+        st3, r3 = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={
+                "model": model_id,
+                "messages": [{"role": "user", "content": sample_prompt}],
+                "max_tokens": 40,
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "seed": 99999,
+            },
+        )
+        assert st3 == 200
+        c3 = r3["choices"][0]["message"]["content"]
+        assert c3 != c1, "different seeds unexpectedly produced identical output"
+        print("      seed=42 identical across 2 runs, seed=99999 differs", flush=True)
+
+        # 7. Stop sequences (non-streaming string + streaming array)
+        print("[7/9] Testing stop sequences (non-streaming and streaming)...", flush=True)
+        count_prompt = "Count from 1 to 10 separated by commas, like: 1, 2, 3, ..."
+        st_s, r_s = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={
+                "model": model_id,
+                "messages": [{"role": "user", "content": count_prompt}],
+                "max_tokens": 64,
+                "temperature": 0,
+                "stop": "5",
+            },
+        )
+        assert st_s == 200
+        text_s = r_s["choices"][0]["message"]["content"]
+        assert r_s["choices"][0]["finish_reason"] == "stop", f"expected finish_reason=stop, got {r_s}"
+        assert "5" not in text_s, f"stop sequence '5' leaked into content: {text_s!r}"
+        assert "1" in text_s and "4" in text_s, f"expected count up to 4 before '5', got: {text_s!r}"
+
+        sse_stop_chunks = http_sse(
+            args.host,
+            port,
+            "/v1/chat/completions",
+            {
+                "model": model_id,
+                "messages": [{"role": "user", "content": count_prompt}],
+                "max_tokens": 64,
+                "temperature": 0,
+                "stop": ["5", "6"],
+                "stream": True,
+            },
+        )
+        sse_stop_text = "".join(c["choices"][0]["delta"].get("content", "") for c in sse_stop_chunks)
+        assert sse_stop_chunks[-1]["choices"][0]["finish_reason"] == "stop"
+        assert "5" not in sse_stop_text and sse_stop_text == text_s, (
+            f"SSE stop mismatch: {sse_stop_text!r} vs {text_s!r}"
+        )
+        print(f"      stop='5' truncated cleanly to {text_s!r}", flush=True)
+
+        # 8. max_tokens limit, multi-turn + chat_template_kwargs, and serialized concurrency
+        print("[8/9] Testing max_tokens, multi-turn, and concurrent request serialization...", flush=True)
+        st_m, r_m = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={
+                "model": model_id,
+                "messages": [{"role": "user", "content": "Write a long essay about the ocean."}],
+                "max_tokens": 8,
+                "temperature": 0,
+            },
+        )
+        assert st_m == 200
+        assert r_m["usage"]["completion_tokens"] == 8, f"expected 8 tokens, got {r_m['usage']}"
+        assert r_m["choices"][0]["finish_reason"] == "length", f"expected length, got {r_m['choices'][0]}"
+
+        st_mt, r_mt = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={
+                "model": model_id,
+                "messages": [
+                    {"role": "system", "content": "Reply concisely."},
+                    {"role": "user", "content": "Remember the word: cobalt."},
+                    {"role": "assistant", "content": "Understood."},
+                    {"role": "user", "content": "What word did I ask you to remember?"},
+                ],
+                "max_tokens": 16,
+                "temperature": 0,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+        )
+        assert st_mt == 200 and "cobalt" in r_mt["choices"][0]["message"]["content"].lower(), (
+            f"multi-turn recall failed: {r_mt}"
+        )
+
+        def short_req(n):
+            return http_req(
+                base,
+                "POST",
+                "/v1/chat/completions",
+                body={
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": f"Say the number {n}."}],
+                    "max_tokens": 8,
+                    "temperature": 0,
+                    "reasoning_effort": "none",
+                },
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(short_req, 7)
+            f2 = pool.submit(short_req, 9)
+            s1, c_r1 = f1.result(timeout=60.0)
+            s2, c_r2 = f2.result(timeout=60.0)
+        assert s1 == 200 and s2 == 200, f"concurrent requests failed: {s1}, {s2}"
+        assert c_r1["id"] != c_r2["id"]
+        print("      max_tokens=8, multi-turn recall, and concurrent serialization passed", flush=True)
+
+        # 9. Multi-turn prefix reuse (cache_n > 0 and exact match vs cold)
+        print("[9/10] Testing multi-turn prefix reuse (live + prompt snapshot)...", flush=True)
+        long_ctx = (
+            "Project Alloy tracks thermal budgets across Apple Silicon GPU cores. "
+            "Each scheduler tick measures DRAM bandwidth, shared L2 residency, and command queue latency. "
+            "Module Alpha handles KV cache paging; Module Beta handles GDN recurrent state; "
+            "Module Gamma runs speculative tree verification with DFlash2 proposals. "
+        ) * 14
+        turn1_msgs = [{"role": "user", "content": long_ctx + "\nAnswer in one word: which module handles KV cache paging?"}]
+        st_p1, r_p1 = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={"model": model_id, "messages": turn1_msgs, "max_tokens": 32, "temperature": 0},
+        )
+        assert st_p1 == 200 and r_p1["timings"]["cache_n"] == 0, f"expected cold turn1: {r_p1['timings']}"
+        a1 = r_p1["choices"][0]["message"]["content"]
+        turn2_msgs = turn1_msgs + [
+            {"role": "assistant", "content": a1},
+            {"role": "user", "content": "And which module handles GDN recurrent state? Answer in one word."},
+        ]
+        st_p2, r_p2 = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={"model": model_id, "messages": turn2_msgs, "max_tokens": 32, "temperature": 0},
+        )
+        assert st_p2 == 200, f"turn2 cached failed: {st_p2} {r_p2}"
+        cache_hit = r_p2["timings"]["cache_n"]
+        assert cache_hit > 300, f"expected cache_n > 300 on multi-turn follow-up, got {cache_hit}"
+        # Test a second consecutive live turn (Turn 3) extending Turn 2.
+        a2 = r_p2["choices"][0]["message"]["content"]
+        turn3_msgs = turn2_msgs + [
+            {"role": "assistant", "content": a2},
+            {"role": "user", "content": "And which module runs speculative tree verification? Answer in one word."},
+        ]
+        st_p3, r_p3 = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={"model": model_id, "messages": turn3_msgs, "max_tokens": 32, "temperature": 0},
+        )
+        assert st_p3 == 200 and r_p3["timings"]["cache_n"] > cache_hit, (
+            f"expected turn3 cache_n > {cache_hit}, got {r_p3['timings']}"
+        )
+        c_p2_cached = r_p2["choices"][0]["message"]["content"]
+        # Evict prefix cache with unrelated prompt, then run exact same turn2 cold.
+        st_ev, r_ev = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={"model": model_id, "messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 4, "temperature": 0},
+        )
+        assert st_ev == 200 and r_ev["timings"]["cache_n"] == 0
+        st_p2c, r_p2c = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={"model": model_id, "messages": turn2_msgs, "max_tokens": 32, "temperature": 0},
+        )
+        assert st_p2c == 200 and r_p2c["timings"]["cache_n"] == 0
+        c_p2_cold = r_p2c["choices"][0]["message"]["content"]
+        c_p3 = r_p3["choices"][0]["message"]["content"]
+        assert "beta" in c_p2_cached.lower() and "beta" in c_p2_cold.lower(), (
+            f"prefix reuse semantic mismatch!\ncached={c_p2_cached!r}\ncold={c_p2_cold!r}"
+        )
+        assert c_p2_cached.strip().rstrip(".") == c_p2_cold.strip().rstrip("."), (
+            f"prefix reuse text mismatch!\ncached={c_p2_cached!r}\ncold={c_p2_cold!r}"
+        )
+        assert "gamma" in c_p3.lower(), f"turn3 recall failed: {c_p3!r}"
+        assert r_p2["timings"]["prompt_n"] < 40, f"expected only new turn prefilled, got {r_p2['timings']}"
+        # Also verify liveValid hits when Turn A stops on max_tokens (finish_reason == "length").
+        cut_msgs = [{"role": "user", "content": long_ctx + "\nExplain every module in detail."}]
+        st_a, r_a = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={"model": model_id, "messages": cut_msgs, "max_tokens": 16, "temperature": 0},
+        )
+        assert st_a == 200 and r_a["choices"][0]["finish_reason"] == "length", f"expected length cutoff: {r_a}"
+        assert r_a["usage"]["completion_tokens"] == 16, f"expected 16 tokens, got {r_a['usage']}"
+        a_cut = r_a["choices"][0]["message"]["content"]
+        cut_turn2_msgs = cut_msgs + [
+            {"role": "assistant", "content": a_cut},
+            {"role": "user", "content": "Stop explaining and just say which module handles GDN state in one word."},
+        ]
+        st_b, r_b = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={"model": model_id, "messages": cut_turn2_msgs, "max_tokens": 16, "temperature": 0},
+        )
+        assert st_b == 200, f"max_tokens turn2 failed: {st_b} {r_b}"
+        min_live_cache = r_a["usage"]["prompt_tokens"] + 15
+        assert r_b["timings"]["cache_n"] >= min_live_cache, (
+            f"expected liveValid hit (>= {min_live_cache}) after max_tokens cutoff, got {r_b['timings']} "
+            f"(turnA prompt={r_a['usage']['prompt_tokens']} comp={r_a['usage']['completion_tokens']})"
+        )
+        b_ans = r_b["choices"][0]["message"]["content"]
+        print(
+            f"      turn2 hit cache_n={cache_hit} prompt_n={r_p2['timings']['prompt_n']} "
+            f"(ttft={r_p2['timings']['ttft_ms']:.1f}ms vs cold {r_p2c['timings']['ttft_ms']:.1f}ms), "
+            f"turn3 hit cache_n={r_p3['timings']['cache_n']}, "
+            f"max_tokens cut hit cache_n={r_b['timings']['cache_n']} (prompt={r_a['usage']['prompt_tokens']}+16), "
+            f"answers {c_p2_cached!r}/{c_p3!r}/{b_ans!r}",
+            flush=True,
+        )
+
+        # 10. Clean SIGTERM shutdown
+        print("[10/10] Testing clean SIGTERM shutdown...", flush=True)
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=15.0)
+        assert rc == 0, f"expected clean exit 0 on SIGTERM, got {rc}\nstderr:\n{proc.stderr.read()}"
+        print("      Clean exit 0 on SIGTERM", flush=True)
+        print("ALL SERVER TESTS PASSED")
+        return 0
+    finally:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

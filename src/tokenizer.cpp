@@ -1,0 +1,237 @@
+#include "tokenizer.hpp"
+
+#include "gguf.hpp"
+
+#include <algorithm>
+#include <climits>
+#include <stdexcept>
+
+namespace q4e {
+namespace {
+
+#include "unicode_tables.inc"
+
+template <size_t N> bool inRanges(const uint32_t (&r)[N][2], uint32_t cp) {
+  size_t lo = 0, hi = N;
+  while (lo < hi) {
+    const size_t mid = (lo + hi) / 2;
+    if (cp < r[mid][0]) hi = mid;
+    else if (cp > r[mid][1]) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+bool isL(uint32_t c) { return inRanges(kRangesL, c); }
+bool isM(uint32_t c) { return inRanges(kRangesM, c); }
+bool isN(uint32_t c) { return inRanges(kRangesN, c); }
+bool isSpace(uint32_t c) {
+  return (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+         c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+bool isNewline(uint32_t c) { return c == '\r' || c == '\n'; }
+
+// Code points with their byte offsets; offs has one extra entry, the end.
+struct Utf8 {
+  std::vector<uint32_t> cps;
+  std::vector<size_t> offs;
+};
+
+Utf8 decodeUtf8(const std::string &s) {
+  Utf8 u;
+  size_t i = 0;
+  while (i < s.size()) {
+    const auto b = static_cast<unsigned char>(s[i]);
+    uint32_t cp = b;
+    size_t n = 1;
+    if (b >= 0xF0) n = 4, cp = b & 0x07;
+    else if (b >= 0xE0) n = 3, cp = b & 0x0F;
+    else if (b >= 0xC0) n = 2, cp = b & 0x1F;
+    if (i + n > s.size()) n = 1, cp = b;
+    for (size_t k = 1; k < n; ++k) cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+    u.cps.push_back(cp);
+    u.offs.push_back(i);
+    i += n;
+  }
+  u.offs.push_back(s.size());
+  return u;
+}
+
+void appendUtf8(std::string &out, uint32_t cp) {
+  if (cp < 0x80) out += char(cp);
+  else if (cp < 0x800) out += char(0xC0 | (cp >> 6)), out += char(0x80 | (cp & 0x3F));
+  else if (cp < 0x10000)
+    out += char(0xE0 | (cp >> 12)), out += char(0x80 | ((cp >> 6) & 0x3F)), out += char(0x80 | (cp & 0x3F));
+  else
+    out += char(0xF0 | (cp >> 18)), out += char(0x80 | ((cp >> 12) & 0x3F)), out += char(0x80 | ((cp >> 6) & 0x3F)),
+        out += char(0x80 | (cp & 0x3F));
+}
+
+uint32_t lower(uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+
+// Length in code points of the match at i, or 0. Mirrors the alternation of
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|
+//  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+size_t matchAt(const std::vector<uint32_t> &c, size_t i) {
+  const size_t n = c.size();
+  auto at = [&](size_t k) { return k < n ? c[k] : UINT32_MAX; };
+  // contractions
+  if (c[i] == '\'' && i + 1 < n) {
+    const uint32_t a = lower(at(i + 1)), b = lower(at(i + 2));
+    if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return 3;
+    if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
+  }
+  auto isLM = [&](size_t k) { return k < n && (isL(c[k]) || isM(c[k])); };
+  // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+  {
+    const uint32_t x = c[i];
+    if (!isNewline(x) && !isL(x) && !isN(x) && isLM(i + 1)) {
+      size_t k = i + 1;
+      while (isLM(k)) ++k;
+      return k - i;
+    }
+    if (isLM(i)) {
+      size_t k = i;
+      while (isLM(k)) ++k;
+      return k - i;
+    }
+  }
+  if (isN(c[i])) return 1;
+  // ' '?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+  {
+    auto isP = [&](size_t k) { return k < n && !isSpace(c[k]) && !isL(c[k]) && !isM(c[k]) && !isN(c[k]); };
+    size_t s = i;
+    if (c[i] == ' ' && isP(i + 1)) s = i + 1;
+    if (isP(s)) {
+      size_t k = s;
+      while (isP(k)) ++k;
+      while (k < n && isNewline(c[k])) ++k;
+      return k - i;
+    }
+  }
+  if (!isSpace(c[i])) return 1; // unreachable for well-formed classes; keeps progress
+  size_t e = i;
+  while (e < n && isSpace(c[e])) ++e;
+  // \s*[\r\n]+
+  for (size_t k = e; k > i; --k)
+    if (isNewline(c[k - 1])) return k - i;
+  // \s+(?!\S)
+  if (e == n) return e - i;
+  if (e - i >= 2) return e - i - 1;
+  // \s+
+  return e - i;
+}
+
+} // namespace
+
+std::vector<std::string> Tokenizer::preTokenize(const std::string &text) {
+  const Utf8 u = decodeUtf8(text);
+  std::vector<std::string> out;
+  size_t i = 0;
+  while (i < u.cps.size()) {
+    const size_t len = matchAt(u.cps, i);
+    out.push_back(text.substr(u.offs[i], u.offs[i + len] - u.offs[i]));
+    i += len;
+  }
+  return out;
+}
+
+Tokenizer::Tokenizer(const GgufModel &model) {
+  // GPT-2 byte-to-unicode table.
+  std::vector<int> printable;
+  for (int b = '!'; b <= '~'; ++b) printable.push_back(b);
+  for (int b = 0xA1; b <= 0xAC; ++b) printable.push_back(b);
+  for (int b = 0xAE; b <= 0xFF; ++b) printable.push_back(b);
+  std::unordered_map<uint32_t, uint8_t> unicodeToByte;
+  int extra = 0;
+  for (int b = 0; b < 256; ++b) {
+    uint32_t cp;
+    if (std::find(printable.begin(), printable.end(), b) != printable.end()) cp = uint32_t(b);
+    else cp = uint32_t(256 + extra++);
+    byteToUnicode_[b].clear();
+    appendUtf8(byteToUnicode_[b], cp);
+    unicodeToByte[cp] = uint8_t(b);
+  }
+
+  vocab_ = model.metaStrings("tokenizer.ggml.tokens");
+  const std::vector<uint64_t> types = model.metaUs("tokenizer.ggml.token_type");
+  bytes_.resize(vocab_.size());
+  for (uint32_t t = 0; t < vocab_.size(); ++t) {
+    ids_.emplace(vocab_[t], t);
+    const bool special = types[t] == 3 || types[t] == 4;
+    if (special) {
+      bytes_[t] = vocab_[t];
+      specials_.push_back(vocab_[t]);
+      continue;
+    }
+    const Utf8 u = decodeUtf8(vocab_[t]);
+    for (uint32_t cp : u.cps) {
+      auto it = unicodeToByte.find(cp);
+      if (it == unicodeToByte.end()) { bytes_[t] = vocab_[t]; break; }
+      bytes_[t] += char(it->second);
+    }
+  }
+  std::sort(specials_.begin(), specials_.end(), [](auto &a, auto &b) { return a.size() > b.size(); });
+  const auto &merges = model.metaStrings("tokenizer.ggml.merges");
+  for (uint32_t r = 0; r < merges.size(); ++r) mergeRank_.emplace(merges[r], r);
+}
+
+uint32_t Tokenizer::id(const std::string &token) const {
+  auto it = ids_.find(token);
+  if (it == ids_.end()) throw std::runtime_error("unknown token " + token);
+  return it->second;
+}
+
+std::string Tokenizer::decode(uint32_t token) const { return token < bytes_.size() ? bytes_[token] : std::string(); }
+
+void Tokenizer::encodeWord(const std::string &word, std::vector<uint32_t> &out) const {
+  std::string mapped;
+  for (unsigned char b : word) mapped += byteToUnicode_[b];
+  if (auto it = ids_.find(mapped); it != ids_.end()) {
+    out.push_back(it->second);
+    return;
+  }
+  std::vector<std::string> parts;
+  for (unsigned char b : word) parts.push_back(byteToUnicode_[b]);
+  while (parts.size() > 1) {
+    uint32_t best = UINT32_MAX;
+    size_t at = 0;
+    for (size_t k = 0; k + 1 < parts.size(); ++k) {
+      auto it = mergeRank_.find(parts[k] + " " + parts[k + 1]);
+      if (it != mergeRank_.end() && it->second < best) best = it->second, at = k;
+    }
+    if (best == UINT32_MAX) break;
+    parts[at] += parts[at + 1];
+    parts.erase(parts.begin() + long(at) + 1);
+  }
+  for (auto &p : parts) out.push_back(id(p));
+}
+
+std::vector<uint32_t> Tokenizer::encode(const std::string &text) const {
+  std::vector<uint32_t> out;
+  size_t i = 0, segment = 0;
+  auto flush = [&](size_t end) {
+    if (end > segment)
+      for (auto &w : preTokenize(text.substr(segment, end - segment))) encodeWord(w, out);
+  };
+  while (i < text.size()) {
+    const std::string *hit = nullptr;
+    if (text[i] == '<')
+      for (auto &s : specials_)
+        if (text.compare(i, s.size(), s) == 0) { hit = &s; break; }
+    if (!hit) { ++i; continue; }
+    flush(i);
+    out.push_back(id(*hit));
+    i += hit->size();
+    segment = i;
+  }
+  flush(text.size());
+  return out;
+}
+
+std::vector<uint32_t> chatTokens(const Tokenizer &tok, const std::string &text) {
+  return tok.encode("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n" + text +
+                    "<|im_end|>\n<|im_start|>assistant\n<think></think>");
+}
+
+} // namespace q4e

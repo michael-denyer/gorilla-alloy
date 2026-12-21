@@ -1,0 +1,26 @@
+#pragma once
+
+#include "speculate.hpp"
+
+#include <cstdint>
+#include <string>
+
+namespace q4e {
+
+struct ServerOptions {
+  std::string host = "127.0.0.1";
+  uint16_t port = 8123;
+  std::string modelPath;
+  std::string draftPath;
+  std::string metallibPath;
+  uint32_t maxContext = Engine::kDefaultMaxContext;
+  TreePolicy policy; // defaults: rows = 7, lookupRows = 15
+  bool fourBitDraft = true;
+};
+
+// Runs a POSIX-socket OpenAI-compatible HTTP/1.1 server until SIGINT or SIGTERM.
+// Binds and listens immediately so GET /health returns 200 and GET /ready returns
+// 503 while the target model and draft are loading.
+int runServer(const ServerOptions &options);
+
+} // namespace q4e
