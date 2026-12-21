@@ -13,12 +13,20 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mach-o/dyld.h>
 #include <map>
 #include <string>
+#include <unistd.h>
 #include <vector>
+
+#ifndef GORILLA_ALLOY_VERSION
+#define GORILLA_ALLOY_VERSION "0.1.0"
+#endif
 
 using namespace q4e;
 
@@ -36,9 +44,28 @@ const char *kDefaultDraft = "/.cache/huggingface/hub/models--incoai--Qwen4-35B-A
 std::string defaultDraft() { return std::string(getenv("HOME")) + kDefaultDraft; }
 
 std::string metallibPath(const char *argv0) {
-  std::string self = argv0;
-  const size_t slash = self.rfind('/');
-  return (slash == std::string::npos ? std::string(".") : self.substr(0, slash)) + "/gorilla-alloy.metallib";
+  if (const char *env = std::getenv("GORILLA_ALLOY_METALLIB"); env && env[0]) return env;
+
+  std::string exe = argv0 ? argv0 : "";
+  uint32_t size = 0;
+  if (_NSGetExecutablePath(nullptr, &size) == -1 && size > 0) {
+    std::string buf(size, '\0');
+    if (_NSGetExecutablePath(buf.data(), &size) == 0) {
+      char resolved[PATH_MAX];
+      exe = ::realpath(buf.c_str(), resolved) ? std::string(resolved) : std::string(buf.c_str());
+    }
+  }
+  const size_t slash = exe.rfind('/');
+  const std::string exeDir = slash == std::string::npos ? std::string(".") : exe.substr(0, slash);
+  const std::string candidates[] = {
+      exeDir + "/gorilla-alloy.metallib",
+      exeDir + "/../share/gorilla-alloy/gorilla-alloy.metallib",
+      exeDir + "/../Resources/gorilla-alloy.metallib",
+  };
+  for (const std::string &p : candidates) {
+    if (::access(p.c_str(), R_OK) == 0) return p;
+  }
+  return candidates[0];
 }
 
 int usage() {
@@ -65,6 +92,8 @@ int usage() {
                "    --max-context N          KV/QSA context length (default 32768)\n"
                "    --cache-dir PATH         repack cache directory (default $HOME/.cache/gorilla-alloy; env GORILLA_ALLOY_CACHE_DIR)\n"
                "    --no-cache               disable persistent repack cache (env GORILLA_ALLOY_NO_CACHE=1)\n"
+               "  gorilla-alloy --version            print version\n"
+               "  gorilla-alloy --help               print this help\n"
                "  gorilla-alloy replay TD DL [ROWS] [LOOKUP_ROWS]\n"
                "                             a verify policy over target and lattice dumps\n");
   return 2;
@@ -737,6 +766,14 @@ int main(int argc, char **argv) {
   argv = args.data();
   if (argc < 2) return usage();
   const std::string cmd = argv[1];
+  if (cmd == "--version" || cmd == "-v" || cmd == "version") {
+    std::printf("gorilla-alloy %s\n", GORILLA_ALLOY_VERSION);
+    return 0;
+  }
+  if (cmd == "--help" || cmd == "-h" || cmd == "help") {
+    usage();
+    return 0;
+  }
   try {
     if (cmd == "tokenize" && argc >= 3) return tokenize(argv[2]);
     if (cmd == "bandwidth") return bandwidth(argv[0], argc >= 3 ? std::atof(argv[2]) : 2.0);

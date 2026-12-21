@@ -127,11 +127,31 @@ Measured on an **Apple M5 Pro (20 GPU cores, 64 GB unified memory, macOS SDK 27.
   - Target: [`oracomputing/Qwen4-35B-A3B-Ora-GGUF`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) (`Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf` + shard 2)
   - Draft: [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) (`model.safetensors`)
 
-### Build & Test
+### Install
+
+**Homebrew (Apple Silicon):**
+
+```sh
+brew install michael-denyer/tap/gorilla-alloy
+```
+
+**macOS DMG:**
+
+Download `gorilla-alloy-0.1.0-arm64.dmg` from [GitHub Releases](https://github.com/michael-denyer/gorilla-alloy/releases), open it, and either:
+- Drag **Gorilla Alloy.app** to **Applications** (launching it opens Terminal with `gorilla-alloy` on `PATH`), or
+- Double-click **Install CLI.command** to install the binary and Metal 4 shader library into `/usr/local` (or `~/.local` if `/usr/local` is not writable).
+
+### Build & Test (from source)
 
 ```sh
 # Build gorilla-alloy and gorilla-alloy.metallib (0 warnings)
 make -j8
+
+# Install to PREFIX (default /usr/local)
+make install
+
+# Build distributable macOS DMG and arm64 tarball in dist/
+make dmg release-tarball
 
 # Fast regression suite (~25–35s)
 make test

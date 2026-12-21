@@ -1,5 +1,8 @@
+VERSION := 0.1.0
+PREFIX ?= /usr/local
+DIST := dist
 CXX := clang++
-CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter
+CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter -DGORILLA_ALLOY_VERSION=\"$(VERSION)\"
 OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 FRAMEWORKS := -framework Metal -framework Foundation -framework IOSurface
 BUILD := build
@@ -12,7 +15,7 @@ HOST_HEADERS := $(wildcard src/*.hpp src/*.h)
 AIR := $(patsubst kernels/%.metal,$(BUILD)/%.air,$(KERNELS))
 GGUF := $(HOME)/.cache/huggingface/hub/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/snapshots/9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b/Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf
 
-.PHONY: all test test-full clean
+.PHONY: all test test-full install dmg release-tarball clean
 all: $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib
 
 $(BUILD):
@@ -103,5 +106,19 @@ SAMPLE_CHECK_SRC := tools/sample_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache
 $(BUILD)/sample_check: $(SAMPLE_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(SAMPLE_CHECK_SRC)
 
+install: all
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -d "$(DESTDIR)$(PREFIX)/share/gorilla-alloy"
+	install -d "$(DESTDIR)$(PREFIX)/share/doc/gorilla-alloy"
+	install -m 755 $(BUILD)/gorilla-alloy "$(DESTDIR)$(PREFIX)/bin/gorilla-alloy"
+	install -m 644 $(BUILD)/gorilla-alloy.metallib "$(DESTDIR)$(PREFIX)/share/gorilla-alloy/gorilla-alloy.metallib"
+	install -m 644 LICENSE THIRD_PARTY_NOTICES "$(DESTDIR)$(PREFIX)/share/doc/gorilla-alloy/"
+
+release-tarball: all
+	./packaging/build-tarball.sh "$(VERSION)"
+
+dmg: all
+	./packaging/build-dmg.sh "$(VERSION)"
+
 clean:
-	rm -rf $(BUILD)
+	rm -rf $(BUILD) $(DIST)
