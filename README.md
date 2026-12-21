@@ -5,9 +5,8 @@
 <p align="center">
   <a href="https://github.com/michael-denyer/gorilla-alloy"><img src="https://img.shields.io/badge/GitHub-gorilla--alloy-0F172A?logo=github&logoColor=white" alt="GitHub repository"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-16A34A" alt="Apache-2.0 License"></a>
-  <img src="https://img.shields.io/badge/Apple_Silicon-Metal_4-F97316?logo=apple&logoColor=white" alt="Apple Silicon Metal 4">
-  <img src="https://img.shields.io/badge/C%2B%2B20_%2F_Obj--C%2B%2B-0-runtime-deps-38BDF8" alt="C++20 / Objective-C++ zero runtime dependencies">
-  <a href="https://michael-denyer.github.io/"><img src="https://img.shields.io/badge/website-michael--denyer.github.io-475569" alt="Personal website"></a>
+  <img src="https://img.shields.io/badge/Apple_Silicon-Metal_4-C26B32?logo=apple&logoColor=white" alt="Apple Silicon Metal 4">
+  <img src="https://img.shields.io/badge/C%2B%2B20_%2F_Obj--C%2B%2B-0--runtime--deps-0F766E" alt="C++20 / Objective-C++ zero runtime dependencies">
 </p>
 
 <p align="center">
@@ -23,6 +22,8 @@
 ---
 
 ## What is gorilla-alloy?
+
+![What gorilla-alloy does: ask via CLI or OpenAI API, gorilla-alloy runs Qwen4-35B-A3B natively on your Mac's GPU with Metal 4, and returns fast exact local answers at 270 tok/s with zero runtime dependencies](assets/overview.png)
 
 **gorilla-alloy** runs the 35-billion-parameter **Qwen4-35B-A3B** language model (`oracomputing/Qwen4-35B-A3B-Ora-GGUF`, 3.5-bit GGUF) locally on your Apple Silicon Mac at **over 270 tokens per second**.
 
@@ -230,7 +231,7 @@ See [docs/design.md](docs/design.md) for the deep-dive architecture and [docs/re
 ## Links & Branding
 
 <p>
-  <img src="assets/icon.svg" width="28" height="28" align="absmiddle" alt="gorilla-alloy icon">&nbsp;
+  <img src="assets/github-icon.png" width="28" height="28" align="absmiddle" alt="gorilla-alloy icon">&nbsp;
   <strong><a href="https://github.com/michael-denyer/gorilla-alloy">github.com/michael-denyer/gorilla-alloy</a></strong> &nbsp;·&nbsp;
   <a href="https://github.com/michael-denyer/gorilla-alloy/issues">Issues</a> &nbsp;·&nbsp;
   <a href="https://github.com/michael-denyer">Michael Denyer on GitHub</a> &nbsp;·&nbsp;
@@ -238,10 +239,10 @@ See [docs/design.md](docs/design.md) for the deep-dive architecture and [docs/re
 </p>
 
 Branding assets included in [`assets/`](assets/):
-- [`assets/icon.svg`](assets/icon.svg) — vector logo mark
 - [`assets/github-icon.png`](assets/github-icon.png) — 512×512 PNG repository/profile icon
-- [`assets/logo.png`](assets/logo.png) — horizontal hero banner
+- [`assets/logo.png`](assets/logo.png) — 1200×375 horizontal hero banner
 - [`assets/social-preview.png`](assets/social-preview.png) — 1280×640 GitHub Social Preview image
+- [`assets/overview.png`](assets/overview.png) — plain-English "what it does" overview graphic
 
 ## License
 
