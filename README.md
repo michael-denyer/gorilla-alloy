@@ -3,10 +3,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/michael-denyer/gorilla-alloy"><img src="https://img.shields.io/badge/GitHub-gorilla--alloy-0F172A?logo=github&logoColor=white" alt="GitHub repository"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-16A34A" alt="Apache-2.0 License"></a>
-  <img src="https://img.shields.io/badge/Apple_Silicon-Metal_4-C26B32?logo=apple&logoColor=white" alt="Apple Silicon Metal 4">
-  <img src="https://img.shields.io/badge/C%2B%2B20_%2F_Obj--C%2B%2B-0--runtime--deps-0F766E" alt="C++20 / Objective-C++ zero runtime dependencies">
+  <a href="https://github.com/michael-denyer/gorilla-alloy"><img src="https://img.shields.io/badge/GitHub-gorilla--alloy-0F172A?logo=github&logoColor=white" alt=""></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-16A34A" alt=""></a>
+  <img src="https://img.shields.io/badge/Apple_Silicon-Metal_4-C26B32?logo=apple&logoColor=white" alt="">
+  <img src="https://img.shields.io/badge/C%2B%2B20_%2F_Obj--C%2B%2B-0_runtime_deps-0F766E" alt="">
 </p>
 
 <p align="center">
