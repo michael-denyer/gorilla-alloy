@@ -54,48 +54,57 @@ with `g = 1` (`QuantFormat.h:256`; REF:620-627).
 
 **Q4_K (12)**: 256 elements, 144 bytes. Layout: `d:f16 | dmin:f16 | scales[12] | qs[128]`.
 `scale_min_k4(j)` (REF:420-423) unpacks the 6-bit scale and min:
-```
+
+```text
 if j < 4:  sc = scales[j] & 63;  mn = scales[j+4] & 63
 else:      sc = (scales[j+4] & 0xF) | ((scales[j-4] >> 6) << 4)
            mn = (scales[j+4] >> 4)  | ((scales[j]   >> 6) << 4)
 q = (qs[(j/2)*32 + k] >> (4*(j%2))) & 15
 x = f16(d)*sc*q - f16(dmin)*mn
 ```
+
 REF:466-477. The kernel folds this into `s = d*sc`, `m = -dmin*mn`
 (`quant_formats.h:104-121`, `FmtQ4K` at `:131`).
 
 **Q5_K (13)**: 256 elements, 176 bytes. Layout: `d:f16 | dmin:f16 | scales[12] | qh[32] | qs[128]`.
 Scales are as in Q4_K.
-```
+
+```text
 l4 = (qs[(j/2)*32 + k] >> (4*(j%2))) & 15      # qs starts at byte 48
 h1 = (qh[k] >> j) & 1                          # qh starts at byte 16
 x  = f16(d)*sc*(l4 + 16*h1) - f16(dmin)*mn
 ```
+
 REF:501-513. Kernel `FmtQ5K` at `quant_formats.h:142`.
 
 **Q6_K (14)**: 256 elements, 210 bytes. Layout: `ql[128] | qh[64] | scales[16]:int8 | d:f16`.
 The scales sit at byte 192 and `d` at byte 208 (REF:100).
-```
+
+```text
 n = j/4; r = j%4
 l4 = (ql[64n + k + 32*(r&1)] >> (4*(r>>1))) & 15
 h2 = (qh[32n + k] >> (2r)) & 3
 x  = f16(d) * scales[8n + 2r + k/16] * ((l4 | h2<<4) - 32)
 ```
+
 REF:514-528. Kernel `FmtQ6K` at `quant_formats.h:156` (Zero = 32).
 
 **IQ4_NL (20)**: 32 elements, 18 bytes. Layout: `d:f16 | qs[16]`.
 `code = k<16 ? qs[k]&15 : qs[k-16]>>4`, then `x = f16(d) * kIQ4NLValues[code]` (REF:490-500).
 
 **IQ4_XS (23)**: 256 elements, 136 bytes. Layout: `d:f16 | scales_h:u16 | scales_l[4] | qs[128]`.
-```
+
+```text
 ls = ((scales_l[j/2] >> 4*(j%2)) & 0xF) | (((scales_h >> 2j) & 3) << 4)
 code from qs[16j ..] as IQ4_NL (low nibbles k<16, high nibbles k>=16)
 x = f16(d) * (ls - 32) * kIQ4NLValues[code]
 ```
+
 REF:478-489. Kernel `FmtIQ4XS` at `quant_formats.h:201`.
 
 **IQ3_XXS (18)**: 256 elements, 98 bytes. Layout: `d:f16 | qs[64] (grid idx) | sas[8]:u32 (sign+scale words)`.
-```
+
+```text
 aux = u32 at byte 66 + 4j
 db  = f16(d) * (0.5 + (aux >> 28)) * 0.5
 for l in 0..3:
@@ -104,6 +113,7 @@ for l in 0..3:
   x[8l+i]   = db * g1[i] * (s bit i     ? -1 : 1)   i=0..3
   x[8l+4+i] = db * g2[i] * (s bit 4+i   ? -1 : 1)
 ```
+
 REF:652-666. Kernel `FmtIQ3XXS` at `quant_formats.h:291` uses `d*(1+2*scale)*0.25`,
 which is the same quantity.
 
@@ -111,7 +121,8 @@ which is the same quantity.
 Splash computes it and keeps no `ksigns_iq2xs` table.
 
 **IQ3_S (21)**: 256 elements, 110 bytes. Layout: `d:f16 | qs[64] | qh[8] | signs[32] | scales[4]`.
-```
+
+```text
 qs at 2+8j, qh[j] at 66+j, signs at 74+4j, sc = (scales[j/2] >> 4*(j%2)) & 0xF  (scales at 106)
 db = f16(d) * (1 + 2*sc)
 for l in 0..3:
@@ -120,10 +131,12 @@ for l in 0..3:
   x[8l+i]   = db * bytes(kIQ3SGrid[i1])[i] * (signs[l] bit i   ? -1 : 1)
   x[8l+4+i] = db * bytes(kIQ3SGrid[i2])[i] * (signs[l] bit 4+i ? -1 : 1)
 ```
+
 REF:555-567. Kernel `FmtIQ3S` at `quant_formats.h:241`.
 
 **IQ2_XS (17)**: 256 elements, 74 bytes. Layout: `d:f16 | qs[32]:u16 | scales[8]`.
-```
+
+```text
 sc = scales[j]   (byte 66+j)
 db0 = f16(d)*(0.5+(sc&0xF))*0.25  (l=0,1);  db1 = f16(d)*(0.5+(sc>>4))*0.25  (l=2,3)
 for l in 0..3:
@@ -131,16 +144,19 @@ for l in 0..3:
   g = bytes(kIQ2XSGrid[w & 511]) (8 bytes); s = ksigns(w >> 9)
   x[8l+i] = db[l/2] * g[i] * (s bit i ? -1 : 1)   i=0..7
 ```
+
 REF:678-692. Kernel `FmtIQ2XS` at `quant_formats.h:328`.
 
 **IQ2_S (22)**: 256 elements, 82 bytes. Layout: `d:f16 | qs[32] (idx low) | signs[32] | qh[8] | scales[8]`.
-```
+
+```text
 qs8 = 2+4j (4 bytes), signs = 34+4j (4 bytes), qh = byte 66+j, sc = byte 74+j
 db as IQ2_XS
 for l in 0..3:
   idx = qs8[l] | ((qh << (8-2l)) & 0x300)                 # 10-bit
   x[8l+i] = db[l/2] * bytes(kIQ2SGrid[idx])[i] * (signs[l] bit i ? -1 : 1)
 ```
+
 REF:678-692. Kernel `FmtIQ2S` at `quant_formats.h:346`.
 
 ### 1.2 Lookup tables, all in `runtime/metal/abi/QuantTables.h`
@@ -175,6 +191,7 @@ This layout is a performance choice and the values are identical, so a
 reimplementation can dequantise native blocks directly.
 
 Other load-time weight transforms:
+
 - **`--weights original`** (the default; `server/serve_options.py:792-806`)
   keeps BF16/F16 projections as stored. `--weights auto` converts them to Q8_0
   using `quantize_row_q8_0_ref` (`GgufImage.cpp:1017-1034`; REF:209-228).
@@ -188,6 +205,7 @@ Other load-time weight transforms:
 ### 1.4 Matmul precision and activations
 
 Splash has two GEMM tiles for GGUF formats.
+
 - **Register tile** (`runtime/metal/kernels/decode/linear_gguf_sgmatrix.metal`).
   It feeds the integer codes to bf16 simdgroup matrix ops. Each chain of 32
   inputs (16 for formats with 16-input scales) is closed by its fp32 scale,
@@ -224,6 +242,7 @@ Shapes in this section are `[rows, cols]` (safetensors order). The GGUF shapes
 in section 0 are ggml order, inner dimension first: `[2048 x 248320]` is 248320
 rows of 2048. Splash's parsed form is `DFlashDraftLayout` (`runtime/model/DFlashDraft.hpp:79-129`,
 `draftLayout` at `DFlashDraft.cpp:47-87`).
+
 - **Shape.** 5 layers. Hidden 2048, the target's. 16 query heads and 2 KV
   heads of dim 128. Intermediate 6144. `rope_theta` 1e7. Sliding window 2048
   (`SPLASH_DRAFT_SLIDING_WINDOW`). `is_causal` true. RMS eps 1e-6
@@ -239,6 +258,7 @@ rows of 2048. Splash's parsed form is `DFlashDraftLayout` (`runtime/model/DFlash
   `QwenHybridLayout.hpp:164`) and the target's Q6_K `output.weight`.
 
 Tensors loaded (`runtime/model/DraftCheckpoint.cpp:72-108`; BF16 required, `:58-66`):
+
 - **Model:** `fc` [2048, 10240], `hidden_norm` [2048], `norm` [2048],
   `candidate_selector.hidden_projection` [256, 2048],
   `candidate_selector.predecessor_codebook` [248320, 256],
@@ -276,7 +296,8 @@ are concatenated in layer order into the 10240-wide context feature. Docs:
 
 **Context.** This runs per target position, for prompt rows and for each
 cycle's retained path rows (`DFlashDraft.cpp:223-251`, `:269-295`, `:431-474`).
-```
+
+```text
 f   = concat(capture[19], capture[23], capture[27], capture[31], capture[35])   # 10240, bf16
 hc  = RMS(fc(f); hidden_norm)                                                     # 2048
 for each draft layer ℓ:
@@ -285,11 +306,13 @@ for each draft layer ℓ:
   ring_ℓ[pos mod 2048] = (k, v)                                                    # sliding window of 2048
 window[pos] = hc  (stored 4-bit, 64-groups, fp16 scale+min; used only to rebuild rings, DraftAttention.hpp:159-185)
 ```
+
 The context K/V comes straight from `hc`, with no input norm and no
 convolution.
 
 **Block.** This runs per cycle per lane, with 8 rows
 (`SPLASH_DRAFT_QUERY_ROWS 8`, `runtime/metal/abi/ExecutionGeometry.h`).
+
 - **Row 0** is the anchor: the last retained token, whose target features are
   not yet known.
 - **Rows 1..7** are the mask token: the `token_embd` row of 248077, or
@@ -298,7 +321,8 @@ convolution.
   `DraftAttention.hpp:123-134`).
 
 Per layer (`DFlashDraft.cpp:297-368`; conv kernel `runtime/metal/kernels/decode/draft.metal:7-43`):
-```
+
+```text
 x    = RMS(h; input_layernorm)
 dyn  = attention_conv.kernel_projection(x)              # [8, 512] = 2 stages x 2 taps x 128 groups
 conv(stage s, in, res):                                  # g = ch/16
@@ -315,12 +339,14 @@ c2   = conv(0, x2, -)                                    # with mlp_conv base/dy
 m    = down(act(gate(c2)) * up(c2))                      # Linear::addGateUp
 h    = conv(1, m, res=h1)
 ```
+
 The convolution's "previous row" is the previous block row only, so row 0 has
 no second tap. **UNKNOWN (not re-checked):** whether `act` is SiLU. It is the
 standard Qwen MLP and `addGateUp` is shared with the target, so SiLU is very
 likely.
 
 **Head.** `DFlashDraft.cpp:370-423`.
+
 1. Take block rows 1..7, the 7 proposal rows (`SPLASH_DRAFT_PROPOSAL_TOKENS 7`).
    The anchor row gets no logits.
 2. Apply `RMS(.; norm)`.
@@ -345,6 +371,7 @@ differently from splash. That changes speed only, not greedy output (section 3).
 
 `ops::DraftVocabulary{leading, trailing}` defines `holds(t) = t < leading || t >= trailing`
 (`runtime/ops/DraftSelector.hpp:98-119`).
+
 - **Subset:** `kQwenDraftVocabulary{148288, 248000}`, ids [0, 148288) plus
   [248000, 248320) (`runtime/model/QwenHybridLayout.hpp:32`).
 - **Narrow:** `kQwenNarrowDraftVocabulary{95744, 248000}` (`:37`).
@@ -364,20 +391,24 @@ as the unary scores, merged across shards (`draft_select_edges`,
 
 The edge from predecessor candidate `a` (from position `p-1`, or the anchor
 alone for `p = 0`) to candidate `b` is
-```
+
+```text
 edge[p][a][b] = Σ_d pred_cb[tok_a][d] * s_p[d] * succ_cb[tok_b][d]    (d < 256)
 ```
 
 The probabilities (`sampling.metal:1702-1727`) are
-```
+
+```text
 score = unary[p][b] + edge[p][a][b]   (softcap: none for this draft)
 q[p][a][b] = softmax_b(score)
 ```
+
 The tree keeps each predecessor's `SPLASH_TREE_CHILDREN = 4` most likely
 children (`runtime/metal/abi/Sampling.h:259-271`).
 
 **Tree growth** (`draft_select_tree`, `sampling.metal:1411-1515`, `:1671`;
 params `Sampling.h:273-330`):
+
 - Entries are taken best first by an estimate that the target accepts the
   path: `sigmoid(slope*logit(q) + intercept[p])`, capped and calibrated online
   (`DraftCalibration`, `DraftSelector.hpp:73-94`).
@@ -402,6 +433,7 @@ row count per lane depends on `--verify-rows` (section 3.1).
 The target forward of a decode step is the prefill forward over the lanes'
 packed tree rows (`docs/internals.md:768-800`). A lane verifies its anchor plus
 up to 15 proposed rows, at most 16 (`docs/internals.md:802-812`).
+
 - **`--verify-rows auto`** (the default) picks rows per cycle by measured cost
   and learned acceptance.
 - **`--verify-rows all`** "verifies every eligible row of each lane's draft
@@ -420,6 +452,7 @@ row 0, parent, depth}`, and `SplashLaneRows {first, rows}`
 (`runtime/metal/abi/VerifyTree.h:3-45`). Row 0 is the anchor, at depth 0.
 
 **Target-side tree handling** (`docs/internals.md:786-800`, `:832-842`):
+
 - **RoPE position** is `anchor_pos + depth` (`rope_build_tree_tables`).
 - **Attention.** A row attends to the history window at its position plus its
   ancestors and itself in the block. K/V is written at the row's own slot
@@ -439,7 +472,8 @@ row's path (`docs/api.md:326-334`). A thinking-budget cutoff may override a
 row's selection by depth (`sampling.metal:2120-2168`).
 
 **Acceptance.** `decode_accept_tree`, one thread per lane (`sampling.metal:2173-2214`):
-```
+
+```text
 path = [0]; accepted = 0; row = 0
 loop:
   tok  = selected[row]
@@ -453,6 +487,7 @@ for i in 0..kept-1:
 accepted_count = min(accepted, kept); retained = kept
 retained_rows  = ancestors[path[kept-1]]            # mask of the path's rows
 ```
+
 This is plain greedy tree speculative decoding. The emitted tokens are the
 target's selections along the longest path whose draft tokens match, plus one
 bonus token. For sampled lanes, the rejection-sampling rule is documented at
@@ -462,6 +497,7 @@ bonus token. For sampled lanes, the rejection-sampling rule is documented at
 
 The design keeps no per-row state snapshots. It double-buffers state and
 records a tape.
+
 - **Cells and tapes.** Each lane has two state cells (parities). Each cell
   carries a **tape** after its state, for every GDN layer and up to 16 rows.
   The tape holds conv inputs `[conv_dim]` bf16, `k|v` rows bf16, decay

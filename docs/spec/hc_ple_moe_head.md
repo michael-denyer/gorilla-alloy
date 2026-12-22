@@ -79,10 +79,11 @@ Load order and roles: `runtime/model/Qwen4Exp.cpp:28-38` (readHyper) and `:239-2
 
 ## 1. Embedding and stream initialisation
 
-```
+```text
 e[H]       = bf16( decode_f32(token_embd[tok]) )      # token >= vocab -> row 0
 streams[S][H] (F32) : streams[s][d] = f32(e[d])       # for every s; no scaling
 ```
+
 - The gather decodes each element to F32 and rounds it once to the destination type
   (`runtime/metal/kernels/shared/embedding.metal:9-17`). Out-of-range tokens read row 0 (`:14`).
   The destination is bf16 because `residualElement()` is BFloat16 when `ffnEndsOnResidual` is true (default)
@@ -104,7 +105,7 @@ The streams are the residual. They stay F32 `[rows][S][H]` for the whole step
 
 `P` holds `norm[W]` F32, `down[R][W]` (Q8_0), `up[W][R]` (Q8_0), and optionally `inject[S][W]` F32.
 
-```
+```text
 # (a) optional fused combine of the previous block's output (see 2.2)
 if combine: for s,d: streams[s][d] = streams[s][d] + f32(branch[d]) * w_prev[s]   # stored back
 
@@ -126,7 +127,9 @@ g[c]         = bf16(gate_acc[c])
 # (e) stream average into the block input
 x_in[d]      = bf16( ( Σ_{s=0..3, in order} f32(n[s][d]) * σ(f32(g[s*H+d])) ) / 4 )
 ```
+
 Citations:
+
 - (b): `hyper_connection.metal:152-170` (decode kernel `hyper_norm_stream_rows`), formula at `:166` and `:169`,
   bf16 store at `:170`. Loaded (>64 rows) kernel: `:79-93`. The host requires an F32 norm and the default epsilon
   (`runtime/ops/HyperConnection.cpp:66-69`).
@@ -148,9 +151,11 @@ Shapes of the projections: down `[256 x 8192]` and up `[8192 x 256]`, from
 ### 2.2 Injection back into the streams
 
 After a block (mixer or FFN) writes `branch[H]` (bf16), every stream gets
-```
+
+```text
 streams[s][d] = streams[s][d] + f32(branch[d]) * w[s]     # w = that block's mix's w_new (F32)
 ```
+
 (`hyper_connection.metal:51`, the combine kernel at `:319-332`, the fused form in the next norm at `:141-151`.)
 Each threadgroup reads the previous weights before the mix overwrites them with its own (`:146`, `:192-196`).
 There is no separate "post" scaling. The mixer and the MoE write `branch` with no residual: the mixer gets
@@ -164,7 +169,7 @@ The decode step runs through the same layer loop as prefill (`QwenTarget.hpp:759
 layer) (`Qwen4ExpTarget.cpp:226-233`). With `draftReadsNextMix = true` (`Qwen4Exp.hpp:200`), this means: the FFN
 combine of layer 0 is a separate kernel, and every other FFN combine is fused into the next mix's norm.
 
-```
+```text
 streams = init(e)                                                # §1
 for L in 0..39:
   if L == 1: PLE(streams)                                        # §4, adds into streams
@@ -176,6 +181,7 @@ for L in 0..39:
 (h_final, _) = Mix(streams, output_hc, combine = true, branch=branch_ffn[39], w_prev=w_ffn[39], no inject)
 logits = output.weight · h_final                                 # §3
 ```
+
 Citations: PLE then mixer mix at `Qwen4ExpTarget.cpp:247-288`. The mixer mix combines iff `index &&
 defersCombine(index-1)` (`:276`). The FFN mix always combines (`:289`). The separate combine happens when not
 deferred (`:366-367`). The final mix is at `:385-396`, with `combines = defersCombine(39)`, which is true.
@@ -207,7 +213,8 @@ and two give the same bits (`hyper_connection.metal:117-119`).
 ### 4.1 Hash: 16 table rows per token
 
 Metadata comes from `qwen4exp.ple.*` (`runtime/model/Qwen4Exp.cpp:103-127`; checks at `:81-98`):
-```
+
+```text
 m = layer_multipliers = [23703573157769, 20109073645365, 8052911324071]
 O = head_offsets      = [0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771,
                          80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747]
@@ -217,8 +224,10 @@ eos = ple.eos_token_id = 248044       (layout pleEosToken = stopTokens[0], Qwen4
 image_token_id = 248056               (only checked against the layout; never used in the hash)
 table rows = 160003584                (rows of per_layer_token_embd)
 ```
+
 For a token at absolute position `p`:
-```
+
+```text
 c[0] = tok[p]                                   # the current token is never replaced, even if it is EOS
 cut = false
 for back in 1..2:
@@ -231,6 +240,7 @@ h3 = h2 XOR (c[2]*m[2])
 for g in 0..7: idx[g]     = (h2 % V[g])     + O[g]       # heads 0-7: 2-gram
 for g in 0..7: idx[8+g]   = (h3 % V[8+g])   + O[8+g]     # heads 8-15: 3-gram
 ```
+
 At the sequence start the first token hashes `[t0, eos, eos]` and the second `[t1, t0, eos]`.
 The CPU version runs for prefill (`runtime/model/Qwen4Steps.cpp:473-498`, start cut at `:483-486`).
 The GPU version runs for decode (`runtime/metal/kernels/shared/ngram_embedding.metal:208-249`) and reads the
@@ -244,12 +254,13 @@ the buffers. The GGUF path uses the metadata values above.
 
 ### 4.2 Gather, key and value
 
-```
+```text
 rows[16][128] = bf16( decode_f32(per_layer_token_embd[idx[h]]) )   # IQ4_NL: f32(d)*f32(kIQ4NLValues[q]), then bf16
 r[2048]       = concat_h rows[h]                                    # head-major: r[h*128 + i]
 k[W]   = bf16( ple_key   · r )      # [8192 x 2048] BF16 weights, stream-major k[s*H+d]
 val[H] = bf16( ple_value · r )      # [2048 x 2048] BF16 weights
 ```
+
 Gather: `Qwen4ExpTarget.cpp:626-640` (Embedding::add with `count = rows·16`, 128-wide rows). The IQ4_NL decode
 is at `gguf_embedding_formats.h:133-139`. The projections are at `Qwen4ExpTarget.cpp:254-255` and their shapes at
 `Qwen4Exp.cpp:250-251` and `GgufImage.cpp:828-829`. A streamed table (`--ple-memory` on) stages the same rows
@@ -259,7 +270,8 @@ and gathers them through the same kernel (`Qwen4ExpTarget.cpp:631-639`). The run
 ### 4.3 Gate (`ngram_embedding_gate`, `ngram_embedding.metal:17-86`)
 
 `x = streams` (F32, the raw residual after layer 0's FFN combine, not normalized):
-```
+
+```text
 for s in 0..3:
   ks = rsqrt( Σ_d f32(k[s][d])^2 / H + 1e-6 )
   qs = rsqrt( Σ_d x[s][d]^2     / H + 1e-6 )
@@ -273,6 +285,7 @@ for s, d:
   cs          = rsqrt( gate_s*gate_s*vss / H + 1e-6 )                   # RMS of gv, computed analytically
   cin[s][d]   = bf16( gv * cs * conv_norm[s*H+d] )                      # bf16 [W] convolution input
 ```
+
 Lines: norms `:44-55`, dot `:58`, score and gate `:64-65`, value norm `:68-78`, outputs `:82-83`. The three norm
 vectors are F32 with the default epsilon (`runtime/ops/NgramEmbedding.cpp:71-74`).
 
@@ -281,13 +294,15 @@ vectors are F32 with the default epsilon (`runtime/ops/NgramEmbedding.cpp:71-74`
 `NgramShape{hidden=2048, streams=4, taps=4, dilation=pleNgram=3}` (`Qwen4ExpTarget.cpp:25-27`;
 `runtime/ops/NgramEmbedding.hpp:23-32`). History = (taps-1)·dilation = **9 rows**
 (`QwenHybridLayout.hpp:320-328`).
-```
+
+```text
 # per channel c in [0, 8192), taps[c][k] F32 (ple_conv1d widened), k = 0..3
 # hist[0..8][W] bf16: the 9 previous rows' cin, hist[8] = the previous token's
 in(t) = t >= 0 ? cin_row(t) : hist[9 + t]
 sum   = Σ_{k=0..3, in order} taps[c][k] * f32(in( -(3-k)*3 ))    # k=0: 9 back, 1: 6 back, 2: 3 back, 3: current row
 streams[s][d] += gated[s][d] + silu(sum)                          # c = s*H + d; F32; no extra scale
 ```
+
 Tap indexing: `taps[c·taps + k]` reads `(taps-1-k)·dilation` rows back (`:91-93`, `:128-131`). The add is at
 `:133`. It reaches all four streams of layer 1 before layer 1's mixer mix (`Qwen4ExpTarget.cpp:247-276`), and
 the layer-1 mixer mix runs without a combine, because the layer-0 combine already ran (§2.3).
@@ -313,12 +328,14 @@ the layer-1 mixer mix runs without a combine, because the layer-0 combine alread
 Input `y[H]` bf16 is the FFN mix output (`Qwen4ExpTarget.cpp:162`).
 
 ### 5.1 Router, selection, weights (`moe_route_select_f32`, `runtime/metal/kernels/shared/moe.metal:38-139`, `:205`)
-```
+
+```text
 logit[e] = Σ_k f32(y[k]) * W_router[e][k]       # e < 256, F32 weights, F32 accumulation, F32 output
 sel[0..7] = top-8 of logit: rank r takes the highest remaining score; ties go to the LOWER expert id
 l_max = logit[sel[0]]
 w_r   = exp2((logit[sel[r]] - l_max)*1.44269504089) / Σ_{q<8} exp2((logit[sel[q]] - l_max)*1.44269504089)
 ```
+
 - The router is a fp32 float projection (`runtime/ops/MoE.cpp:569-578`). The kernel uses simdgroup 8×8 MMA with
   exact operands: bf16 activations widened, weights F32, so results differ from fp64 only by fp32 accumulation
   (`runtime/metal/kernels/shared/gguf_float.metal:1-9`). F32 weights that are all BF16-exact may load as BF16,
@@ -333,12 +350,14 @@ w_r   = exp2((logit[sel[r]] - l_max)*1.44269504089) / Σ_{q<8} exp2((logit[sel[q
   route 8 of the row, with expert id 256 (`:76-88`; `runtime/ops/MoE.hpp:73-78`).
 
 ### 5.2 Expert SwiGLU (every routed expert and the shared one; intermediate 512)
-```
+
+```text
 gate_e[512] = bf16( scale_g * (Wg_e · y) )            # F32 accumulate
 up_e[512]   = bf16( scale_u * (Wu_e · y) )
 act[n]      = bf16( f32(up_e[n]) * silu(f32(gate_e[n])) )      # silu(g) = g/(1+exp2(-g*log2e)), then times up
 out_e[2048] = bf16( scale_d * (Wd_e · act) )
 ```
+
 - The activation is `MoeSiluGate::value(up, gate) = up * splash_silu(gate)` on the bf16 gate and up values
   (`runtime/metal/kernels/shared/moe_gguf.metal:175-182`, `:250-255`, `:302-308`). The down projection writes bf16
   (`:59-77`, `:120`, `:127`).
@@ -349,9 +368,11 @@ out_e[2048] = bf16( scale_d * (Wd_e · act) )
   (`GgufImage.cpp:352-362`).
 
 ### 5.3 Combine
-```
+
+```text
 branch[d] = bf16( 0 + Σ_{slot=0..8 in route order: ranks 0..7, then shared} w_slot * f32(out_slot[d]) )
 ```
+
 `moe_combine_value` and `moe_combine` (`moe.metal:440-474`), or `moe_combine_vec`, which keeps the same order
 (`:476-510`). The residual is the zero row. `branch` then enters the streams through §2.2.
 

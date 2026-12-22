@@ -24,6 +24,7 @@ and logits on a fixed token sequence, so a single near-tie flip cannot make the
 rest of a sequence diverge.
 
 The tool (`dev/benchmarks/teacher_logits.mm:1-46`):
+
 - **Input.** `TOKENS` is a raw little-endian `uint32` id file, read as is,
   with no BOS and no template.
 - **Windows.** For each `--window END:ROWS`, a cold request prefills ids
@@ -66,6 +67,7 @@ separate clone at `5ec5eb71`.
 not specified in these files, so a from-scratch engine cannot match it.
 Whether bf16 KV is accepted for this model is unconfirmed until the first run;
 `--kv-format` lists int8|bf16|nvfp4.
+
 ```sh
 # Prereq: /tmp/q4e-ref/seq.u32 = prompt ids + continuation ids, uint32 LE, >= END+1 ids (here >= 1065).
 mkdir -p /tmp/q4e-ref
@@ -74,7 +76,9 @@ make -C ~/src/splash-pr teacher-logits \
   TEACHER_LOGITS_ARGS='/tmp/q4e-ref/seq.u32 /tmp/q4e-ref/splash --window 1064:1024 --kv-format bf16 --state-format fp32 --activations bf16 --weights original --ple-memory off'
 # -> /tmp/q4e-ref/splash-1064.f32  (1025 rows x 248320 fp32, positions 39..1063)
 ```
+
 Two variables matter:
+
 - `MODEL_ROOT` resolves through `install/models.py --model ... link`. Its
   resolved installation is
   `install/models/.resolved/9e465ed06c04612001aa031e4bdebbede2c1a645ec1eda3578b0e1c894072b89/`,
@@ -87,6 +91,7 @@ on its own through its prerequisite rule. The rule exists at
 `dev/native.mk:649`, but the make was not run.
 
 Use these logits for a token-identity check like this:
+
 1. At each position, compare the new engine's greedy argmax with splash's.
 2. Treat positions where splash's top-1/top-2 fp32 margin is tiny (e.g.
    < 1e-2) as near-ties and report them separately. Splash itself is not
@@ -96,6 +101,7 @@ Use these logits for a token-identity check like this:
 
 Use this when you need an end-to-end greedy continuation, for example to build
 the sequence for 2.1.
+
 ```sh
 ~/src/splash-pr/splash serve \
   --model oracomputing/Qwen4-35B-A3B-Ora-GGUF:3.5bpw \
@@ -104,6 +110,7 @@ the sequence for 2.1.
   --kv-format bf16 --state-format fp32 --cached-states exact \
   --activations bf16 --weights original --ple-memory off
 ```
+
 Each flag, with its source:
 
 | Flag | Effect | Source |
@@ -121,6 +128,7 @@ Do **not** set `--sampling-default`, `--thinking-token-budget` or
 `--strict-thinking` stays off by default.
 
 Per-request rules (`docs/api.md:387-442`; `serve_options.py:1257-1262`):
+
 - Send **one request at a time**, on an otherwise idle server with memory to
   spare.
 - Give each request a fresh, unique `cache_salt`, so that no prefix-cache or
@@ -162,6 +170,7 @@ The server renders it with HF `apply_chat_template(..., tokenize=False)`
 and then encodes the string (2.4).
 
 Mapping from request effort to template variables (`server/chat_templates.py:153-194`):
+
 - `reasoning_effort: "high"` becomes `{enable_thinking: True, reasoning_effort: "high", add_generation_prompt: True}`.
 - `"none"` (or `"off"`, `server/chat_format.py:33`) becomes `enable_thinking: False`,
   which the template renders as effort `off`.
@@ -182,7 +191,8 @@ I rendered these offline on the CPU with splash's venv
 `apply_chat_template(chat_template=<that file>, tokenize=False, add_generation_prompt=True, ...)`,
 then encoded with `add_special_tokens=False`, for content `"Hello"`. The
 server's own `_apply_chat_template` wrapper was not exercised.
-```
+
+```text
 effort high (enable_thinking=True, reasoning_effort="high"):
 <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>
 [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198,
@@ -193,7 +203,9 @@ effort none/off (enable_thinking=False):
 [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
  248045, 846, 198, 9419, 248046, 198, 248045, 74455, 198, 248068, 248069]    # 24 ids
 ```
+
 Template details:
+
 - The effort system block always comes first.
 - A caller's own system or developer message becomes a **second**
   `<|im_start|>system\n...<|im_end|>\n` block (`:185-187`).
@@ -231,9 +243,9 @@ special tokens, unlike generation (`:233-235`).
 
   | id | token | role |
   |---|---|---|
-  | 248044 | `<|endoftext|>` | stop |
-  | 248045 | `<|im_start|>` | |
-  | 248046 | `<|im_end|>` | stop |
+  | 248044 | `<\|endoftext\|>` | stop |
+  | 248045 | `<\|im_start\|>` | |
+  | 248046 | `<\|im_end\|>` | stop |
   | 248068 | `<think>` | |
   | 248069 | `</think>` | |
 
@@ -245,6 +257,7 @@ special tokens, unlike generation (`:233-235`).
 ## 3. Why greedy can still differ, and what stays fixed
 
 From `docs/api.md:387-442` and `docs/models.md:1322-1327`, `:1434-1440`:
+
 - **MoE tiles.** On a GGUF MoE target, an expert that a step routes at most
   two rows to runs on the column tile, which sums in a different order than
   the staged matmul. So a row's logits depend on which other rows share the
@@ -272,6 +285,7 @@ From `docs/api.md:387-442` and `docs/models.md:1322-1327`, `:1434-1440`:
 `long` prompts) and `models.json`. There are three result directories under
 `bench/results/`: `20261220-012419`, `20261220-012612` and
 `20261220-recommended`.
+
 - **Per-run files.** `meta.json` holds splash commit `5ec5eb71`, M5 Pro 64 GB,
   3 rounds, `max_tokens` 512 (long: 256). `requests.jsonl` has one row per
   request. `starts.jsonl` holds full `/status` at each start. `*.log` holds
