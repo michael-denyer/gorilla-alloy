@@ -50,6 +50,7 @@ constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
 constexpr int kIoTimeoutSec = 30; // without progress by the client; not applied while generating
 constexpr int kMaxJsonDepth = 64;
+constexpr size_t kMaxModelBytes = 1024; // every chunk of a stream repeats the name
 constexpr uint32_t kDefaultMaxTokens = 512;
 
 volatile sig_atomic_t gStopRequested = 0;
@@ -712,6 +713,7 @@ ChatRequest parseChatRequest(const std::string &body, const std::string &default
   req.model = defaultModel;
   if (const JsonValue *m = root.get("model"); m && !m->isNull()) {
     if (!m->isString()) throw std::runtime_error("model must be a string");
+    if (m->str.size() > kMaxModelBytes) throw std::runtime_error("model is too long");
     req.model = m->str;
   }
 

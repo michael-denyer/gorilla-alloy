@@ -237,8 +237,8 @@ def start_chat(host, port, prompt, **params):
 def check_stalled_reader(host, port, base):
     """A client that stops reading its stream delays nobody else, and still gets all of it later."""
     prompt = "Write a long essay about the ocean."
-    # Every chunk repeats `model`, so the reply is far larger than the socket's buffers.
-    stalled = start_chat(host, port, prompt, model="m" * 100_000, max_tokens=64, stream=True)
+    # Every chunk repeats `model`, with six bytes for each of these, so the reply does not fit the socket's buffers.
+    stalled = start_chat(host, port, prompt, model="\x01" * 1024, max_tokens=200, stream=True)
     time.sleep(0.5)
     t0 = time.monotonic()
     chat(base, "Say hi.", timeout=20.0, max_tokens=1)
@@ -249,7 +249,7 @@ def check_stalled_reader(host, port, base):
     assert events[-2:] == ["data: [DONE]", ""], f"the stalled stream was cut short: {events[-1][-200:]!r}"
     deltas = [json.loads(e[len("data: ") :])["choices"][0]["delta"] for e in events[:-2]]
     streamed = "".join(d.get("content", "") for d in deltas)
-    assert streamed == content(chat(base, prompt, max_tokens=64)), f"the stalled stream lost text: {streamed!r}"
+    assert streamed == content(chat(base, prompt, max_tokens=200)), f"the stalled stream lost text: {streamed!r}"
     return waited
 
 
@@ -482,6 +482,11 @@ def main():
             body={"messages": [{"role": "user", "content": "hi"}], "temperature": -1.0},
         )
         assert st400c == 400 and "error" in err400c, f"expected 400 on negative temp, got {st400c} {err400c}"
+
+        hi = [{"role": "user", "content": "hi"}]
+        long_name = {"messages": hi, "max_tokens": 1, "model": "m" * 1025}
+        st400d, err400d = http_req(base, "POST", "/v1/chat/completions", body=long_name)
+        assert st400d == 400 and "error" in err400d, f"expected 400 on a long model name, got {st400d} {err400d}"
 
         # 413 Payload Too Large (header check, no need to transmit 20 MB)
         with socket.create_connection((args.host, port), timeout=5.0) as sock:
