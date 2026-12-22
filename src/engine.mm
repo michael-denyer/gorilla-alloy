@@ -406,8 +406,8 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
     } else {
       st.S = f(32 * 128 * 128, "gdn-state");
       st.conv = f(3 * 8192, "gdn-conv");
-      st.tape[0] = f(uint64_t(R) * kGdnTapeStride, "gdn-tape0");
-      st.tape[1] = f(uint64_t(R) * kGdnTapeStride, "gdn-tape1");
+      st.tape[0] = gpu_->alloc(kGdnTapeBytes, "gdn-tape0");
+      st.tape[1] = gpu_->alloc(kGdnTapeBytes, "gdn-tape1");
     }
   }
 

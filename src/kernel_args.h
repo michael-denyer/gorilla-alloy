@@ -30,12 +30,8 @@ struct MatmulArgs {
 // groups[kGroupActive] experts have slots, listed in order from groups[kGroupActive + 1].
 #define kGroupActive (257 + 16 * 9)
 
-// GDN tape row: raw qkv [8192] | k [16][128] | v [32][128] | decay [32] | beta [32].
-#define kGdnTapeK 8192
-#define kGdnTapeV (8192 + 2048)
-#define kGdnTapeDecay (8192 + 2048 + 4096)
-#define kGdnTapeBeta (kGdnTapeDecay + 32)
-#define kGdnTapeStride (kGdnTapeBeta + 32)
+// Bytes of a GDN step tape for 16 rows; gdn_fused.metal has its layout.
+#define kGdnTapeBytes 461824
 
 // attn_decode_gqa8 takes a row's tokens kAttnSplit at a time, a threadgroup for
 // each KV head, and attn_combine_f4 merges them. For dense context (p <= 2050) up to 33 splits

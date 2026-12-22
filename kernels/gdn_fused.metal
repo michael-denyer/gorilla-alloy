@@ -26,18 +26,18 @@ constant constexpr uint kGdnConvDim = 8192;
 constant constexpr float kGdnEps = 1e-6f;
 constant constexpr float kGdnLog2e = 1.44269504089f;
 
-// Compact bfloat tape byte offsets inside st.tape[0/1] (allocated 921,600 B):
+// Compact bfloat tape byte offsets inside st.tape[0/1]:
 //   inputs: bfloat[16][8192]  @ 0         (262,144 B)
 //   k:      bfloat[16][2048]  @ 262,144   ( 65,536 B)
 //   v:      bfloat[16][4096]  @ 327,680   (131,072 B)
 //   decay:  float[16][32]     @ 458,752   (  2,048 B)
 //   beta:   bfloat[16][32]    @ 460,800   (  1,024 B)
-// Total: 461,824 B.
 constant constexpr ulong kTapeOffInputs = 0;
 constant constexpr ulong kTapeOffK = 262144;
 constant constexpr ulong kTapeOffV = 327680;
 constant constexpr ulong kTapeOffDecay = 458752;
 constant constexpr ulong kTapeOffBeta = 460800;
+static_assert(kTapeOffBeta + 16 * kGdnValHeads * sizeof(bfloat) == kGdnTapeBytes, "the tape fills its buffer");
 
 inline float gdn_sigm(float x) { return 1.f / (1.f + fast::exp2(-kGdnLog2e * x)); }
 inline float gdn_silu(float x) { return x / (1.f + fast::exp2(-kGdnLog2e * x)); }
