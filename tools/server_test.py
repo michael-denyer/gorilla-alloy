@@ -17,7 +17,8 @@ Verifies:
      across two requests (and differs from a different seed).
   8. Stop sequences (string and array, non-streaming and streaming) truncate
      before the stop string with finish_reason="stop".
-  9. max_tokens enforcement with finish_reason="length".
+  9. max_tokens enforcement with finish_reason="length", and replies that stay valid
+     UTF-8 when the limit cuts a character.
  10. Clean SIGTERM shutdown (exit code 0).
 
 Standard library only (Python 3.9+).
@@ -126,6 +127,29 @@ def check_chunk_size_overflow(host, port):
         )
         reply = sock.recv(4096).decode("utf-8", errors="replace")
     assert reply.startswith("HTTP/1.1 413 "), f"expected 413, got {reply!r}"
+
+
+def check_replies_are_utf8(host, port, base):
+    """Whatever bytes go into a reply, its body is UTF-8, and streaming gives the same text."""
+    # The server echoes `model`: valid characters at the edges of each length, then broken ones.
+    raw = "\x7f\x80\u07ff\u0800\ud7ff\ue000\uffff\U00010000\U0010ffff".encode()
+    for broken in ("80", "c0af", "c3", "e08080", "e697", "eda080", "f0808080", "f09f98", "f4908080", "f8", "ff"):
+        raw += bytes.fromhex(broken) + b"."
+    body = b'{"model": "%s", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}' % raw
+    status, reply = http_req(base, "POST", "/v1/chat/completions", body=body)
+    assert status == 200 and reply["model"] == raw.decode("utf-8", errors="replace"), f"{status} {reply}"
+
+    prompt = "Reply with only these emoji, in this order: \U0001f98a\U0001f41d\U0001f9ca\U0001f335\U0001f6f8"
+    cut = 0
+    for limit in range(1, 13):
+        params = {"messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": limit}
+        plain = content(chat(base, prompt, max_tokens=limit))
+        chunks = http_sse(host, port, "/v1/chat/completions", {**params, "stream": True})
+        streamed = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+        assert plain == streamed, f"max_tokens={limit}: {plain!r} != {streamed!r}"
+        cut += plain.endswith("\ufffd")
+    assert cut > 0, "no limit cut a character, so this prompt no longer tests anything"
+    return cut
 
 
 def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, four_bit):
@@ -491,7 +515,11 @@ def main():
             s2, c_r2 = f2.result(timeout=60.0)
         assert s1 == 200 and s2 == 200, f"concurrent requests failed: {s1}, {s2}"
         assert c_r1["id"] != c_r2["id"]
-        print("      max_tokens=8, multi-turn recall, and concurrent serialization passed", flush=True)
+        cut = check_replies_are_utf8(args.host, port, base)
+        print(
+            f"      max_tokens=8, multi-turn recall, concurrent serialization, and UTF-8 at {cut} cut characters passed",
+            flush=True,
+        )
 
         # 9. Multi-turn prefix reuse (cache_n > 0 and exact match vs cold)
         print("[9/10] Testing multi-turn prefix reuse (live + prompt snapshot)...", flush=True)

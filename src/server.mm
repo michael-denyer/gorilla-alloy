@@ -310,11 +310,40 @@ private:
   size_t i_ = 0;
 };
 
+// s with every byte sequence that is not UTF-8 replaced by U+FFFD. Tokens hold bytes, so
+// max_tokens can cut a character, and sampling can follow half of one with something else.
+std::string validUtf8(const std::string &s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    const unsigned char lead = static_cast<unsigned char>(s[i]);
+    const size_t length = lead < 0x80                    ? 1
+                          : lead >= 0xC2 && lead <= 0xDF ? 2
+                          : (lead & 0xF0) == 0xE0        ? 3
+                          : lead >= 0xF0 && lead <= 0xF4 ? 4
+                                                         : 0;
+    // The second byte's range rules out overlong forms, surrogates and values past U+10FFFF.
+    unsigned char low = lead == 0xE0 ? 0xA0 : lead == 0xF0 ? 0x90 : 0x80;
+    unsigned char high = lead == 0xED ? 0x9F : lead == 0xF4 ? 0x8F : 0xBF;
+    size_t have = 1;
+    while (have < length && i + have < s.size()) {
+      const unsigned char next = static_cast<unsigned char>(s[i + have]);
+      if (next < low || next > high) break;
+      low = 0x80, high = 0xBF;
+      ++have;
+    }
+    if (have == length) out.append(s, i, have);
+    else out += "\xEF\xBF\xBD";
+    i += have;
+  }
+  return out;
+}
+
 std::string jsonEscape(const std::string &s) {
   std::string out;
   out.reserve(s.size() + 2);
   out += '"';
-  for (unsigned char c : s) {
+  for (unsigned char c : validUtf8(s)) {
     switch (c) {
     case '"': out += "\\\""; break;
     case '\\': out += "\\\\"; break;
