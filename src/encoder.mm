@@ -93,6 +93,7 @@ void Encoder::dispatch(const std::string &kernel, std::initializer_list<BufView>
   bind(kernel, buffers, bytes, byteCount);
   [enc_ dispatchThreadgroups:grid threadsPerThreadgroup:group];
   profiled(kernel);
+  if (gpu_.profiling && gpu_.afterDispatch) gpu_.afterDispatch(kernel, buffers, grid);
 }
 
 void Encoder::dispatchThreads(const std::string &kernel, std::initializer_list<BufView> buffers, MTLSize threads,

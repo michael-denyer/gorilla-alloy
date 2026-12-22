@@ -1,10 +1,15 @@
-// Verification and profiling tool for chunked prefill vs 16-row Engine::forward.
+// Times chunked prefill against 16-row Engine::forward and checks that both leave the same state and logits. For the
+// check the chunked path takes the 16-row path's experts at every layer, so that only rounding separates the two:
+// without that, one near tie between two experts changes everything after it. The limits are about twice what LICENSE
+// gives; another text can exceed them, on a few tokens that rounding changes a lot.
+#include "../src/dequant.hpp"
 #include "../src/encoder.hpp"
 #include "../src/engine.hpp"
 #include "../src/prefill.hpp"
 #include "../src/tokenizer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -24,55 +29,127 @@ double elapsedMs(Clock::time_point a, Clock::time_point b) {
   return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
+using Layers = std::vector<std::vector<float>>;
+
 struct Snapshot {
-  std::vector<float> logits;
-  uint32_t argmax = 0;
-  std::vector<std::vector<float>> S;
-  std::vector<std::vector<uint16_t>> conv;
-  std::vector<std::vector<int8_t>> kCodes, vCodes;
-  std::vector<std::vector<float>> kScales, vScales;
-  std::vector<float> pleHist;
+  Layers logits, pleHist;                 // one entry
+  Layers gdnState, conv;                  // by GDN layer
+  Layers keys, values, qsaIndex;          // by attention layer
 };
 
-Snapshot capture(const Engine &eng, uint32_t nTok, uint32_t logitRow, uint32_t convHalf) {
+std::vector<float> floats(BufView v, size_t n) {
+  const auto *p = reinterpret_cast<const float *>(v.host);
+  return {p, p + n};
+}
+
+std::vector<float> bf16Floats(const uint8_t *bytes, size_t n) {
+  const auto *p = reinterpret_cast<const uint16_t *>(bytes);
+  std::vector<float> out(n);
+  std::transform(p, p + n, out.begin(), bf16ToFloat);
+  return out;
+}
+
+// [nTok][2][256] int8 codes, each group of 256 with its scale.
+std::vector<float> cached(BufView codes, BufView scales, uint32_t nTok) {
+  const auto *c = reinterpret_cast<const int8_t *>(codes.host);
+  const auto *s = reinterpret_cast<const float *>(scales.host);
+  std::vector<float> out(size_t(nTok) * 512);
+  for (size_t i = 0; i < out.size(); ++i) out[i] = c[i] * s[i / 256];
+  return out;
+}
+
+Snapshot capture(const Engine &eng, uint32_t nTok, const std::vector<float> &logits) {
   Snapshot sn;
-  const float *lp = reinterpret_cast<const float *>(eng.s.logits.host) + size_t(logitRow) * Engine::kVocab;
-  sn.logits.assign(lp, lp + Engine::kVocab);
-  sn.argmax = uint32_t(std::max_element(sn.logits.begin(), sn.logits.end()) - sn.logits.begin());
+  sn.logits = {logits};
+  sn.pleHist = {floats(eng.s.pleHist, 9 * 8192)};
   constexpr uint64_t kConvHalfBytes = 3ull * 8192 * 2;
-  for (uint32_t L = 0; L < Engine::kLayers; ++L) {
-    const LayerState &st = eng.state[L];
-    if ((L + 1) % 4 == 0) {
-      const size_t nBytes = size_t(nTok) * 2 * 256;
-      const size_t nSc = size_t(nTok) * 2;
-      sn.kCodes.emplace_back(reinterpret_cast<const int8_t *>(st.kCodes.host),
-                             reinterpret_cast<const int8_t *>(st.kCodes.host) + nBytes);
-      sn.vCodes.emplace_back(reinterpret_cast<const int8_t *>(st.vCodes.host),
-                             reinterpret_cast<const int8_t *>(st.vCodes.host) + nBytes);
-      sn.kScales.emplace_back(reinterpret_cast<const float *>(st.kScales.host),
-                              reinterpret_cast<const float *>(st.kScales.host) + nSc);
-      sn.vScales.emplace_back(reinterpret_cast<const float *>(st.vScales.host),
-                              reinterpret_cast<const float *>(st.vScales.host) + nSc);
+  for (const LayerState &st : eng.state) {
+    if (st.S.buffer) {
+      sn.gdnState.push_back(floats(st.S, 32 * 128 * 128));
+      sn.conv.push_back(bf16Floats(st.conv.host + (eng.parity() ^ 1u) * kConvHalfBytes, 3 * 8192));
     } else {
-      const float *sp = reinterpret_cast<const float *>(st.S.host);
-      sn.S.emplace_back(sp, sp + 32 * 128 * 128);
-      const uint16_t *cp = reinterpret_cast<const uint16_t *>(st.conv.host + uint64_t(convHalf) * kConvHalfBytes);
-      sn.conv.emplace_back(cp, cp + 3 * 8192);
+      sn.keys.push_back(cached(st.kCodes, st.kScales, nTok));
+      sn.values.push_back(cached(st.vCodes, st.vScales, nTok));
+      if (st.qsaIndex.buffer) sn.qsaIndex.push_back(bf16Floats(st.qsaIndex.host, size_t(nTok / kQsaBlock) * kQsaDim));
     }
   }
-  const float *ph = reinterpret_cast<const float *>(eng.s.pleHist.host);
-  sn.pleHist.assign(ph, ph + 9 * 8192);
   return sn;
 }
 
-double relL2(const std::vector<float> &a, const std::vector<float> &b) {
+// The 8 experts of every token at every layer, [token][layer][8].
+using Routes = std::vector<std::array<std::array<uint32_t, 8>, Engine::kLayers>>;
+
+// Runs the chunked path with the experts of `routes` in place of its own. Returns how often its own were others.
+// The last layer keeps its own: it runs for the last token alone, on the kernels that decode.
+uint32_t ingestPinned(Engine &eng, Prefill &pf, const std::vector<uint32_t> &tokens, uint32_t chunkSize,
+                      const Routes &routes) {
+  uint32_t pos = 0, layer = 0, others = 0;
+  eng.gpu().afterDispatch = [&](const std::string &kernel, std::initializer_list<BufView> buffers, MTLSize grid) {
+    if (kernel != "prefill_moe_route") return;
+    const uint32_t rows = uint32_t(grid.width);
+    const auto *logits = reinterpret_cast<const float *>(buffers.begin()[0].host);
+    auto *ids = reinterpret_cast<uint32_t *>(buffers.begin()[3].host);
+    auto *weights = reinterpret_cast<float *>(buffers.begin()[4].host);
+    for (uint32_t r = 0; r < rows; ++r, logits += 256, ids += 8, weights += 8) {
+      const auto &pinned = routes.at(pos + r)[layer];
+      others += !std::is_permutation(pinned.begin(), pinned.end(), ids);
+      float top = -INFINITY, sum = 0;
+      for (uint32_t e : pinned) top = std::max(top, logits[e]);
+      for (uint32_t e : pinned) sum += std::exp(logits[e] - top);
+      for (uint32_t k = 0; k < 8; ++k) ids[k] = pinned[k], weights[k] = std::exp(logits[pinned[k]] - top) / sum;
+    }
+    if (++layer == Engine::kLayers - 1) layer = 0, pos += rows;
+  };
+  eng.gpu().profiling = true;
+  eng.reset();
+  pf.ingest(tokens.data(), uint32_t(tokens.size()), chunkSize);
+  eng.gpu().profiling = false;
+  eng.gpu().afterDispatch = nullptr;
+  return others;
+}
+
+// The relative L2 difference of n floats.
+double relL2(const float *got, const float *ref, size_t n) {
   double num = 0, den = 0;
-  for (size_t i = 0; i < a.size(); ++i) {
-    const double d = double(a[i]) - double(b[i]);
+  for (size_t i = 0; i < n; ++i) {
+    const double d = double(got[i]) - ref[i];
     num += d * d;
-    den += double(b[i]) * double(b[i]);
+    den += double(ref[i]) * ref[i];
   }
   return den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+}
+
+std::vector<double> layerErrors(const Layers &got, const Layers &ref) {
+  std::vector<double> out;
+  for (size_t i = 0; i < ref.size(); ++i) out.push_back(relL2(got[i].data(), ref[i].data(), ref[i].size()));
+  return out;
+}
+
+// By layer, the error of the token at `rank` (0.5: the median, 1: the worst) among its tokens' 512 cached floats.
+// Rounding alone changes a few tokens of a long prompt a lot from layer 16 on: chunks of 128 and of 700 tokens differ
+// there as much as either differs from the 16-row path. The median token and the first layers show a fault.
+std::vector<double> tokenErrors(const Layers &got, const Layers &ref, double rank, size_t layers) {
+  std::vector<double> out;
+  for (size_t i = 0; i < layers; ++i) {
+    std::vector<double> errors;
+    for (size_t t = 0; t < ref[i].size(); t += 512) errors.push_back(relL2(&got[i][t], &ref[i][t], 512));
+    std::sort(errors.begin(), errors.end());
+    out.push_back(errors[size_t(rank * double(errors.size() - 1))]);
+  }
+  return out;
+}
+
+// Prints the worst of the errors by layer; false if it is above `limit`.
+bool within(const char *what, const std::vector<double> &errors, double limit, bool showLayers) {
+  double worst = 0;
+  for (double e : errors)
+    if (!(e <= worst)) worst = e;
+  const bool ok = worst <= limit;
+  std::printf("  %-34s %.4f (limit %.3f)  %s\n", what, worst, limit, ok ? "PASS" : "FAIL");
+  if (showLayers)
+    for (size_t i = 0; i < errors.size(); ++i)
+      std::printf("%s%.4f%s", i ? " " : "    ", errors[i], i + 1 == errors.size() ? "\n" : "");
+  return ok;
 }
 
 std::string readFile(const std::string &path) {
@@ -87,7 +164,8 @@ std::string readFile(const std::string &path) {
 
 int main(int argc, char **argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: prefill_check GGUF METALLIB PROMPT_FILE [--chunk N] [--max-tok M] [--profile] [--skip-ref] [--layers]\n");
+    std::fprintf(stderr, "usage: prefill_check GGUF METALLIB PROMPT_FILE [--chunk N] [--max-tok M] "
+                         "[--profile] [--skip-ref] [--layers]\n");
     return 2;
   }
   const std::string gguf = argv[1];
@@ -127,6 +205,7 @@ int main(int argc, char **argv) {
 
   // Reference 16-row path.
   Snapshot ref;
+  Routes routes(N);
   if (!skipRef) {
     eng.reset();
     std::vector<uint32_t> out;
@@ -134,29 +213,23 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < N; i += Engine::kMaxRows) {
       const uint32_t rows = std::min(Engine::kMaxRows, N - i);
       out = eng.forward(tokens.data() + i, rows);
+      const auto *ids = reinterpret_cast<const uint32_t *>(eng.s.ids.host);
+      for (uint32_t L = 0; L < Engine::kLayers; ++L)
+        for (uint32_t r = 0; r < rows; ++r)
+          std::copy_n(ids + (size_t(L) * Engine::kMaxRows + r) * 9, 8, routes[i + r][L].begin());
       eng.accept(rows);
     }
     const double refMs = elapsedMs(t0, Clock::now());
     std::printf("16-row ref:  %.2f ms (%.0f tok/s), next=%u\n", refMs, double(N) * 1e3 / refMs, out.back());
-    // Save logits/KV before dummy fold step overwrites logits[0]; fold commits last batch into S, conv[parity()], pleHist.
-    const float *refLogitPtr = reinterpret_cast<const float *>(eng.s.logits.host) + size_t(out.size() - 1) * Engine::kVocab;
-    const std::vector<float> savedLogits(refLogitPtr, refLogitPtr + Engine::kVocab);
-    const uint32_t savedArgmax = out.back();
-    if (N < Engine::kMaxContext) {
-      const uint32_t dummy = savedArgmax;
-      eng.forward(&dummy, 1);
-      eng.accept(0);
-    }
-    ref = capture(eng, N, 0, eng.parity() ^ 1u);
-    ref.logits = savedLogits;
-    ref.argmax = savedArgmax;
+    const std::vector<float> logits = floats(at(eng.s.logits, (out.size() - 1) * Engine::kVocab), Engine::kVocab);
+    eng.flushPending(); // the last rows are committed with the next step
+    ref = capture(eng, N, logits);
   }
 
   // Chunked prefill (unprofiled timing, best of 3 after warm-up).
   double bestMs = 1e30;
   std::vector<double> runs;
   uint32_t pfNext = 0;
-  Snapshot got;
   for (int r = 0; r < 3; ++r) {
     eng.reset();
     const auto t0 = Clock::now();
@@ -164,76 +237,27 @@ int main(int argc, char **argv) {
     const double ms = elapsedMs(t0, Clock::now());
     runs.push_back(ms);
     bestMs = std::min(bestMs, ms);
-    if (r == 0) got = capture(eng, N, 0, eng.parity() ^ 1u);
   }
   std::sort(runs.begin(), runs.end());
   std::printf("prefill c%u:  med %.2f ms (%.0f tok/s), min %.2f ms (%.0f tok/s), next=%u\n",
               chunkSize, runs[1], double(N) * 1e3 / runs[1], bestMs, double(N) * 1e3 / bestMs, pfNext);
 
+  bool ok = true;
   if (!skipRef) {
-    double maxLogitDiff = 0;
-    for (size_t i = 0; i < ref.logits.size(); ++i)
-      maxLogitDiff = std::max(maxLogitDiff, std::fabs(double(got.logits[i]) - double(ref.logits[i])));
-    const double logitRel = relL2(got.logits, ref.logits);
-    std::printf("logits: argmax ref=%u got=%u (%s), relL2=%.5f, maxAbs=%.4f\n",
-                ref.argmax, got.argmax, ref.argmax == got.argmax ? "MATCH" : "DIFF", logitRel, maxLogitDiff);
-
-    double worstS = 0;
-    size_t worstSL = 0;
-    for (size_t i = 0; i < ref.S.size(); ++i) {
-      const double e = relL2(got.S[i], ref.S[i]);
-      if (e > worstS) worstS = e, worstSL = i;
-      if (showLayers) {
-        double rN = 0, gN = 0;
-        for (float v : ref.S[i]) rN += double(v) * v;
-        for (float v : got.S[i]) gN += double(v) * v;
-        std::printf("  gdn[%2zu] S relL2=%.5f (|ref|=%.3f |got|=%.3f)\n", i, e, std::sqrt(rN), std::sqrt(gN));
-      }
-    }
-    if (showLayers) {
-      for (size_t i = 0; i < ref.kScales.size(); ++i) {
-        double num = 0, den = 0;
-        for (size_t j = 0; j < ref.kScales[i].size(); ++j) {
-          const double d = double(got.kScales[i][j]) - double(ref.kScales[i][j]);
-          num += d * d;
-          den += double(ref.kScales[i][j]) * ref.kScales[i][j];
-        }
-        std::printf("  attn[%2zu] kScale relL2=%.5f\n", i, den > 0 ? std::sqrt(num / den) : std::sqrt(num));
-      }
-      double rP = 0, gP = 0;
-      for (float v : ref.pleHist) rP += double(v) * v;
-      for (float v : got.pleHist) gP += double(v) * v;
-      std::printf("  pleHist |ref|=%.3f |got|=%.3f\n", std::sqrt(rP), std::sqrt(gP));
-    }
-    size_t convDiffs = 0;
-    for (size_t i = 0; i < ref.conv.size(); ++i)
-      for (size_t j = 0; j < ref.conv[i].size(); ++j)
-        convDiffs += (ref.conv[i][j] != got.conv[i][j]);
-    std::printf("gdn: worst S relL2=%.5f (gdn_idx=%zu, %s 2%%), conv exact diffs=%zu\n",
-                worstS, worstSL, worstS <= 0.02 ? "PASS" : "FAIL", convDiffs);
-
-    size_t kDiff = 0, vDiff = 0, kTot = 0, vTot = 0;
-    int maxKD = 0, maxVD = 0;
-    double maxKs = 0, maxVs = 0;
-    for (size_t i = 0; i < ref.kCodes.size(); ++i) {
-      for (size_t j = 0; j < ref.kCodes[i].size(); ++j) {
-        const int d = std::abs(int(ref.kCodes[i][j]) - int(got.kCodes[i][j]));
-        if (d) ++kDiff, maxKD = std::max(maxKD, d);
-        ++kTot;
-      }
-      for (size_t j = 0; j < ref.vCodes[i].size(); ++j) {
-        const int d = std::abs(int(ref.vCodes[i][j]) - int(got.vCodes[i][j]));
-        if (d) ++vDiff, maxVD = std::max(maxVD, d);
-        ++vTot;
-      }
-      for (size_t j = 0; j < ref.kScales[i].size(); ++j)
-        maxKs = std::max(maxKs, std::fabs(double(ref.kScales[i][j]) - double(got.kScales[i][j])));
-      for (size_t j = 0; j < ref.vScales[i].size(); ++j)
-        maxVs = std::max(maxVs, std::fabs(double(ref.vScales[i][j]) - double(got.vScales[i][j])));
-    }
-    std::printf("kv: kDiff=%zu/%zu (maxD=%d, maxScaleD=%.3e), vDiff=%zu/%zu (maxD=%d, maxScaleD=%.3e)\n",
-                kDiff, kTot, maxKD, maxKs, vDiff, vTot, maxVD, maxVs);
-    std::printf("pleHist: relL2=%.5f\n", relL2(got.pleHist, ref.pleHist));
+    const uint32_t others = ingestPinned(eng, pf, tokens, chunkSize, routes);
+    const Snapshot got = capture(eng, N, floats(eng.s.logits, Engine::kVocab));
+    const double share = double(others) / (double(N) * (Engine::kLayers - 1));
+    std::printf("with the 16-row path's experts (its own were others for %u, %.2f%%):\n", others, 100 * share);
+    const size_t attention = ref.keys.size();
+    ok &= within("logits", layerErrors(got.logits, ref.logits), 0.05, showLayers);
+    ok &= within("GDN state", layerErrors(got.gdnState, ref.gdnState), 0.05, showLayers);
+    ok &= within("GDN convolution", layerErrors(got.conv, ref.conv), 0.05, showLayers);
+    ok &= within("PLE history", layerErrors(got.pleHist, ref.pleHist), 0.002, showLayers);
+    ok &= within("keys, median token", tokenErrors(got.keys, ref.keys, 0.5, attention), 0.025, showLayers);
+    ok &= within("values, median token", tokenErrors(got.values, ref.values, 0.5, attention), 0.03, showLayers);
+    ok &= within("keys, any token, layers 3 to 11", tokenErrors(got.keys, ref.keys, 1, 3), 0.08, showLayers);
+    ok &= within("values, any token, layers 3 to 11", tokenErrors(got.values, ref.values, 1, 3), 0.08, showLayers);
+    ok &= within("attention index", layerErrors(got.qsaIndex, ref.qsaIndex), 0.05, showLayers);
   }
 
   if (profile) {
@@ -256,5 +280,5 @@ int main(int argc, char **argv) {
       std::printf("  %7.2f ms (%5.1f%%)  %5llu calls  %s\n", ms, 100.0 * ms / tot,
                   (unsigned long long)kc.second, kc.first.c_str());
   }
-  return 0;
+  return ok ? 0 : 1;
 }

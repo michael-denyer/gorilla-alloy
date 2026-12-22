@@ -96,12 +96,13 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequa
 	for t in $(GROUPED_CHECKS); do $(BUILD)/matmul_bench $(GGUF) $(BUILD)/gorilla-alloy.metallib grouped:$$t || exit 1; done
 	for t in 13 14; do $(BUILD)/matmul_bench $(GGUF) $(BUILD)/gorilla-alloy.metallib decodediff:$$t || exit 1; done
 	$(BUILD)/ane_test 8 2048 6144
-	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib docs/design.md --chunk 128 --max-tok 128
+	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE --chunk 64 --max-tok 128
 	$(BUILD)/sample_check --n 2
 
 test-full: all test $(BUILD)/layer_check $(BUILD)/cache_test $(BUILD)/fault_inject.dylib
 	for l in $$(seq 0 39); do $(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib bits:$$l || exit 1; done
 	$(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib head
+	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE --chunk 2048
 	$(BUILD)/sample_check --n 10
 	$(BUILD)/cache_test $(GGUF) $(BUILD)/gorilla-alloy.metallib
 	python3 tools/server_test.py --bin $(BUILD)/gorilla-alloy
