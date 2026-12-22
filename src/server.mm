@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -46,6 +47,7 @@ namespace {
 
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
+constexpr int kIoTimeoutSec = 30; // for a client that sends or reads nothing
 constexpr int kMaxJsonDepth = 64;
 constexpr uint32_t kDefaultMaxTokens = 512;
 
@@ -432,6 +434,8 @@ const char *statusText(int code) {
   }
 }
 
+// Sends all of it. Waits for a client that reads slowly, but gives up on one that has
+// stopped: kIoTimeoutSec without progress.
 bool sendAll(int fd, const char *data, size_t len) {
   size_t sent = 0;
   while (sent < len) {
@@ -441,12 +445,25 @@ bool sendAll(int fd, const char *data, size_t len) {
       continue;
     }
     if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && errno == EAGAIN) {
+      struct pollfd pfd {fd, POLLOUT, 0};
+      const int ready = ::poll(&pfd, 1, kIoTimeoutSec * 1000);
+      if (ready > 0 || (ready < 0 && errno == EINTR)) continue;
+    }
     return false;
   }
   return true;
 }
 
 bool sendAll(int fd, const std::string &s) { return sendAll(fd, s.data(), s.size()); }
+
+// Sends what the socket takes now and leaves the rest in `unsent`. False once the client is
+// gone, or so far behind that the rest passes kMaxBodyBytes.
+bool sendReady(int fd, std::string &unsent) {
+  const ssize_t n = ::send(fd, unsent.data(), unsent.size(), 0);
+  if (n > 0) unsent.erase(0, size_t(n));
+  return (n >= 0 || errno == EAGAIN || errno == EINTR) && unsent.size() <= kMaxBodyBytes;
+}
 
 void sendJson(int fd, int status, const std::string &body) {
   std::ostringstream oss;
@@ -943,7 +960,6 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
   size_t maxStopLen = 0;
   for (const std::string &s : req.stop) maxStopLen = std::max(maxStopLen, s.size());
 
-  std::lock_guard<std::mutex> lock(st.inferMutex);
   @autoreleasepool {
     const std::vector<uint32_t> promptIds = st.tokenizer->encode(promptText);
     if (promptIds.empty()) {
@@ -976,6 +992,10 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       if (!sendAll(fd, roleChunk)) return;
     }
 
+    // Other requests wait while this one holds the model, so nothing below waits for the
+    // client until the lock is released.
+    std::unique_lock<std::mutex> lock(st.inferMutex);
+
     using Clock = std::chrono::steady_clock;
     const auto tStart = Clock::now();
     Clock::time_point tFirst{};
@@ -983,19 +1003,20 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
 
     std::string pending;
     std::string fullContent;
+    std::string unsent;
     uint32_t emittedTokens = 0;
     bool stoppedByUserStop = false;
     bool clientDisconnected = false;
 
     auto sendSseDelta = [&](const std::string &text) -> bool {
       if (text.empty()) return true;
-      const std::string chunk =
+      unsent +=
           "data: {\"id\":" + jsonEscape(reqId) +
           ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
           ",\"model\":" + jsonEscape(req.model) +
           ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + jsonEscape(text) +
           "},\"finish_reason\":null}]}\n\n";
-      return sendAll(fd, chunk);
+      return sendReady(fd, unsent);
     };
 
     auto emitToken = [&](uint32_t token) {
@@ -1093,13 +1114,16 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       st.draft->reset();
       st.promptSnap.clear();
       st.liveValid = false;
-      if (!req.stream) sendError(fd, 500, "internal_error", e.what());
+      lock.unlock();
+      if (req.stream) sendAll(fd, unsent);
+      else sendError(fd, 500, "internal_error", e.what());
       return;
     }
 
     if (!threwEarly) {
       st.liveValid = (st.engine->position() == st.draft->contextLength());
     }
+    lock.unlock();
 
     if (clientDisconnected) return;
 
@@ -1146,7 +1170,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
           ",\"model\":" + jsonEscape(req.model) +
           ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + jsonEscape(finishReason) + "}]," +
           statsJson + "}\n\n" + "data: [DONE]\n\n";
-      sendAll(fd, finalChunk);
+      sendAll(fd, unsent + finalChunk);
       return;
     }
 
@@ -1163,7 +1187,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
 
 void handleClient(ServerState &st, int fd) {
   struct timeval tv {};
-  tv.tv_sec = 30;
+  tv.tv_sec = kIoTimeoutSec;
   tv.tv_usec = 0;
   ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
   int one = 1;
@@ -1176,6 +1200,8 @@ void handleClient(ServerState &st, int fd) {
     ::close(fd);
     return;
   }
+
+  ::fcntl(fd, F_SETFL, O_NONBLOCK); // for sendReady()
 
   if (req.method == "OPTIONS") {
     const std::string cors =
