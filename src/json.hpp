@@ -8,6 +8,8 @@
 
 namespace q4e {
 
+inline constexpr int kMaxJsonDepth = 64;
+
 struct JsonValue {
   enum class Type { Null, Bool, Number, String, Array, Object };
   Type type = Type::Null;
@@ -35,6 +37,8 @@ struct JsonValue {
 
 // Throws unless `text` is one JSON value.
 JsonValue parseJson(const std::string &text);
+// `s` with every byte sequence that is not UTF-8 replaced by U+FFFD.
+std::string validUtf8(const std::string &s);
 // `s` as a JSON string, with its quotes.
 std::string jsonEscape(const std::string &s);
 

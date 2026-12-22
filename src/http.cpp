@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -18,9 +19,6 @@ namespace q4e {
 std::string gCorsHeader;
 
 namespace {
-
-constexpr size_t kMaxHeaderBytes = 64 * 1024;
-constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
 
 const char *statusText(int code) {
   switch (code) {
@@ -57,57 +55,6 @@ bool readSome(int fd, std::string &buf) {
   }
 }
 
-bool decodeChunkedBody(int fd, std::string &raw, size_t pos, std::string &out, HttpError &err) {
-  out.clear();
-  for (;;) {
-    size_t crlf = raw.find("\r\n", pos);
-    while (crlf == std::string::npos) {
-      if (raw.size() - pos > 128) {
-        err = {400, "invalid_request_error", "malformed chunk header"};
-        return false;
-      }
-      if (!readSome(fd, raw)) {
-        err = {400, "invalid_request_error", "unexpected EOF in chunked body"};
-        return false;
-      }
-      crlf = raw.find("\r\n", pos);
-    }
-    std::string sizeLine = raw.substr(pos, crlf - pos);
-    const size_t semi = sizeLine.find(';');
-    if (semi != std::string::npos) sizeLine.resize(semi);
-    sizeLine = trimAscii(sizeLine);
-    if (sizeLine.empty()) {
-      err = {400, "invalid_request_error", "empty chunk size"};
-      return false;
-    }
-    char *end = nullptr;
-    errno = 0;
-    const unsigned long long chunkSize = std::strtoull(sizeLine.c_str(), &end, 16);
-    if (errno == ERANGE || end != sizeLine.c_str() + sizeLine.size()) {
-      err = {400, "invalid_request_error", "invalid chunk size"};
-      return false;
-    }
-    pos = crlf + 2;
-    if (chunkSize == 0) return true;
-    if (chunkSize > kMaxBodyBytes - out.size()) {
-      err = {413, "invalid_request_error", "request body exceeds maximum size"};
-      return false;
-    }
-    while (raw.size() < pos + chunkSize + 2) {
-      if (!readSome(fd, raw)) {
-        err = {400, "invalid_request_error", "unexpected EOF in chunk payload"};
-        return false;
-      }
-    }
-    out.append(raw, pos, size_t(chunkSize));
-    if (raw[pos + chunkSize] != '\r' || raw[pos + chunkSize + 1] != '\n') {
-      err = {400, "invalid_request_error", "missing CRLF after chunk payload"};
-      return false;
-    }
-    pos += size_t(chunkSize) + 2;
-  }
-}
-
 bool sendAll(int fd, const char *data, size_t len) {
   size_t sent = 0;
   while (sent < len) {
@@ -131,23 +78,111 @@ bool sendAll(int fd, const char *data, size_t len) {
 
 bool sendAll(int fd, const std::string &s) { return sendAll(fd, s.data(), s.size()); }
 
-bool SendQueue::sendReady(int fd) {
-  if (off < buf.size()) {
-    const ssize_t n = ::send(fd, data(), size(), 0);
-    if (n > 0) {
-      off += size_t(n);
-      if (off == buf.size()) {
-        buf.clear();
-        off = 0;
-      } else if (off >= buf.size() / 2) {
-        buf.erase(0, off);
-        off = 0;
-      }
-    } else if (n < 0 && errno != EAGAIN && errno != EINTR) {
+bool parseHttpRequestHeader(const std::string &headerBlock, HttpRequest &req, HttpError &err) {
+  req.headers.clear();
+  req.query.clear();
+  size_t lineEnd = headerBlock.find("\r\n");
+  const std::string requestLine = headerBlock.substr(0, lineEnd);
+  {
+    std::istringstream iss(requestLine);
+    std::string target;
+    if (!(iss >> req.method >> target >> req.version)) {
+      err = {400, "invalid_request_error", "malformed HTTP request line"};
       return false;
     }
+    const size_t q = target.find('?');
+    if (q == std::string::npos) {
+      req.path = target;
+    } else {
+      req.path = target.substr(0, q);
+      req.query = target.substr(q + 1);
+    }
   }
-  return size() <= kMaxBodyBytes;
+  if (lineEnd != std::string::npos) {
+    size_t lineStart = lineEnd + 2;
+    while (lineStart < headerBlock.size()) {
+      lineEnd = headerBlock.find("\r\n", lineStart);
+      const std::string line =
+          lineEnd == std::string::npos ? headerBlock.substr(lineStart) : headerBlock.substr(lineStart, lineEnd - lineStart);
+      const size_t colon = line.find(':');
+      if (colon != std::string::npos) {
+        req.headers[toLowerAscii(trimAscii(line.substr(0, colon)))] = trimAscii(line.substr(colon + 1));
+      }
+      if (lineEnd == std::string::npos) break;
+      lineStart = lineEnd + 2;
+    }
+  }
+  return true;
+}
+
+bool decodeChunkedBody(std::string &raw, size_t pos, std::string &out, HttpError &err, const ReadMoreFn &readMore) {
+  out.clear();
+  if (pos > raw.size()) {
+    err = {400, "invalid_request_error", "unexpected EOF in chunked body"};
+    return false;
+  }
+  for (;;) {
+    size_t crlf = raw.find("\r\n", pos);
+    while (crlf == std::string::npos) {
+      if (raw.size() - pos > 128) {
+        err = {400, "invalid_request_error", "malformed chunk header"};
+        return false;
+      }
+      if (!readMore || !readMore(raw)) {
+        err = {400, "invalid_request_error", "unexpected EOF in chunked body"};
+        return false;
+      }
+      crlf = raw.find("\r\n", pos);
+    }
+    std::string sizeLine = raw.substr(pos, crlf - pos);
+    const size_t semi = sizeLine.find(';');
+    if (semi != std::string::npos) sizeLine.resize(semi);
+    sizeLine = trimAscii(sizeLine);
+    if (sizeLine.empty()) {
+      err = {400, "invalid_request_error", "empty chunk size"};
+      return false;
+    }
+    // Reject signs, whitespace, and 0x prefixes that strtoull otherwise accepts.
+    for (unsigned char c : sizeLine) {
+      if (!std::isxdigit(c)) {
+        err = {400, "invalid_request_error", "invalid chunk size"};
+        return false;
+      }
+    }
+    char *end = nullptr;
+    errno = 0;
+    const unsigned long long chunkSize = std::strtoull(sizeLine.c_str(), &end, 16);
+    if (errno == ERANGE || end != sizeLine.c_str() + sizeLine.size()) {
+      err = {400, "invalid_request_error", "invalid chunk size"};
+      return false;
+    }
+    pos = crlf + 2;
+    if (chunkSize == 0) return true;
+    if (chunkSize > kMaxBodyBytes - out.size()) {
+      err = {413, "invalid_request_error", "request body exceeds maximum size"};
+      return false;
+    }
+    while (raw.size() - pos < size_t(chunkSize) + 2) {
+      if (!readMore || !readMore(raw)) {
+        err = {400, "invalid_request_error", "unexpected EOF in chunk payload"};
+        return false;
+      }
+    }
+    out.append(raw, pos, size_t(chunkSize));
+    if (raw[pos + size_t(chunkSize)] != '\r' || raw[pos + size_t(chunkSize) + 1] != '\n') {
+      err = {400, "invalid_request_error", "missing CRLF after chunk payload"};
+      return false;
+    }
+    pos += size_t(chunkSize) + 2;
+  }
+}
+
+bool SendQueue::sendReady(int fd) {
+  return drainOnce([fd](const char *data, size_t len) -> std::ptrdiff_t {
+    const ssize_t n = ::send(fd, data, len, 0);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+    return std::ptrdiff_t(n);
+  });
 }
 
 bool SendQueue::flush(int fd) const { return sendAll(fd, data(), size()); }
@@ -190,38 +225,7 @@ bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
     }
   }
   const std::string headerBlock = raw.substr(0, headerEnd);
-  size_t lineStart = 0;
-  size_t lineEnd = headerBlock.find("\r\n");
-  const std::string requestLine = headerBlock.substr(0, lineEnd);
-  {
-    std::istringstream iss(requestLine);
-    std::string target;
-    if (!(iss >> req.method >> target >> req.version)) {
-      err = {400, "invalid_request_error", "malformed HTTP request line"};
-      return false;
-    }
-    const size_t q = target.find('?');
-    if (q == std::string::npos) {
-      req.path = target;
-    } else {
-      req.path = target.substr(0, q);
-      req.query = target.substr(q + 1);
-    }
-  }
-  if (lineEnd != std::string::npos) {
-    lineStart = lineEnd + 2;
-    while (lineStart < headerBlock.size()) {
-      lineEnd = headerBlock.find("\r\n", lineStart);
-      const std::string line =
-          lineEnd == std::string::npos ? headerBlock.substr(lineStart) : headerBlock.substr(lineStart, lineEnd - lineStart);
-      const size_t colon = line.find(':');
-      if (colon != std::string::npos) {
-        req.headers[toLowerAscii(trimAscii(line.substr(0, colon)))] = trimAscii(line.substr(colon + 1));
-      }
-      if (lineEnd == std::string::npos) break;
-      lineStart = lineEnd + 2;
-    }
-  }
+  if (!parseHttpRequestHeader(headerBlock, req, err)) return false;
 
   const size_t bodyStart = headerEnd + 4;
   bool chunked = false;
@@ -232,7 +236,7 @@ bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
     if (auto it = req.headers.find("expect"); it != req.headers.end() && toLowerAscii(it->second) == "100-continue") {
       sendAll(fd, "HTTP/1.1 100 Continue\r\n\r\n");
     }
-    return decodeChunkedBody(fd, raw, bodyStart, req.body, err);
+    return decodeChunkedBody(raw, bodyStart, req.body, err, [fd](std::string &buf) { return readSome(fd, buf); });
   }
 
   size_t contentLength = 0;
