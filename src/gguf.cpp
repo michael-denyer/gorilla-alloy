@@ -164,7 +164,10 @@ MappedFile mapFile(const std::string &path) {
   ::fstat(f.fd, &st);
   f.size = uint64_t(st.st_size);
   void *p = ::mmap(nullptr, f.size, PROT_READ, MAP_SHARED, f.fd, 0);
-  if (p == MAP_FAILED) throw std::runtime_error("cannot mmap " + path);
+  if (p == MAP_FAILED) {
+    ::close(f.fd);
+    throw std::runtime_error("cannot mmap " + path);
+  }
   f.base = static_cast<uint8_t *>(p);
   return f;
 }
@@ -181,12 +184,20 @@ std::string splitPath(const std::string &first, uint64_t index, uint64_t count) 
 } // namespace
 
 GgufModel::GgufModel(const std::string &firstSplit) {
-  files.push_back(mapFile(firstSplit));
-  parse(0);
-  const uint64_t count = hasMeta("split.count") ? metaU("split.count") : 1;
-  for (uint64_t i = 1; i < count; ++i) {
-    files.push_back(mapFile(splitPath(firstSplit, i, count)));
-    parse(uint32_t(i));
+  try {
+    files.push_back(mapFile(firstSplit));
+    parse(0);
+    const uint64_t count = hasMeta("split.count") ? metaU("split.count") : 1;
+    for (uint64_t i = 1; i < count; ++i) {
+      files.push_back(mapFile(splitPath(firstSplit, i, count)));
+      parse(uint32_t(i));
+    }
+  } catch (...) {
+    for (auto &f : files) {
+      if (f.base) ::munmap(f.base, f.size);
+      if (f.fd >= 0) ::close(f.fd);
+    }
+    throw;
   }
 }
 
@@ -211,7 +222,11 @@ void GgufModel::parse(uint32_t fileIndex) {
     if (fileIndex == 0 || !metadata.count(key)) metadata.emplace(std::move(key), std::move(v));
   }
   uint64_t alignment = 32;
-  if (auto it = metadata.find("general.alignment"); it != metadata.end()) alignment = std::get<uint64_t>(it->second);
+  if (auto it = metadata.find("general.alignment"); it != metadata.end()) {
+    if (auto p = std::get_if<uint64_t>(&it->second)) alignment = *p;
+    else if (auto p = std::get_if<int64_t>(&it->second); p && *p > 0) alignment = uint64_t(*p);
+    else throw std::runtime_error("gguf: alignment is not a power of two");
+  }
   if (!std::has_single_bit(alignment)) throw std::runtime_error("gguf: alignment is not a power of two");
   std::vector<Tensor> pending;
   for (uint64_t i = 0; i < nTensors; ++i) {
@@ -219,7 +234,11 @@ void GgufModel::parse(uint32_t fileIndex) {
     t.name = r.str();
     const uint32_t nd = r.get<uint32_t>();
     if (nd < 1 || nd > 4) throw std::runtime_error("gguf: tensor needs 1 to 4 dimensions: " + t.name);
-    for (uint32_t d = 0; d < nd; ++d) t.dims.push_back(r.get<uint64_t>());
+    for (uint32_t d = 0; d < nd; ++d) {
+      const uint64_t dim = r.get<uint64_t>();
+      if (dim == 0) throw std::runtime_error("gguf: zero tensor dimension: " + t.name);
+      t.dims.push_back(dim);
+    }
     t.type = GgmlType(r.get<uint32_t>());
     t.offset = r.get<uint64_t>();
     t.file = fileIndex;

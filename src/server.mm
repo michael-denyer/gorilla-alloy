@@ -996,6 +996,17 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     const uint32_t maxAvail = st.engine->maxContext() - uint32_t(promptIds.size()) - Engine::kMaxRows;
     const uint32_t effectiveMax = std::min(req.maxTokens, maxAvail);
 
+    bool thinking = req.reasoningEffort != "off"; // until the model closes its reasoning
+    uint32_t thinkEnd = 0;
+    if (thinking) {
+      try {
+        thinkEnd = st.tokenizer->id(kThinkEnd);
+      } catch (const std::exception &e) {
+        sendError(fd, 500, "internal_error", e.what());
+        return;
+      }
+    }
+
     if (req.stream) {
       const std::string hdr =
           "HTTP/1.1 200 OK\r\n"
@@ -1022,8 +1033,6 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     Clock::time_point tFirst{};
     bool gotFirst = false;
 
-    const uint32_t thinkEnd = st.tokenizer->id(kThinkEnd);
-    bool thinking = req.reasoningEffort != "off"; // until the model closes its reasoning
     std::string pending;
     std::string fullReasoning, fullContent;
     std::string unsent;
@@ -1320,7 +1329,11 @@ int runServer(const ServerOptions &options) {
 
   ServerState st;
   st.opts = options;
-  if (!options.corsOrigin.empty()) gCorsHeader = "Access-Control-Allow-Origin: " + options.corsOrigin + "\r\n";
+  gCorsHeader.clear();
+  if (!options.corsOrigin.empty()) {
+    gCorsHeader = "Access-Control-Allow-Origin: " + options.corsOrigin + "\r\n";
+    if (options.corsOrigin != "*") gCorsHeader += "Vary: Origin\r\n";
+  }
   st.modelId = deriveModelId(options.modelPath);
   st.createdAt = int64_t(std::time(nullptr));
 

@@ -352,7 +352,8 @@ void RepackCache::removeStale(const std::string &cacheDir) {
     const std::string path = cacheDir + "/" + entry->d_name;
     struct stat st {};
     if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
-    const bool stale = name[2].matched ? ::kill(pid_t(std::stoi(name[2])), 0) != 0 && errno == ESRCH
+    const pid_t pid = name[2].matched ? pid_t(std::stoi(name[2])) : 0;
+    const bool stale = name[2].matched ? pid > 0 && ::kill(pid, 0) != 0 && errno == ESRCH
                                        : ::time(nullptr) - st.st_mtime > kUnusedSeconds;
     if (stale) ::unlink(path.c_str());
   }

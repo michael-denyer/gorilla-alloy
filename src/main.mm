@@ -23,6 +23,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -61,12 +62,20 @@ std::string hubCache() {
 std::string modelPath() { return gModel.empty() ? hubCache() + kDefaultGguf : gModel; }
 std::string draftPath() { return gDraft.empty() ? hubCache() + kDefaultDraft : gDraft; }
 
-// All of `text` as a number.
+// All of `text` as a finite number.
 template <class T> T number(const std::string &name, const std::string &text) {
   T value{};
   const char *end = text.data() + text.size();
   const auto [stop, error] = std::from_chars(text.data(), end, value);
   if (error != std::errc{} || stop != end) throw std::runtime_error(name + ": not a valid number: " + text);
+  if constexpr (std::is_floating_point_v<T>)
+    if (!std::isfinite(value)) throw std::runtime_error(name + ": not a valid number: " + text);
+  return value;
+}
+
+template <class T> T nonNegative(const std::string &name, const std::string &text) {
+  const T value = number<T>(name, text);
+  if (value < T(0)) throw std::runtime_error(name + ": must not be negative: " + text);
   return value;
 }
 
@@ -480,7 +489,7 @@ std::vector<std::string> splitSamplingFlags(int argc, char **argv, int at, size_
   return pos;
 }
 
-int greedy(const char *argv0, const std::string &text, int count, const SamplingParams &sampling) {
+int greedy(const char *argv0, const std::string &text, uint32_t count, const SamplingParams &sampling) {
   sampling.validate();
   const bool sampleMode = !sampling.isGreedy();
   EngineOptions eo;
@@ -604,11 +613,11 @@ int bench(const char *argv0, int argc, char **argv) {
     else if (flag == "--min-rows")
       o.policy.minRows = number<uint32_t>(flag, value());
     else if (flag == "--row-cost")
-      o.policy.rowCostRatio = number<float>(flag, value());
+      o.policy.rowCostRatio = nonNegative<float>(flag, value());
     else if (flag == "--base-cost")
-      o.policy.baseCostRatio = number<float>(flag, value());
+      o.policy.baseCostRatio = nonNegative<float>(flag, value());
     else if (flag == "--expert-cost")
-      o.policy.expertCostScale = number<float>(flag, value());
+      o.policy.expertCostScale = nonNegative<float>(flag, value());
     else if (flag == "--online-cost")
       o.policy.onlineCost = zeroOrOne(flag, value());
     else
@@ -753,11 +762,16 @@ int bandwidth(const char *argv0, double gib) {
   return 0;
 }
 
-// Takes the flags of every command out of the arguments.
+// Takes the flags of every command out of the arguments. Stops at `--`.
 std::vector<char *> takeGlobalFlags(int argc, char **argv) {
   std::vector<char *> rest;
-  for (int i = 0; i < argc; ++i) {
+  if (argc > 0) rest.push_back(argv[0]);
+  for (int i = 1; i < argc; ++i) {
     const std::string flag = argv[i];
+    if (flag == "--") {
+      for (int j = i + 1; j < argc; ++j) rest.push_back(argv[j]);
+      break;
+    }
     const auto value = [&] { return flagValue(argc, argv, i); };
     if (flag == "--model")
       gModel = value();
@@ -794,8 +808,17 @@ int main(int argc, char **argv) {
       return 0;
     }
     if (cmd == "tokenize" && argc >= 3) return tokenize(argv[2]);
-    if (cmd == "bandwidth") return bandwidth(argv[0], argc >= 3 ? number<double>("GiB", argv[2]) : 2.0);
-    const auto count = [&](int at, int otherwise) { return argc > at ? number<int>("N", argv[at]) : otherwise; };
+    if (cmd == "bandwidth") {
+      const double gib = argc >= 3 ? number<double>("GiB", argv[2]) : 2.0;
+      if (!(gib > 0.0)) throw std::runtime_error("GiB: must be above 0");
+      return bandwidth(argv[0], gib);
+    }
+    const auto count = [&](int at, int otherwise) {
+      if (argc <= at) return otherwise;
+      const uint32_t v = number<uint32_t>("N", argv[at]);
+      if (v > uint32_t(INT_MAX)) throw std::runtime_error("N: too large: " + std::string(argv[at]));
+      return int(v);
+    };
     if (cmd == "greedy" && argc >= 3) {
       SamplingParams sp;
       const auto pos = splitSamplingFlags(argc, argv, 3, 1, sp);
