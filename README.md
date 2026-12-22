@@ -117,7 +117,7 @@ Measured on an **Apple M5 Pro (20 GPU cores, 64 GB unified memory, macOS SDK 27.
 ### Requirements
 
 - An Apple Silicon Mac with **Metal 4** support (tested on M5 Pro, 64 GB unified memory)
-- macOS with Xcode Command Line Tools (`clang++` with C++20, `xcrun metal -std=metal4.0`, `xcrun metallib`)
+- macOS 27.3 or later (tested on 27.3) with Xcode Command Line Tools (`clang++` with C++20, `xcrun metal -std=metal4.0`, `xcrun metallib`)
 - Model files in your Hugging Face cache (or passed via `--model` / `--draft` to `gorilla-alloy serve`):
   - Target: [`oracomputing/Qwen4-35B-A3B-Ora-GGUF`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) (`Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf` + shard 2)
   - Draft: [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) (`model.safetensors`)

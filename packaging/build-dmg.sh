@@ -29,7 +29,8 @@ iconutil -c icns "${ICONSET}" -o "${APP}/Contents/Resources/AppIcon.icns"
 install -m 755 "${ROOT}/build/gorilla-alloy" "${APP}/Contents/MacOS/gorilla-alloy"
 install -m 644 "${ROOT}/build/gorilla-alloy.metallib" "${APP}/Contents/Resources/gorilla-alloy.metallib"
 
-# Info.plist
+# Info.plist, with the minimum macOS that the binary was built for
+MIN_MACOS="$(vtool -show-build "${APP}/Contents/MacOS/gorilla-alloy" | awk '$1 == "minos" {print $2}')"
 cat > "${APP}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -52,7 +53,7 @@ cat > "${APP}/Contents/Info.plist" <<EOF
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>LSMinimumSystemVersion</key>
-  <string>26.0</string>
+  <string>${MIN_MACOS}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
