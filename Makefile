@@ -10,7 +10,7 @@ OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 FRAMEWORKS := -framework Metal -framework Foundation -framework IOSurface
 BUILD := build
 CPP_SRC := src/gguf.cpp src/model_shapes.cpp src/tokenizer.cpp src/dequant.cpp src/safetensors.cpp src/reference.cpp src/draft_ref.cpp src/lookup.cpp
-MM_SRC := src/gpu.mm src/ane.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/bench.mm src/prefill.mm src/server.mm
+MM_SRC := src/gpu.mm src/ane.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/session.mm src/bench.mm src/prefill.mm src/server.mm
 KERNELS := $(wildcard kernels/*.metal)
 KERNEL_HEADERS := $(wildcard kernels/*.h) src/quant_tables.h src/types.h src/kernel_args.h
 # src/*.h are shared with the kernels (kernel_args.h's structs), so host binaries depend on them too.

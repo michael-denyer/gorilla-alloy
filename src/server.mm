@@ -5,7 +5,7 @@
 #include "engine.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
-#include "speculate.hpp"
+#include "session.hpp"
 #include "tokenizer.hpp"
 
 #import <Foundation/Foundation.h>
@@ -875,8 +875,6 @@ std::string deriveModelId(const std::string &path) {
 
 // ------------------------------------------------------------------ Server state
 
-struct StopEarly {};
-
 const std::string kThinkEnd = "</think>"; // the model's token between its reasoning and its answer
 
 struct ServerState {
@@ -892,11 +890,8 @@ struct ServerState {
   std::unique_ptr<Engine> engine;
   std::unique_ptr<Safetensors> draftWeights;
   std::unique_ptr<DraftModel> draft;
-  std::unique_ptr<Speculator> speculator;
+  std::unique_ptr<Session> session;
   std::unique_ptr<Tokenizer> tokenizer;
-  bool liveValid = false; // true when engine & draft hold a clean end-of-turn state
-  Engine::Snapshot promptSnap;
-  DraftModel::Snapshot draftPromptSnap;
 
   std::atomic<uint64_t> reqCounter{0};
 
@@ -904,16 +899,6 @@ struct ServerState {
   std::condition_variable connCv;
   int activeConns = 0;
 };
-
-// Waits for the draft-ahead commands that an abandoned reply leaves running. The next request resets or
-// restores the engine and the draft, so nothing else of the reply has to be undone.
-void drainGpuQueue(Engine &engine) {
-  @autoreleasepool {
-    id<MTLCommandBuffer> cb = [engine.gpu().queue() commandBuffer];
-    [cb commit];
-    [cb waitUntilCompleted];
-  }
-}
 
 std::string makeRequestId(uint64_t seq) {
   char buf[48];
@@ -1111,40 +1096,10 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       if (clientDisconnected) throw StopEarly{};
     };
 
-    auto prefixMatches = [](const std::vector<uint32_t> &cached, const std::vector<uint32_t> &prompt) -> bool {
-      return !cached.empty() && prompt.size() > cached.size() &&
-             std::memcmp(cached.data(), prompt.data(), cached.size() * sizeof(uint32_t)) == 0;
-    };
-    uint32_t reuseTokens = 0;
-    GenerationStats stats;
-    bool threwEarly = false;
+    Session::Result result;
     try {
-      if (st.liveValid && st.engine->position() == st.draft->contextLength() &&
-          prefixMatches(st.engine->history(), promptIds)) {
-        st.engine->flushPending();
-        reuseTokens = st.engine->position();
-      } else if (st.promptSnap.valid() && prefixMatches(st.promptSnap.tokens, promptIds)) {
-        st.engine->restoreSnapshot(st.promptSnap);
-        st.draft->restoreSnapshot(st.draftPromptSnap);
-        reuseTokens = uint32_t(st.promptSnap.tokens.size());
-      } else {
-        st.promptSnap.clear();
-        st.liveValid = false;
-      }
-      stats = st.speculator->generate(
-          promptIds, effectiveMax, st.opts.policy, emitToken, req.sampling, reuseTokens, [&]() {
-            st.engine->saveSnapshot(st.promptSnap);
-            st.draft->saveSnapshot(st.draftPromptSnap);
-          },
-          stopIfClientGone);
-    } catch (const StopEarly &) {
-      threwEarly = true;
-      drainGpuQueue(*st.engine);
-      st.liveValid = false; // promptSnap stays: nothing after it was saved changed what it relies on
+      result = st.session->generate(promptIds, effectiveMax, st.opts.policy, emitToken, req.sampling, stopIfClientGone);
     } catch (const std::exception &e) {
-      drainGpuQueue(*st.engine);
-      st.promptSnap.clear();
-      st.liveValid = false;
       lock.unlock();
       if (req.stream) {
         unsent.append("data: " + errorBody("internal_error", e.what()) + "\n\n");
@@ -1153,10 +1108,6 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
         sendError(fd, 500, "internal_error", e.what());
       }
       return;
-    }
-
-    if (!threwEarly) {
-      st.liveValid = (st.engine->position() == st.draft->contextLength());
     }
     lock.unlock();
 
@@ -1174,22 +1125,21 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     uint32_t cycles = 0, drafted = 0, accepted = 0;
     std::string finishReason = "length";
 
-    if (!threwEarly) {
-      completionTokens = stats.generated;
-      firstEmission = stats.firstEmission;
-      ttftSec = stats.ttft;
-      decodeSec = stats.decode;
-      cycles = stats.cycles;
-      drafted = stats.drafted;
-      accepted = stats.accepted;
-      finishReason = stats.stopped ? "stop" : "length";
+    if (const auto &stats = result.stats) {
+      completionTokens = stats->generated;
+      firstEmission = stats->firstEmission;
+      ttftSec = stats->ttft;
+      decodeSec = stats->decode;
+      cycles = stats->cycles;
+      drafted = stats->drafted;
+      accepted = stats->accepted;
+      finishReason = stats->stopped ? "stop" : "length";
     } else if (stoppedByUserStop) {
       finishReason = "stop";
     }
 
-    const uint32_t cachedTokens = threwEarly ? reuseTokens : stats.cachedTokens;
-    const std::string statsJson = buildUsageAndTimings(promptTokens, cachedTokens, completionTokens, firstEmission,
-                                                       ttftSec, decodeSec, cycles, drafted, accepted);
+    const std::string statsJson = buildUsageAndTimings(promptTokens, result.cachedTokens, completionTokens,
+                                                       firstEmission, ttftSec, decodeSec, cycles, drafted, accepted);
 
     if (req.stream) {
       unsent.append(
@@ -1372,15 +1322,15 @@ int runServer(const ServerOptions &options) {
         auto eng = std::make_unique<Engine>(options.modelPath, options.metallibPath, eo);
         auto dw = std::make_unique<Safetensors>(options.draftPath);
         auto dr = std::make_unique<DraftModel>(eng->gpu(), *dw, eng->model(), options.fourBitDraft);
-        auto sp = std::make_unique<Speculator>(*eng, *dr);
+        auto se = std::make_unique<Session>(*eng, *dr);
         auto tok = std::make_unique<Tokenizer>(eng->model());
-        sp->warmup(options.policy);
+        se->warmup(options.policy);
         {
           std::lock_guard<std::mutex> lock(st.inferMutex);
           st.engine = std::move(eng);
           st.draftWeights = std::move(dw);
           st.draft = std::move(dr);
-          st.speculator = std::move(sp);
+          st.session = std::move(se);
           st.tokenizer = std::move(tok);
         }
         st.ready.store(true, std::memory_order_release);

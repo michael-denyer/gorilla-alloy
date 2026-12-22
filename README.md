@@ -94,7 +94,7 @@ Measured on an **Apple M5 Pro (20 GPU cores, 64 GB unified memory, macOS SDK 27.
 | **Short-prompt prefill** (`48` / `512` tok) | **55.6 ms** (min **54.3 ms**) / **214.1 ms** (**2,392 tok/s**) | ~54 ms short (1.9.1) | `prefill_hc_down_ksplit` + `prefill_moe_router_16x32` (`rows <= 512`), `>= 33` threshold |
 | **Long-context prefill** (`1K / 2K / 4K / 16K`, `c2048`) | **2,636 / 2,753 / 2,482 / 2,098 tok/s** | 3,339 (2K) / 3,167 (8K) | **4.2×–4.7×** faster than 16-row decode prefill; latest `c2048`: **2,666 tok/s** (min `758 ms` = `2,702 tok/s`) |
 | **Long-context QSA decode** (`T=8`, `2K / 32K`) | **17.46 / 17.65 ms** (~19.06 ms/cyc at 32K) | 18.78 / 19.43 ms/cyc | Sparse QSA (`p >= 2051`), 38 experts/layer |
-| **Multi-turn prefix reuse (`serve`)** | **54.1 ms** warm vs **356.2 ms** cold (**6.6×**) | — | Live `liveValid` (incl. `max_tokens` cutoffs) + `promptSnap` (`15.5×–19.4×` on 2.7K prompts) |
+| **Multi-turn prefix reuse (`serve`)** | **54.1 ms** warm vs **356.2 ms** cold (**6.6×**) | — | Live engine state (incl. `max_tokens` cutoffs) + a snapshot after the prompt (`15.5×–19.4×` on 2.7K prompts) |
 | **Exact tree sampling** (`T=0.7`, `--seed 42`) | **235.1 tok/s** (214.7–247.3) | — | 4.38 tok/cyc, exact target distribution |
 | **Warm startup / ready TTFT** | **0.593 s** CLI / **1.25 s** `ready` / **48.8 ms** 1st-req TTFT | 27.1 s startup (1.9.1) | `MADV_WILLNEED`, `Speculator::warmup()`, `-95.4%` anon footprint (`13.60 -> 0.63 GiB`) |
 
