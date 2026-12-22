@@ -64,7 +64,7 @@ EOF
 cat > "${APP}/Contents/MacOS/gorilla-alloy-launcher" <<'EOF'
 #!/usr/bin/env bash
 APP_BIN="$(cd "$(dirname "$0")" && pwd)"
-TMP_CMD="$(mktemp -t gorilla-alloy.XXXXXX.command)"
+TMP_CMD="$(mktemp -d -t gorilla-alloy)/gorilla-alloy.command"
 cat > "${TMP_CMD}" <<INNER
 #!/usr/bin/env bash
 export PATH="${APP_BIN}:\${PATH}"
@@ -92,35 +92,8 @@ codesign --force --deep --sign - "${APP}"
 # Applications drag-and-drop link
 ln -s /Applications "${STAGE}/Applications"
 
-# One-click CLI installer script
-cat > "${STAGE}/Install CLI.command" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-DMG_DIR="$(cd "$(dirname "$0")" && pwd)"
-SRC_BIN="${DMG_DIR}/Gorilla Alloy.app/Contents/MacOS/gorilla-alloy"
-SRC_LIB="${DMG_DIR}/Gorilla Alloy.app/Contents/Resources/gorilla-alloy.metallib"
-
-if [ -w /usr/local/bin ] && [ -w /usr/local/share ]; then
-  PREFIX="/usr/local"
-elif mkdir -p /usr/local/bin /usr/local/share/gorilla-alloy 2>/dev/null; then
-  PREFIX="/usr/local"
-else
-  PREFIX="${HOME}/.local"
-  mkdir -p "${PREFIX}/bin" "${PREFIX}/share/gorilla-alloy"
-fi
-
-install -m 755 "${SRC_BIN}" "${PREFIX}/bin/gorilla-alloy"
-install -m 644 "${SRC_LIB}" "${PREFIX}/share/gorilla-alloy/gorilla-alloy.metallib"
-
-echo "Installed gorilla-alloy to ${PREFIX}/bin/gorilla-alloy"
-"${PREFIX}/bin/gorilla-alloy" --version
-if [[ ":${PATH}:" != *":${PREFIX}/bin:"* ]]; then
-  echo ""
-  echo "Add ${PREFIX}/bin to your PATH to run gorilla-alloy from any terminal:"
-  echo "  export PATH=\"${PREFIX}/bin:\$PATH\""
-fi
-EOF
-chmod +x "${STAGE}/Install CLI.command"
+# One-click CLI installer
+install -m 755 "${ROOT}/packaging/install-cli.command" "${STAGE}/Install CLI.command"
 
 # Plain-English install notes
 cat > "${STAGE}/README.txt" <<EOF
@@ -135,8 +108,9 @@ Install options:
 3. Or install via Homebrew:
    brew install michael-denyer/tap/gorilla-alloy
 
-Note: If macOS Gatekeeper warns about an ad-hoc signed download, right-click
-and choose Open (or run: xattr -dr com.apple.quarantine "/Applications/Gorilla Alloy.app").
+Note: This download is not notarized, so macOS blocks it the first time you open it.
+Open System Settings, Privacy & Security, scroll down and click Open Anyway
+(or run: xattr -dr com.apple.quarantine "/Applications/Gorilla Alloy.app").
 
 More docs & benchmarks:
   https://github.com/michael-denyer/gorilla-alloy
