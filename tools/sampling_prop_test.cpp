@@ -91,7 +91,6 @@ FilteredDistribution oracleFilter(const float *logits, uint32_t vocab, const Sam
     if (i == 0) {
       if (!(w > 0.0)) w = 1.0;
     } else {
-      if (!(w > 0.0)) break;
       if (p.minP > 0.0f && w < double(p.minP)) break;
     }
     ids.push_back(all[i].id);
@@ -233,7 +232,7 @@ void checkDistribution(const std::vector<float> &logits, const SamplingParams &p
     const double w = got.weights[i];
     if (id >= vocab) fail("id out of range", tag);
     if (!seen.insert(id).second) fail("duplicate id", tag);
-    if (!std::isfinite(w) || !(w > 0.0)) fail("non-positive or non-finite weight", tag);
+    if (!std::isfinite(w) || !(w >= 0.0)) fail("negative or non-finite weight", tag);
     if (i > 0) {
       const CandPair prev{got.ids[i - 1], logits[got.ids[i - 1]]};
       const CandPair cur{id, logits[id]};
@@ -269,6 +268,31 @@ void checkDistribution(const std::vector<float> &logits, const SamplingParams &p
     if (s1 != s2) fail("sampleFromLogitsCpu not deterministic", tag);
     if (s1 >= vocab || !seen.count(s1)) fail("sampled token outside surviving support", tag);
   }
+}
+
+// A seed must keep giving the same tokens, so pin the generator, how many numbers a token takes, and
+// how a number picks a token.
+void testSeedsStayStable() {
+  SamplingRng known(0); // the first outputs of the reference SplitMix64 for seed 0
+  for (uint64_t want : {0xe220a8397b1dcdafull, 0x6e789e6aa1b965f4ull, 0x06c45d188009454full})
+    if (known.nextU64() != want) fail("SamplingRng is not SplitMix64");
+
+  // At T = 0.01 the second token's weight, exp(-800), is 0. The draw must still take one number.
+  const SamplingParams cold{0.01f, 40, 1.0f, 0.0f, 0};
+  const float clear[] = {10.0f, 2.0f}, tie[] = {1.0f, 1.0f};
+  SamplingRng used(0), once(0);
+  if (sampleFromLogitsCpu(clear, 2, cold, used) != 0) fail("picked a token of weight 0");
+  once.nextDouble();
+  if (sampleFromLogitsCpu(tie, 2, cold, used) != (once.nextDouble() < 0.5 ? 0u : 1u))
+    fail("a token of weight 0 changed how many numbers a draw takes");
+
+  // The weights are 3 and 1, so three draws in four pick the first token.
+  const float skewed[] = {std::log(3.0f), 0.0f};
+  const SamplingParams plain{1.0f, 0, 1.0f, 0.0f, 0};
+  SamplingRng draws(7);
+  int first = 0;
+  for (int i = 0; i < 40000; ++i) first += sampleFromLogitsCpu(skewed, 2, plain, draws) == 0;
+  if (first < 29500 || first > 30500) fail("draws do not follow the weights");
 }
 
 void testCanonicalOrderExplicit() {
@@ -370,6 +394,7 @@ void testRandomizedAndAdversarial() {
 int main() {
   testValidate();
   testRng();
+  testSeedsStayStable();
   testCanonicalOrderExplicit();
   testRandomizedAndAdversarial();
   std::printf("sampling_prop_test: %d failures\n", gFailures);

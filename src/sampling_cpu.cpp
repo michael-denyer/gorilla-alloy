@@ -84,11 +84,9 @@ FilteredDistribution finalizeFromCandidates(std::vector<CandPair> &cands, uint32
   double sum = 0.0;
   for (size_t i = 0; i < keep; ++i) {
     double w = weightForLogit(cands[i].logit, dZMax, invT);
-    if (i == 0) {
-      if (!(w > 0.0)) w = 1.0;
-    } else if (!(w > 0.0)) {
-      break;
-    }
+    if (i == 0 && !(w > 0.0)) w = 1.0;
+    // Keep a candidate of weight 0. Dropping it can leave one candidate, which is chosen without a
+    // random number, and then every later token of that seed changes.
     out.ids.push_back(cands[i].id);
     out.weights.push_back(w);
     sum += w;

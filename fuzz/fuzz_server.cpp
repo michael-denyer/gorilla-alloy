@@ -2,7 +2,9 @@
 #include "../src/http.hpp"
 #include "../src/json.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <string>
@@ -50,6 +52,33 @@ bool isStrictUtf8(const std::string &s) {
   return true;
 }
 
+// Decodes a chunked body by the grammar of RFC 9112, plus the spaces, tabs and lone CR or LF around a
+// size that src/http.cpp allows. Returns false for anything else.
+bool referenceChunks(const std::string &s, std::string &out) {
+  const std::string digits = "0123456789abcdef", blank = " \t\r\n";
+  size_t pos = 0;
+  for (;;) {
+    const size_t crlf = s.find("\r\n", pos);
+    if (crlf == std::string::npos) return false;
+    const std::string line = s.substr(pos, std::min(s.find(';', pos), crlf) - pos);
+    const size_t first = line.find_first_not_of(blank);
+    if (first == std::string::npos) return false;
+    size_t length = 0;
+    for (size_t i = first; i <= line.find_last_not_of(blank); ++i) {
+      const char c = line[i] >= 'A' && line[i] <= 'F' ? char(line[i] - 'A' + 'a') : line[i];
+      const size_t digit = digits.find(c);
+      if (digit == std::string::npos) return false;
+      length = length * 16 + digit;
+      if (length > s.size()) return false;
+    }
+    pos = crlf + 2;
+    if (length == 0) return true;
+    if (s.size() - pos < length + 2 || s.compare(pos + length, 2, "\r\n") != 0) return false;
+    out.append(s, pos, length);
+    pos += length + 2;
+  }
+}
+
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -87,13 +116,38 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     std::string out;
     q4e::HttpError err{};
     if (q4e::decodeChunkedBody(raw, 0, out, err)) {
-      if (out.size() > q4e::kMaxBodyBytes) std::abort();
+      std::string want;
+      if (!referenceChunks(input, want) || out != want) std::abort();
     } else if (err.message.empty()) {
       std::abort();
     }
   }
 
-  // 6. HTTP request header parser on raw bytes.
+  // 6. A valid chunked body that arrives in pieces must decode to the bytes it carries.
+  {
+    std::string wire;
+    for (size_t pos = 0; pos < size;) {
+      const size_t length = std::min(size - pos, size_t(1) + data[pos] % 40);
+      char line[24];
+      std::snprintf(line, sizeof line, "%zx\r\n", length);
+      wire.append(line).append(input, pos, length).append("\r\n");
+      pos += length;
+    }
+    wire += "0\r\n\r\n";
+    const size_t step = size ? size_t(1) + data[0] % 50 : 1;
+    size_t sent = 0;
+    auto readMore = [&](std::string &buf) {
+      const size_t n = std::min(step, wire.size() - sent);
+      buf.append(wire, sent, n);
+      sent += n;
+      return n > 0;
+    };
+    std::string raw, out;
+    q4e::HttpError err{};
+    if (!q4e::decodeChunkedBody(raw, 0, out, err, readMore) || out != input) std::abort();
+  }
+
+  // 7. HTTP request header parser on raw bytes.
   {
     q4e::HttpRequest req;
     q4e::HttpError err{};
