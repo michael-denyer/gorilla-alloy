@@ -1,8 +1,10 @@
-// Feeds malformed GGUF and safetensors files to the parsers. Each has to be
-// refused with a reason. A case runs in a process of its own with 1 s of CPU
-// time, so that a crash or an endless loop fails only that case.
+// Feeds malformed GGUF and safetensors files to the parsers, and malformed
+// vocabularies to the tokenizer. Each has to be refused with a reason or to do
+// no harm. A case runs in a process of its own with 1 s of CPU time, so that a
+// crash or an endless loop fails only that case.
 #include "../src/gguf.hpp"
 #include "../src/safetensors.hpp"
+#include "../src/tokenizer.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -165,6 +167,30 @@ void safetensorsCases() {
   refuses<Safetensors>("safetensors: shape larger than the data", entry("[2,200000]", "[0,8]"), "does not match its shape");
 }
 
+std::string vocabulary(const std::vector<std::string> &tokens, const std::vector<int32_t> &types) {
+  constexpr uint32_t i32 = 5, string = 8, array = 9;
+  Gguf g(0, 3);
+  g.str("tokenizer.ggml.tokens").put(array).put(string).put(uint64_t(tokens.size()));
+  for (const std::string &t : tokens) g.str(t);
+  g.str("tokenizer.ggml.token_type").put(array).put(i32).put(uint64_t(types.size()));
+  for (int32_t t : types) g.put(t);
+  g.str("tokenizer.ggml.merges").put(array).put(string).put(uint64_t(0));
+  return g.bytes;
+}
+
+void tokenizerCases() {
+  constexpr int32_t normal = 1, control = 3;
+  const auto encodes = [] {
+    if (Tokenizer(GgufModel(path)).encode("a<b<x>") != std::vector<uint32_t>{0, 1, 2, 3}) throw std::runtime_error("wrong tokens");
+  };
+  write(vocabulary({"a", "<", "b", "<x>"}, {normal, normal, normal, control}));
+  check("tokenizer: well-formed", outcome(encodes), "loaded");
+  write(vocabulary({"a", "<", "b", "<x>", ""}, {normal, normal, normal, control, control}));
+  check("tokenizer: empty special token", outcome(encodes), "loaded");
+  write(vocabulary({"a", "<", "b", "<x>"}, {normal}));
+  check("tokenizer: fewer types than tokens", outcome(encodes), "differ in length");
+}
+
 } // namespace
 
 int main() {
@@ -176,6 +202,7 @@ int main() {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   ggufCases();
   safetensorsCases();
+  tokenizerCases();
   ::unlink(path.c_str());
   std::printf("%d failed\n", failures);
   return failures != 0;

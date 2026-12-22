@@ -157,13 +157,14 @@ Tokenizer::Tokenizer(const GgufModel &model) {
 
   vocab_ = model.metaStrings("tokenizer.ggml.tokens");
   const std::vector<uint64_t> types = model.metaUs("tokenizer.ggml.token_type");
+  if (types.size() != vocab_.size()) throw std::runtime_error("tokenizer.ggml.tokens and token_type differ in length");
   bytes_.resize(vocab_.size());
   for (uint32_t t = 0; t < vocab_.size(); ++t) {
     ids_.emplace(vocab_[t], t);
     const bool special = types[t] == 3 || types[t] == 4;
     if (special) {
       bytes_[t] = vocab_[t];
-      specials_.push_back(vocab_[t]);
+      if (!vocab_[t].empty()) specials_.push_back(vocab_[t]); // encode() would match an empty one without end
       continue;
     }
     const Utf8 u = decodeUtf8(vocab_[t]);

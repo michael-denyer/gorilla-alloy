@@ -110,7 +110,7 @@ test-full: all test $(BUILD)/layer_check $(BUILD)/cache_test $(BUILD)/fault_inje
 $(BUILD)/lookup_test: tools/lookup_test.cpp src/lookup.cpp src/lookup.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ tools/lookup_test.cpp src/lookup.cpp
 
-$(BUILD)/parser_test: tools/parser_test.cpp src/gguf.cpp src/safetensors.cpp | $(BUILD)
+$(BUILD)/parser_test: tools/parser_test.cpp src/gguf.cpp src/safetensors.cpp src/tokenizer.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
 SAMPLE_CHECK_SRC := tools/sample_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/prefill.mm
