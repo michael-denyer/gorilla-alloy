@@ -66,6 +66,8 @@ jobs:
         run: build/lookup_test
       - name: Test that malformed model files are refused
         run: build/parser_test
+      - name: Test how cache files are made and removed
+        run: build/cache_test
       - name: Test the DMG's installer
         run: python3 tools/install_test.py
       - name: Package the release tarball and run its binary

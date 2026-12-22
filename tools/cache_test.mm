@@ -3,8 +3,9 @@
 // 2. Warm hit loads via mmap + newBufferWithBytesNoCopy with zero anonymous repack RAM
 //    and matches the --no-cache in-memory repack byte-for-byte on every single buffer,
 //    and produces bit-identical forward() logits.
-// 3. Corrupt, truncated, wrong-version, and unwritable cache paths fall back cleanly
-//    without crashing.
+// 3. A truncated file, a wrong version, a damaged index and an unwritable directory fall back
+//    cleanly without crashing. The weights themselves are not checked when a cache is opened.
+// Without arguments it checks only how cache files are made, found and removed, on small files.
 #include "../src/dense_m2d_pack.hpp"
 #include "../src/dense_repack.hpp"
 #include "../src/engine.hpp"
@@ -14,11 +15,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -180,11 +185,79 @@ void writeFileBytes(const std::string &path, const void *data, size_t len) {
   ::close(fd);
 }
 
+std::set<std::string> filesIn(const std::string &dir) {
+  std::set<std::string> names;
+  DIR *d = ::opendir(dir.c_str());
+  if (!d) throw std::runtime_error("cannot read " + dir);
+  while (const dirent *e = ::readdir(d))
+    if (e->d_name[0] != '.' || std::strlen(e->d_name) > 2) names.insert(e->d_name);
+  ::closedir(d);
+  return names;
+}
+
+void setAge(const std::string &path, time_t days) {
+  const timeval t{::time(nullptr) - days * 24 * 3600, 0};
+  const timeval both[2] = {t, t};
+  if (::utimes(path.c_str(), both) != 0) throw std::runtime_error("cannot set the time of " + path);
+}
+
+void checkFiles() {
+  char dir[] = "/tmp/q4e-cache-files-XXXXXX";
+  const int cwd = ::open(".", O_RDONLY);
+  if (cwd < 0 || !::mkdtemp(dir) || ::chdir(dir) != 0) throw std::runtime_error("cannot make a temporary directory");
+
+  // A cache in a relative directory is written there, and nothing else is made.
+  const std::array<uint8_t, 32> fp{1, 2, 3};
+  const std::vector<uint8_t> data(20000, 7);
+  const std::string cache = RepackCache::cacheFilePath("./a/b", fp), name = cache.substr(cache.rfind('/') + 1);
+  if (!RepackCache::saveAtomic(cache, fp, 0, {{"key", data.data(), data.size()}}))
+    throw std::runtime_error("a cache in ./a/b was not written");
+  if (filesIn(".") != std::set<std::string>{"a"} || filesIn("a/b") != std::set<std::string>{name})
+    throw std::runtime_error("a cache in ./a/b made other files");
+
+  // Files whose writer is gone and caches unused for 30 days go. Everything else stays.
+  const pid_t gone = ::fork();
+  if (gone == 0) ::_exit(0);
+  ::waitpid(gone, nullptr, 0);
+  const std::string other = "repack-v1-0123456789abcdef.bin";
+  const std::set<std::string> kept{name, "repack-v1-1111111111111111.bin", other + ".tmp." + std::to_string(::getppid()),
+                                   "repack-v1-short.bin", other + ".backup", "notes.txt"};
+  for (const std::string &f : kept)
+    if (f != name) writeFileBytes("a/b/" + f, "x", 1);
+  for (const char *f : {"repack-v1-short.bin", "notes.txt"}) setAge(std::string("a/b/") + f, 31);
+  setAge("a/b/" + other + ".backup", 31);
+  setAge("a/b/repack-v1-1111111111111111.bin", 29);
+  writeFileBytes("a/b/" + other, "x", 1);
+  setAge("a/b/" + other, 31);
+  writeFileBytes("a/b/" + other + ".tmp." + std::to_string(gone), "x", 1);
+  setAge(cache, 31);
+  {
+    RepackCache rc; // opening a cache makes it recent
+    if (!rc.openAndValidate(cache, fp, 0)) throw std::runtime_error("the cache in ./a/b does not open");
+  }
+  RepackCache::removeStale("./a/b");
+  if (filesIn("a/b") != kept) throw std::runtime_error("removeStale() removed or kept the wrong files");
+
+  for (const std::string &f : kept) ::unlink(("a/b/" + f).c_str());
+  ::rmdir("a/b");
+  ::rmdir("a");
+  if (::fchdir(cwd) != 0 || ::rmdir(dir) != 0) throw std::runtime_error("cannot remove the temporary directory");
+  ::close(cwd);
+  std::printf("PASS: relative directory, and removal of stale files only\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+  try {
+    checkFiles();
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "cache_test FAILED: %s\n", e.what());
+    return 1;
+  }
+  if (argc == 1) return 0;
   if (argc < 3) {
-    std::fprintf(stderr, "usage: cache_test GGUF METALLIB [CACHE_DIR]\n");
+    std::fprintf(stderr, "usage: cache_test [GGUF METALLIB [CACHE_DIR]]\n");
     return 2;
   }
   const std::string gguf = argv[1];

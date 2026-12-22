@@ -3,6 +3,7 @@
 #include "dequant.hpp"
 #include "dense_m2d_pack.hpp"
 #include "dense_repack.hpp"
+#include "hc_inject_pack.hpp"
 #include "repack_cache.hpp"
 
 #include <cmath>
@@ -112,21 +113,8 @@ void computeExpertQ4Shape(const Tensor &t, uint64_t &bytes, uint64_t &scOff, uin
 void buildHcInject(Gpu &gpu, HyperWeights &h) {
   const Tensor &t = *h.down.t;
   if (t.type == GgmlType::Q8_0) {
-    // Lossless interleaved Q8_0: char4[2048][4] (32768 B) | half4[256] scales (2048 B) = 34816 B (-73% vs F32).
-    h.inject = gpu.alloc(4 * 8192 + 4 * 256 * 2, "inject-q8");
-    auto *qs = reinterpret_cast<uint8_t *>(h.inject.host);
-    auto *sc = reinterpret_cast<uint16_t *>(h.inject.host + 4 * 8192);
-    const uint64_t rb = t.rowBytes();
-    for (uint32_t j = 0; j < 4; ++j) {
-      const uint8_t *row = t.data + uint64_t(256 + j) * rb;
-      for (uint32_t b = 0; b < 256; ++b) {
-        const uint8_t *blk = row + uint64_t(b) * 34;
-        std::memcpy(sc + b * 4 + j, blk, 2);
-        for (uint32_t g = 0; g < 8; ++g) {
-          std::memcpy(qs + ((b * 8 + g) * 4 + j) * 4, blk + 2 + g * 4, 4);
-        }
-      }
-    }
+    h.inject = gpu.alloc(kHcInjectQ8Bytes, "inject-q8");
+    packHcInjectQ8(t.data + 256 * t.rowBytes(), t.rowBytes(), h.inject.host);
   } else {
     h.inject = gpu.alloc(4 * 8192 * 4, "inject");
     for (uint32_t j = 0; j < 4; ++j)
@@ -215,7 +203,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
     const std::string b = "blk." + std::to_string(L) + ".";
     for (auto [ph, tag] : {std::pair{&w.mixerHyper, "hc_attn.inject"}, std::pair{&w.ffnHyper, "hc_ffn.inject"}}) {
       const bool isQ8 = ph->down.t->type == GgmlType::Q8_0;
-      const uint64_t bytes = isQ8 ? (4 * 8192 + 4 * 256 * 2) : (4 * 8192 * 4);
+      const uint64_t bytes = isQ8 ? kHcInjectQ8Bytes : (4 * 8192 * 4);
       injectTargets.push_back({ph, b + tag, bytes, isQ8});
     }
     routerTargets.push_back({&w, b + "router_bf16"});
@@ -357,6 +345,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
         repackCache_->close();
       }
     }
+    RepackCache::removeStale(cacheDir);
   }
 
   if (!repackCacheHit_) {

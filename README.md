@@ -153,7 +153,7 @@ make dmg release-tarball
 make test
 
 # Full verification suite (adds layer_check 0..39 + head, sample_check --n 10,
-# cache_test bit-identity + corrupt fallback, and server_test.py end-to-end)
+# cache_test bit-identity + fallback, and server_test.py end-to-end)
 make test-full
 ```
 
@@ -223,7 +223,7 @@ Accepted by `greedy`, `spec`, `bench`, and `serve`:
 | Flag | Environment | Default | Description |
 | --- | --- | --- | --- |
 | `--max-context N` | — | `32768` | Maximum KV cache / QSA context length (tested up to `131072`) |
-| `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache |
+| `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache (13 GB). Caches there that no build has opened for 30 days are deleted |
 | `--no-cache` | `GORILLA_ALLOY_NO_CACHE=1` | off | Disable the persistent repack cache and repack in memory |
 
 *(Legacy `MAC_ALLOY_*` and `Q4E_*` environment variables are still accepted as fallbacks.)*
@@ -240,9 +240,9 @@ Every optimization is gated against automated tests:
 - **`layer_check` (`bits:0..39` + `head`) & `LAYER_CHECK_LONG=3000/8000`** — confirms batch/tree invariance and sparse QSA parity.
 - **`pinned_check`** — 120 positions verified under GPU routing.
 - **`sample_check`** — chi-square + TV distance tests of the GPU sampler against the CPU reference, and speculation against plain decoding token for token, greedy and seeded, on three prompts.
-- **`cache_test`** — verifies 655/655 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus clean fallback on corrupt/truncated caches.
+- **`cache_test`** — verifies 655/655 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus a clean fallback when a cache is cut short or its index is damaged. The weights in a cache are not checked when it is opened, so delete the file if you suspect it.
 - **`tools/server_test.py`** — 11/11 end-to-end checks including exact `T=0` match, SSE streaming, sampling determinism, stop sequences, multi-turn live prefix reuse (including `max_tokens` cutoffs), clients that stop reading or leave, and clean SIGTERM shutdown.
-- **CI** — builds the engine, the kernels and every check on each pull request, and runs the tests of prompt lookup, malformed model files and the DMG's installer. The other checks need the model and a Metal 4 GPU, so run `make test` locally.
+- **CI** — builds the engine, the kernels and every check on each pull request, and runs the tests of prompt lookup, malformed model files, cache files and the DMG's installer. The other checks need the model and a Metal 4 GPU, so run `make test` locally.
 
 See [docs/design.md](docs/design.md) for the deep-dive architecture and [docs/results.md](docs/results.md) for the full benchmark and kernel history.
 

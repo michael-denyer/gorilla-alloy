@@ -1,6 +1,8 @@
 #include "repack_cache.hpp"
 
 #include "dense_m2d_pack.hpp"
+#include "dense_repack.hpp"
+#include "hc_inject_pack.hpp"
 #include "moe_pack.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -9,10 +11,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
+#include <random>
+#include <regex>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace q4e {
@@ -22,6 +29,7 @@ namespace {
 constexpr char kMagic[8] = {'Q', '4', 'E', 'C', 'A', 'C', 'H', 'E'};
 constexpr uint32_t kMaxEntries = 65536;
 constexpr uint64_t kDiskHeadroomBytes = 512ull << 20; // 512 MiB safety margin
+constexpr time_t kUnusedSeconds = 30 * 24 * 3600;
 
 struct DiskHeader {
   char magic[8];
@@ -64,6 +72,52 @@ void shaUpdateStr(CC_SHA256_CTX &ctx, const std::string &s) {
   if (!s.empty()) CC_SHA256_Update(&ctx, s.data(), CC_LONG(s.size()));
 }
 
+// Hashes what this build's packers make of the same made-up weights, so that a cache with another
+// layout has another fingerprint. Two tiles, super-blocks and experts show their order as well.
+void shaUpdatePackers(CC_SHA256_CTX &ctx) {
+  constexpr uint32_t K = 512, N = 128, E = 2;
+  constexpr uint64_t kPlane = uint64_t(K) * N * E * 2; // no plane takes more than BF16 does
+  std::vector<uint8_t> src(kPlane), dst(3 * kPlane);
+  std::minstd_rand random(1);
+  for (uint8_t &b : src) b = uint8_t(random() >> 16);
+  Tensor t{};
+  t.dims = {K, N, E};
+  t.data = src.data();
+  const BufView planes[3] = {{nil, 0, dst.data()}, {nil, 0, dst.data() + kPlane}, {nil, 0, dst.data() + 2 * kPlane}};
+  auto update = [&] {
+    CC_SHA256_Update(&ctx, dst.data(), CC_LONG(dst.size()));
+    std::fill(dst.begin(), dst.end(), 0);
+  };
+  for (GgmlType ty : {GgmlType::Q8_0, GgmlType::IQ4_XS, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::BF16}) {
+    t.type = ty;
+    denseM2dPackTileRange(uint32_t(ty), src.data(), dst.data(), kPlane, 2 * kPlane, K, N, t.rowBytes(), 0, N / 64);
+    update();
+  }
+  for (GgmlType ty : {GgmlType::IQ2_XS, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::Q5_K,
+                      GgmlType::Q6_K, GgmlType::IQ4_XS}) {
+    t.type = ty;
+    MoeNativePlanes out{planes[0], planes[1], planes[2]};
+    repackMoeNativeRange(t, out, 0, E);
+    update();
+  }
+  for (GgmlType ty : {GgmlType::IQ2_XS, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ3_S}) {
+    t.type = ty;
+    ExpertQ4 out{planes[0], planes[1], planes[2]};
+    repackExpertQ4Range(t, out, 0, E);
+    update();
+  }
+  denseRepackQ8_0(src.data(), dst.data(), K, N, K / 32 * 34);
+  update();
+  denseRepackIQ4_XS(src.data(), dst.data(), K, N, K / 256 * 136);
+  update();
+  denseRepackQ5_K(src.data(), dst.data(), K, N, K / 256 * 176);
+  update();
+  denseRepackQ6_K(src.data(), dst.data(), K, N, K / 256 * 210);
+  update();
+  packHcInjectQ8(src.data(), 256 * 34, dst.data());
+  update();
+}
+
 bool mkdirParents(const std::string &dir) {
   if (dir.empty()) return false;
   std::string cur;
@@ -77,7 +131,7 @@ bool mkdirParents(const std::string &dir) {
     const size_t slash = dir.find('/', i);
     const size_t end = (slash == std::string::npos) ? dir.size() : slash;
     if (end > i) {
-      if (cur.size() > 1 && cur.back() != '/') cur.push_back('/');
+      if (!cur.empty() && cur.back() != '/') cur.push_back('/');
       cur.append(dir, i, end - i);
       if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
     }
@@ -171,24 +225,7 @@ std::array<uint8_t, 32> RepackCache::computeFingerprint(const GgufModel &model, 
   shaUpdateU64(ctx, kPageSize);
   shaUpdateU32(ctx, flags.pack());
 
-  // Hash layout specs so any layout constant change auto-invalidates.
-  for (uint32_t ty : {uint32_t(GGML_Q8_0), uint32_t(GGML_IQ4_XS), uint32_t(GGML_Q5_K), uint32_t(GGML_Q6_K),
-                      uint32_t(GGML_BF16)}) {
-    const DenseM2dLayout dl = denseM2dLayout(ty);
-    shaUpdateU32(ctx, ty);
-    shaUpdateU32(ctx, dl.p0Bytes);
-    shaUpdateU32(ctx, dl.p1Bytes);
-    shaUpdateU32(ctx, dl.metaBytes);
-    shaUpdateU32(ctx, dl.metaGroups);
-  }
-  for (GgmlType ty : {GgmlType::IQ2_XS, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::Q5_K,
-                      GgmlType::Q6_K, GgmlType::IQ4_XS}) {
-    const MoePlaneSpec sp = moePlaneSpec(ty);
-    shaUpdateU32(ctx, uint32_t(ty));
-    shaUpdateU32(ctx, sp.p0Bytes);
-    shaUpdateU32(ctx, sp.p1Bytes);
-    shaUpdateU32(ctx, sp.metaBytes);
-  }
+  shaUpdatePackers(ctx);
 
   // Hash GGUF shard sizes and mtimes.
   shaUpdateU64(ctx, uint64_t(model.files.size()));
@@ -301,7 +338,25 @@ bool RepackCache::openAndValidate(const std::string &path, const std::array<uint
     }
   }
   ::madvise(base_, size_t(fileSize_), MADV_WILLNEED);
+  ::futimes(fd_, nullptr); // in use, see removeStale()
   return true;
+}
+
+void RepackCache::removeStale(const std::string &cacheDir) {
+  static const std::regex ours("repack-v[0-9]+-[0-9a-f]{16}\\.bin(\\.tmp\\.([0-9]{1,9}))?");
+  DIR *dir = ::opendir(cacheDir.c_str());
+  if (!dir) return;
+  while (const dirent *entry = ::readdir(dir)) {
+    std::cmatch name;
+    if (!std::regex_match(entry->d_name, name, ours)) continue;
+    const std::string path = cacheDir + "/" + entry->d_name;
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    const bool stale = name[2].matched ? ::kill(pid_t(std::stoi(name[2])), 0) != 0 && errno == ESRCH
+                                       : ::time(nullptr) - st.st_mtime > kUnusedSeconds;
+    if (stale) ::unlink(path.c_str());
+  }
+  ::closedir(dir);
 }
 
 bool RepackCache::peek(const std::string &key, EntryMeta &outMeta) const {
