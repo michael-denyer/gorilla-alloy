@@ -10,7 +10,8 @@ OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 FRAMEWORKS := -framework Metal -framework Foundation -framework IOSurface
 BUILD := build
 CPP_SRC := src/gguf.cpp src/model_shapes.cpp src/tokenizer.cpp src/dequant.cpp src/safetensors.cpp src/reference.cpp src/draft_ref.cpp src/lookup.cpp
-MM_SRC := src/gpu.mm src/ane.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/session.mm src/bench.mm src/prefill.mm src/server.mm
+MM_SRC := src/gpu.mm src/ane.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/bench.mm src/prefill.mm
+SERVER_SRC := src/json.cpp src/http.cpp src/chat.mm src/session.mm src/server.mm
 KERNELS := $(wildcard kernels/*.metal)
 KERNEL_HEADERS := $(wildcard kernels/*.h) src/quant_tables.h src/types.h src/kernel_args.h
 # src/*.h are shared with the kernels (kernel_args.h's structs), so host binaries depend on them too.
@@ -40,8 +41,8 @@ CHECKED_KERNELS := dense_m2d moe_m2d draft_m2d prefill_moe prefill_attn prefill_
 $(BUILD)/macos26/gorilla-alloy.metallib: $(CHECKED_KERNELS:%=$(BUILD)/macos26/%.air)
 	MACOSX_DEPLOYMENT_TARGET=26.0 xcrun metallib $^ -o $@
 
-$(BUILD)/gorilla-alloy: src/main.mm $(CPP_SRC) $(MM_SRC) $(HOST_HEADERS) | $(BUILD)
-	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ src/main.mm $(CPP_SRC) $(MM_SRC)
+$(BUILD)/gorilla-alloy: src/main.mm $(CPP_SRC) $(MM_SRC) $(SERVER_SRC) $(HOST_HEADERS) | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ src/main.mm $(CPP_SRC) $(MM_SRC) $(SERVER_SRC)
 
 $(BUILD)/tok_test: tools/tok_test.cpp $(CPP_SRC) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $^
