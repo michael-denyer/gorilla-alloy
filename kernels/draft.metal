@@ -8,29 +8,6 @@ using namespace metal;
 constant constexpr uint kDraftHidden = 2048, kDraftDyn = 512, kDraftGroups = 128, kDraftDim = 128;
 constant constexpr uint kDraftWindow = 2048, kDraftKv = 256;
 
-// Sum over a threadgroup of 256 threads.
-inline float group_sum256(float v, threadgroup float *partial, uint t) {
-  v = simd_sum(v);
-  if (t % 32 == 0) partial[t / 32] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float s = 0.0f;
-  for (uint i = 0; i < 8; ++i) s += partial[i];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  return s;
-}
-
-// out[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * w; one threadgroup of 256 a row.
-kernel void rms_rows(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
-                     device float *out [[buffer(2)]], constant RmsArgs &a [[buffer(3)]],
-                     uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
-  threadgroup float partial[8];
-  device const float *xr = x + ulong(row) * a.width;
-  float s = 0.0f;
-  for (uint i = t; i < a.width; i += 256) s += xr[i] * xr[i];
-  const float inv = rsqrt(group_sum256(s, partial, t) / float(a.width) + a.eps);
-  for (uint i = t; i < a.width; i += 256) out[ulong(row) * a.width + i] = xr[i] * inv * w[i];
-}
-
 // The dynamic two-tap convolution over the block's rows: tap 0 weighs the row,
 // tap 1 the row before (none before row 0), each by base + the row's dynamic
 // coefficient of its group of 16 channels. Stage 1 adds the residual.

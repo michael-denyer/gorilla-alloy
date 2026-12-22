@@ -2,7 +2,7 @@
 // - Scale-split uint4-aligned codes [N][K/2] + separate half scales [N][K/32].
 // - LUT lookup via simd_shuffle on a register copy of kIQ4NLValues (no constant-mem gather).
 // - Single-pass K-split reduction in threadgroup memory (eliminates all mma_reduce dispatches).
-// - Fused draft_conv(stage=1) + rms_rows (eliminates 10 dispatches and intermediate h1_/h_ reads).
+// - Fused draft_conv(stage=1) + RMS norm (eliminates 10 dispatches and intermediate h1_/h_ reads).
 #include <metal_stdlib>
 #include "../src/quant_tables.h"
 #include "../src/kernel_args.h"
@@ -127,7 +127,7 @@ DEF_IQ4_MMA(draft_iq4_s4, 4, 4)
 DEF_IQ4_MMA(draft_iq4_s8, 8, 8)
 DEF_IQ4_MMA(draft_iq4_s16, 16, 16)
 
-// Fused draft_conv(stage=1) + rms_rows:
+// Fused draft_conv(stage=1) + RMS norm:
 // Computes hOut[r] = conv1(in, dyn, base, res)[r], then normed[r] = rms(hOut[r], eps) * w.
 // One threadgroup of 256 threads per row (handles width == 2048 = 256 * 2 float4s).
 kernel void draft_conv1_rms(device const float *in [[buffer(0)]], device const float *dyn [[buffer(1)]],
@@ -172,7 +172,7 @@ kernel void draft_conv1_rms(device const float *in [[buffer(0)]], device const f
   }
 }
 
-// Fast float4 rms_rows for width multiple of 4 (typically 2048).
+// out[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * w, for a width that is a multiple of 4. A threadgroup of 256 a row.
 kernel void draft_rms_rows_f4(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
                               device float *out [[buffer(2)]], constant RmsArgs &a [[buffer(3)]],
                               uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {

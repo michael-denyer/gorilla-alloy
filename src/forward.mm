@@ -104,53 +104,15 @@ void denseM2dTriple(Encoder &enc, const Weight &w0, BufView y0, uint32_t y0Strid
 }
 
 void denseMatmul(Engine &eng, Encoder &enc, const Weight &w, BufView x, BufView y, uint32_t rows, uint32_t xStride,
-                 uint32_t yStride, uint32_t round, bool accumulate = false, BufView bufOverride = {},
-                 int typeOverride = -1, uint64_t rowBytesOverride = 0) {
-  const uint32_t type = typeOverride >= 0 ? uint32_t(typeOverride) : uint32_t(w.t->type);
-  if (!bufOverride.buffer && w.m2d && rows <= 16) {
-    BufView xBf{};
-    if (denseM2dXbfReady() && x.buffer == eng.s.x.buffer && x.offset == eng.s.x.offset)
-      xBf = eng.s.xBf16;
-    else if (x.buffer == eng.s.hOut.buffer && x.offset == eng.s.hOut.offset)
-      xBf = eng.s.hOutBf16;
-    else if (x.buffer == eng.s.gOut.buffer && x.offset == eng.s.gOut.offset)
-      xBf = eng.s.gOutBf16;
-    denseM2dSingle(eng, enc, w, xBf, x, xBf.buffer != nil, y, rows, xStride, yStride, round, accumulate);
-    return;
-  }
-  const BufView wBuf = bufOverride.buffer ? bufOverride : w.view;
-  const uint64_t rowBytes = rowBytesOverride ? rowBytesOverride : w.rowBytes;
-  const uint32_t simds = (w.N + 7) / 8, slices = w.K / 128;
-  uint32_t splits = 1;
-  while (splits * 2 <= slices && simds * splits * 2 <= 640) splits *= 2;
-  if (typeOverride >= 0 && rows <= 16 && w.K % 128 == 0) {
-    MatmulArgs a{};
-    a.K = w.K;
-    a.N = w.N;
-    a.rowBytes = rowBytes;
-    a.batch = rows;
-    a.xStride = xStride;
-    a.yStride = yStride;
-    a.accumulate = accumulate;
-    a.round = round;
-    const std::string kernel = "mma_" + std::to_string(type) + (rows <= 8 ? "_1" : "_2");
-    if (splits == 1) {
-      enc.dispatch(kernel, {wBuf, x, y}, size((simds + 3) / 4), size(128), &a, sizeof a);
-      return;
-    }
-    BufView partials = eng.gpu().partials();
-    MatmulArgs p = a;
-    p.kSlices = (slices + splits - 1) / splits;
-    p.partStride = uint64_t(16) * w.N;
-    p.yStride = w.N;
-    enc.dispatch(kernel, {wBuf, x, partials}, size((simds + 3) / 4, splits), size(128), &p, sizeof p);
-    MatmulArgs r = a;
-    r.splits = splits;
-    r.partStride = p.partStride;
-    enc.dispatchThreads("mma_reduce", {partials, y}, size(w.N, rows), size(64), &r, sizeof r);
-    return;
-  }
-  enc.matmul(w, x, y, rows, xStride, yStride, round, accumulate);
+                 uint32_t yStride, uint32_t round) {
+  BufView xBf{};
+  if (denseM2dXbfReady() && x.buffer == eng.s.x.buffer && x.offset == eng.s.x.offset)
+    xBf = eng.s.xBf16;
+  else if (x.buffer == eng.s.hOut.buffer && x.offset == eng.s.hOut.offset)
+    xBf = eng.s.hOutBf16;
+  else if (x.buffer == eng.s.gOut.buffer && x.offset == eng.s.gOut.offset)
+    xBf = eng.s.gOutBf16;
+  denseM2dSingle(eng, enc, w, xBf, x, xBf.buffer != nil, y, rows, xStride, yStride, round);
 }
 } // namespace
 
@@ -635,19 +597,9 @@ void Engine::moe(Encoder &enc, uint32_t L, uint32_t rows) {
   const LayerWeights &w = layers[L];
   const BufView ids = at(s.ids, uint64_t(L) * kMaxRows * 9);
   const BufView routerLogits = at(s.routerLogits, uint64_t(L) * kMaxRows * 256);
-  if (w.router.K == 2048 && w.router.N == 256) {
-    const std::string rk = rows <= 8 ? "moe_router_route_group_m2d_r8" : "moe_router_route_group_m2d_r16";
-    enc.dispatch(rk,
-                 {w.routerBf16, s.x, w.sharedGate, routerLogits, ids, s.routeWeights, s.xBf16, s.groups,
-                  s.routeDone},
-                 size(32), size(256), &rows, sizeof rows);
-  } else {
-    denseMatmul(*this, enc, w.router, s.x, routerLogits, rows, 2048, 256, false, false, w.routerBf16, GGML_BF16,
-                uint64_t(w.router.K) * 2);
-    enc.dispatch("moe_route_group_m2d",
-                 {routerLogits, s.x, w.sharedGate, ids, s.routeWeights, s.xBf16, s.groups, s.routeDone},
-                 size(rows), size(256), &rows, sizeof rows);
-  }
+  enc.dispatch(rows <= 8 ? "moe_router_route_group_m2d_r8" : "moe_router_route_group_m2d_r16",
+               {w.routerBf16, s.x, w.sharedGate, routerLogits, ids, s.routeWeights, s.xBf16, s.groups, s.routeDone},
+               size(32), size(256), &rows, sizeof rows);
   enc.moeM2dChained(w.gateM2d, w.upM2d, w.downM2d, w.gateSharedM2d, w.upSharedM2d, w.downSharedM2d,
                     s.xBf16, s.expActBf16, s.expOutBf16, s.groups);
   enc.dispatchThreads("moe_combine_bf16", {s.expOutBf16, s.routeWeights, s.branch}, size(512, rows), size(256));

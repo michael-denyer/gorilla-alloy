@@ -114,8 +114,7 @@ inline BufView atBf16(BufView v, uint64_t elems) {
 
 void rms(Encoder &enc, BufView x, BufView w, BufView out, uint32_t rows, uint32_t width) {
   const RmsArgs a{width, kEps};
-  enc.dispatch((width % 4 == 0) ? "draft_rms_rows_f4" : "rms_rows", {x, w, out}, MTLSizeMake(rows, 1, 1),
-               MTLSizeMake(256, 1, 1), &a, sizeof a);
+  enc.dispatch("draft_rms_rows_f4", {x, w, out}, MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
 }
 
 void rmsBf16(Encoder &enc, BufView x, BufView w, BufView out, uint32_t rows, uint32_t width) {
