@@ -251,7 +251,7 @@ The original GGUF weights (Ora 3.5 bpw) are never re-quantized on disk and are d
 
 Every optimization is gated against automated tests:
 
-- **`make test`** — tokenizer, prompt lookup (6,000 cases), malformed model files, the command line, dequantization, GPU matmul, grouped MoE bit-identity, `Q5_K`/`Q6_K` decode diff, ANE, chunked prefill, exact sampling, and `spec == greedy`.
+- **`make test`** — tokenizer, prompt lookup (6,000 cases), malformed model files, the command line, the start-up check refusing a shader library built for macOS 26.0, dequantization, GPU matmul, grouped MoE bit-identity, `Q5_K`/`Q6_K` decode diff, ANE, chunked prefill, exact sampling, and `spec == greedy`.
 - **`layer_check` (`bits:0..39` + `head`) & `LAYER_CHECK_LONG=3000/8000`** — confirms batch/tree invariance and sparse QSA parity.
 - **`pinned_check`** — 120 positions verified under GPU routing.
 - **`prefill_check`** — reads a prompt in chunks and in steps of 16 rows, with the same experts at every layer, and fails if the logits, the GDN state, the cached keys and values or the attention index differ by more than rounding explains. `make test` reads 128 tokens in two chunks; `make test-full` reads this repository's license in chunks of 2,048 tokens, which includes sparse attention.
