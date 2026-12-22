@@ -242,11 +242,7 @@ def main():
 
         # 413 Payload Too Large (header check, no need to transmit 20 MB)
         with socket.create_connection((args.host, port), timeout=5.0) as sock:
-            sock.sendall(
-                b"POST /v1/chat/completions HTTP/1.1\r\n"
-                b"Host: localhost\r\n"
-                b"Content-Length: 20000000\r\n\r\n"
-            )
+            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20000000\r\n\r\n")
             raw413 = sock.recv(4096).decode("utf-8", errors="replace")
         assert raw413.startswith("HTTP/1.1 413 "), f"expected 413, got {raw413!r}"
         print(f"      model_id={model_id!r}, 404/400/413 checks passed", flush=True)
@@ -479,7 +475,9 @@ def main():
             "Module Alpha handles KV cache paging; Module Beta handles GDN recurrent state; "
             "Module Gamma runs speculative tree verification with DFlash2 proposals. "
         ) * 14
-        turn1_msgs = [{"role": "user", "content": long_ctx + "\nAnswer in one word: which module handles KV cache paging?"}]
+        turn1_msgs = [
+            {"role": "user", "content": long_ctx + "\nAnswer in one word: which module handles KV cache paging?"}
+        ]
         st_p1, r_p1 = http_req(
             base,
             "POST",
@@ -522,7 +520,12 @@ def main():
             base,
             "POST",
             "/v1/chat/completions",
-            body={"model": model_id, "messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 4, "temperature": 0},
+            body={
+                "model": model_id,
+                "messages": [{"role": "user", "content": "Say hi."}],
+                "max_tokens": 4,
+                "temperature": 0,
+            },
         )
         assert st_ev == 200 and r_ev["timings"]["cache_n"] == 0
         st_p2c, r_p2c = http_req(

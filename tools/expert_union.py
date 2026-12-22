@@ -16,21 +16,28 @@ def main():
             sys.exit("not a target dump with routes (Q4TE)")
         f.seek(12 + 4 * total + 4 * (total - 1) * 5 * 2048)
         raw = f.read((total - 1) * LAYERS * ROUTED)
-    routes = [[set(raw[(i * LAYERS + layer) * ROUTED:(i * LAYERS + layer + 1) * ROUTED]) for layer in range(LAYERS)]
-              for i in range(total - 1)]
+    routes = [
+        [set(raw[(i * LAYERS + layer) * ROUTED : (i * LAYERS + layer + 1) * ROUTED]) for layer in range(LAYERS)]
+        for i in range(total - 1)
+    ]
     generated = range(prompt, total - 1)
     for w in range(1, int(sys.argv[2]) + 1 if len(sys.argv) > 2 else 17):
         unions = []
         for start in generated:
             if start + w > total - 1:
                 break
-            unions.append(statistics.fmean(len(set().union(*(routes[i][layer] for i in range(start, start + w))))
-                                           for layer in range(LAYERS)))
+            unions.append(
+                statistics.fmean(
+                    len(set().union(*(routes[i][layer] for i in range(start, start + w)))) for layer in range(LAYERS)
+                )
+            )
         if not unions:
             break
         mean = statistics.fmean(unions)
-        print(f"window {w:2d}: {mean:6.1f} experts a layer (range {min(unions):.1f}-{max(unions):.1f}), "
-              f"{mean * LAYERS * EXPERT_MB:7.0f} MB, {len(unions)} windows")
+        print(
+            f"window {w:2d}: {mean:6.1f} experts a layer (range {min(unions):.1f}-{max(unions):.1f}), "
+            f"{mean * LAYERS * EXPERT_MB:7.0f} MB, {len(unions)} windows"
+        )
 
 
 if __name__ == "__main__":
