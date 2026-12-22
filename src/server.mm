@@ -853,6 +853,8 @@ std::string deriveModelId(const std::string &path) {
 
 struct StopEarly {};
 
+const std::string kThinkEnd = "</think>"; // the model's token between its reasoning and its answer
+
 struct ServerState {
   ServerOptions opts;
   std::string modelId;
@@ -1014,21 +1016,30 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     Clock::time_point tFirst{};
     bool gotFirst = false;
 
+    const uint32_t thinkEnd = st.tokenizer->id(kThinkEnd);
+    bool thinking = req.reasoningEffort != "off"; // until the model closes its reasoning
     std::string pending;
-    std::string fullContent;
+    std::string fullReasoning, fullContent;
     std::string unsent;
     uint32_t emittedTokens = 0;
     bool stoppedByUserStop = false;
     bool clientDisconnected = false;
 
-    auto sendSseDelta = [&](const std::string &text) -> bool {
-      if (text.empty()) return true;
+    // Moves the first n bytes of `pending` into the reply. False once the client is gone.
+    auto emitText = [&](size_t n) -> bool {
+      if (!n) return true;
+      const std::string text = pending.substr(0, n);
+      pending.erase(0, n);
+      if (!req.stream) {
+        (thinking ? fullReasoning : fullContent) += text;
+        return true;
+      }
       unsent +=
           "data: {\"id\":" + jsonEscape(reqId) +
           ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
           ",\"model\":" + jsonEscape(req.model) +
-          ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + jsonEscape(text) +
-          "},\"finish_reason\":null}]}\n\n";
+          ",\"choices\":[{\"index\":0,\"delta\":{" + (thinking ? "\"reasoning_content\":" : "\"content\":") +
+          jsonEscape(text) + "},\"finish_reason\":null}]}\n\n";
       return sendReady(fd, unsent);
     };
 
@@ -1047,50 +1058,23 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       ++emittedTokens;
       pending += st.tokenizer->decode(token);
 
-      if (!req.stop.empty()) {
-        const size_t matchPos = findStopMatch(pending, req.stop);
-        if (matchPos != std::string::npos) {
-          const std::string before = pending.substr(0, matchPos);
-          pending.clear();
-          if (req.stream) {
-            if (!sendSseDelta(before)) clientDisconnected = true;
-          } else {
-            fullContent += before;
-          }
-          stoppedByUserStop = true;
-          throw StopEarly{};
-        }
+      if (const size_t matchPos = findStopMatch(pending, req.stop); matchPos != std::string::npos) {
+        clientDisconnected = !emitText(matchPos);
+        pending.clear();
+        stoppedByUserStop = true;
+        throw StopEarly{};
+      }
+      if (thinking && token == thinkEnd) {
+        pending.resize(pending.size() - kThinkEnd.size());
+        clientDisconnected = !emitText(pending.size());
+        thinking = false;
+      } else {
         // Hold back at most (maxStopLen - 1) bytes so a split stop sequence is never flushed.
         const size_t keep = maxStopLen > 1 ? (maxStopLen - 1) : 0;
-        if (pending.size() > keep) {
-          const size_t safeBytes = completeUtf8Prefix(pending.substr(0, pending.size() - keep));
-          if (safeBytes > 0) {
-            const std::string chunk = pending.substr(0, safeBytes);
-            pending.erase(0, safeBytes);
-            if (req.stream) {
-              if (!sendSseDelta(chunk)) {
-                clientDisconnected = true;
-                throw StopEarly{};
-              }
-            } else {
-              fullContent += chunk;
-            }
-          }
-        }
-      } else if (req.stream) {
-        const size_t safeBytes = completeUtf8Prefix(pending);
-        if (safeBytes > 0) {
-          const std::string chunk = pending.substr(0, safeBytes);
-          pending.erase(0, safeBytes);
-          if (!sendSseDelta(chunk)) {
-            clientDisconnected = true;
-            throw StopEarly{};
-          }
-        }
-      } else {
-        fullContent += pending;
-        pending.clear();
+        if (pending.size() > keep)
+          clientDisconnected = !emitText(completeUtf8Prefix(pending.substr(0, pending.size() - keep)));
       }
+      if (clientDisconnected) throw StopEarly{};
     };
 
     auto prefixMatches = [](const std::vector<uint32_t> &cached, const std::vector<uint32_t> &prompt) -> bool {
@@ -1147,14 +1131,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     if (clientDisconnected) return;
 
     // Flush any remaining buffered bytes (normal completion).
-    if (!pending.empty()) {
-      if (req.stream) {
-        if (!sendSseDelta(pending)) return;
-      } else {
-        fullContent += pending;
-      }
-      pending.clear();
-    }
+    if (!emitText(pending.size())) return;
 
     const auto tEnd = Clock::now();
     const uint32_t promptTokens = uint32_t(promptIds.size());
@@ -1193,12 +1170,14 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       return;
     }
 
+    const std::string reasoning =
+        fullReasoning.empty() ? "" : ",\"reasoning_content\":" + jsonEscape(fullReasoning);
     const std::string resp =
         "{\"id\":" + jsonEscape(reqId) +
         ",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
         ",\"model\":" + jsonEscape(req.model) +
         ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" + jsonEscape(fullContent) +
-        "},\"finish_reason\":" + jsonEscape(finishReason) + "}]," +
+        reasoning + "},\"finish_reason\":" + jsonEscape(finishReason) + "}]," +
         statsJson + "}";
     sendJson(fd, 200, resp);
   }

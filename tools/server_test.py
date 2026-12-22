@@ -18,8 +18,8 @@ Verifies:
      across two requests (and differs from a different seed).
   8. Stop sequences (string and array, non-streaming and streaming) truncate
      before the stop string with finish_reason="stop".
-  9. max_tokens enforcement with finish_reason="length", and replies that stay valid
-     UTF-8 when the limit cuts a character.
+  9. max_tokens enforcement with finish_reason="length", replies that stay valid
+     UTF-8 when the limit cuts a character, and reasoning apart from the answer.
  10. A client that stops reading its stream, or leaves, does not hold up the others.
  11. Clean SIGTERM shutdown (exit code 0).
  12. A GPU error, or a lack of threads, fails one request and not the server.
@@ -179,6 +179,34 @@ def check_replies_are_utf8(host, port, base):
         cut += plain.endswith("\ufffd")
     assert cut > 0, "no limit cut a character, so this prompt no longer tests anything"
     return cut
+
+
+def check_reasoning(host, port, base):
+    """The model's reasoning comes as reasoning_content, apart from the answer, in both kinds of reply."""
+    turns = [{"role": "user", "content": "What is 17 + 25? Answer with the number only."}]
+    params = {"messages": turns, "temperature": 0, "max_tokens": 400, "reasoning_effort": "high"}
+    reply = chat(base, "", **params)
+    message = reply["choices"][0]["message"]
+    assert message["content"].strip() == "42", f"expected only the answer in content, got {message}"
+    assert "17" in message["reasoning_content"] and "</think>" not in message["reasoning_content"], f"got {message}"
+
+    chunks = http_sse(host, port, "/v1/chat/completions", {**params, "stream": True})
+    deltas = [c["choices"][0]["delta"] for c in chunks]
+    for key in ("reasoning_content", "content"):
+        streamed = "".join(d.get(key, "") for d in deltas)
+        assert streamed == message[key], f"{key}: streamed {streamed!r}, plain {message[key]!r}"
+
+    # Sent back, both parts give the tokens that the model produced, so the server still has them.
+    turns = [*turns, message, {"role": "user", "content": "And 17 + 26?"}]
+    followup = chat(base, "", **{**params, "messages": turns})
+    assert followup["timings"]["cache_n"] > reply["usage"]["prompt_tokens"], f"not reused: {followup['timings']}"
+
+    cut = chat(base, "", **{**params, "max_tokens": 3})["choices"][0]
+    assert cut["finish_reason"] == "length" and cut["message"]["content"] == "", f"cut while reasoning: {cut}"
+    assert message["reasoning_content"].startswith(cut["message"]["reasoning_content"]), f"cut while reasoning: {cut}"
+    stopped = chat(base, "", **params, stop="</think>")["choices"][0]
+    assert stopped["finish_reason"] == "stop" and stopped["message"] == {**message, "content": ""}, f"got {stopped}"
+    assert "reasoning_content" not in chat(base, "Say hi.", max_tokens=4)["choices"][0]["message"]
 
 
 def start_chat(host, port, prompt, **params):
@@ -654,8 +682,10 @@ def main():
         assert s1 == 200 and s2 == 200, f"concurrent requests failed: {s1}, {s2}"
         assert c_r1["id"] != c_r2["id"]
         cut = check_replies_are_utf8(args.host, port, base)
+        check_reasoning(args.host, port, base)
         print(
-            f"      max_tokens=8, multi-turn recall, concurrent serialization, and UTF-8 at {cut} cut characters passed",
+            f"      max_tokens=8, multi-turn recall, concurrent serialization, UTF-8 at {cut} cut characters,"
+            " and reasoning_content passed",
             flush=True,
         )
 
