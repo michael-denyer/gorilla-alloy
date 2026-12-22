@@ -259,12 +259,14 @@ void testChunkedDecoder(std::mt19937_64 &rng) {
     const bool ok = q4e::decodeChunkedBody(raw, 0, out, err);
     check(label, ok && out == want, ok ? "decoded mismatch" : err.message);
   };
-  auto expectErr = [](const char *label, const std::string &wire, int wantStatus) {
+  // The message tells which check refused the body, because most of them answer 400.
+  auto expectErr = [](const char *label, const std::string &wire, int wantStatus, const std::string &wantMessage) {
     std::string raw = wire;
     std::string out;
     q4e::HttpError err{};
     const bool ok = q4e::decodeChunkedBody(raw, 0, out, err);
-    check(label, !ok && err.status == wantStatus, ok ? "unexpected success" : ("status " + std::to_string(err.status)));
+    check(label, !ok && err.status == wantStatus && err.message == wantMessage,
+          ok ? "unexpected success" : std::to_string(err.status) + " " + err.message);
   };
 
   expectOk("chunked:empty", "0\r\n\r\n", "");
@@ -272,26 +274,42 @@ void testChunkedDecoder(std::mt19937_64 &rng) {
   expectOk("chunked:single", "5\r\nhello\r\n0\r\n\r\n", "hello");
   expectOk("chunked:ext", "5;ext=1;foo=bar\r\nhello\r\n6 ; x\r\n world\r\n0;last\r\n\r\n", "hello world");
   expectOk("chunked:hex-case", "a\r\n0123456789\r\nA\r\nabcdefghij\r\n0\r\n\r\n", "0123456789abcdefghij");
-  expectErr("chunked:overflow", "14\r\n" + std::string(20, 'x') + "\r\nFFFFFFFFFFFFFFEC\r\n", 413);
-  expectErr("chunked:too-large", "1000001\r\n", 413);
-  expectErr("chunked:header-too-long", std::string(130, 'a'), 400);
-  expectErr("chunked:empty-size", "\r\n", 400);
-  expectErr("chunked:non-hex", "xyz\r\n", 400);
-  expectErr("chunked:neg-size", "-1\r\n", 400);
-  expectErr("chunked:neg-zero", "-0\r\n", 400);
-  expectErr("chunked:plus-size", "+5\r\nhello\r\n0\r\n\r\n", 400);
-  expectErr("chunked:0x-prefix", "0x5\r\nhello\r\n0\r\n\r\n", 400);
-  expectErr("chunked:missing-crlf", "5\r\nhelloXX0\r\n\r\n", 400);
-  expectErr("chunked:eof-header", "5", 400);
-  expectErr("chunked:eof-payload", "5\r\nhel", 400);
+  expectErr("chunked:overflow", "14\r\n" + std::string(20, 'x') + "\r\nFFFFFFFFFFFFFFEC\r\n", 413,
+            "request body exceeds maximum size");
+  expectErr("chunked:too-large", "1000001\r\n", 413, "request body exceeds maximum size");
+  expectErr("chunked:header-too-long", std::string(130, 'a'), 400, "malformed chunk header");
+  expectErr("chunked:empty-size", "\r\n", 400, "empty chunk size");
+  expectErr("chunked:non-hex", "xyz\r\n", 400, "invalid chunk size");
+  expectErr("chunked:neg-size", "-1\r\n", 400, "invalid chunk size");
+  expectErr("chunked:neg-zero", "-0\r\n", 400, "invalid chunk size");
+  expectErr("chunked:plus-size", "+5\r\nhello\r\n0\r\n\r\n", 400, "invalid chunk size");
+  expectErr("chunked:0x-prefix", "0x5\r\nhello\r\n0\r\n\r\n", 400, "invalid chunk size");
+  expectErr("chunked:missing-crlf", "5\r\nhelloXX0\r\n\r\n", 400, "missing CRLF after chunk payload");
+  expectErr("chunked:missing-lf", "5\r\nhello\rX0\r\n\r\n", 400, "missing CRLF after chunk payload");
+  expectErr("chunked:eof-header", "5", 400, "unexpected EOF in chunked body");
+  expectErr("chunked:eof-payload", "5\r\nhel", 400, "unexpected EOF in chunk payload");
 
   // pos past end must be rejected cleanly.
   {
     std::string raw = "0\r\n\r\n";
     std::string out;
     q4e::HttpError err{};
-    check("chunked:pos-oob", !q4e::decodeChunkedBody(raw, raw.size() + 1, out, err) && err.status == 400,
+    const bool ok = q4e::decodeChunkedBody(raw, raw.size() + 1, out, err);
+    check("chunked:pos-oob", !ok && err.status == 400 && err.message == "unexpected EOF in chunked body",
           "pos > raw.size() must return 400");
+  }
+
+  // A size line that never ends must be refused after 128 bytes, even while the peer keeps sending.
+  {
+    std::string raw;
+    std::string out;
+    q4e::HttpError err{};
+    auto endless = [](std::string &buf) {
+      buf += 'a';
+      return buf.size() < 1000;
+    };
+    const bool ok = q4e::decodeChunkedBody(raw, 0, out, err, endless);
+    check("chunked:endless-header", !ok && err.message == "malformed chunk header" && raw.size() == 129, err.message);
   }
 
   // Randomized multi-chunk round-trips fed incrementally (including 1 byte at a time).

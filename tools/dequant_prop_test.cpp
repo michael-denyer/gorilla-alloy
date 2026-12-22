@@ -112,6 +112,17 @@ std::vector<uint8_t> makeBlockPattern(GgmlType type, uint32_t blocks, int mode, 
   return data;
 }
 
+void testQ8KnownBlock() {
+  uint8_t block[34] = {};
+  writeU16(block, 0x3800); // the scale, 0.5 as a half
+  const int8_t values[] = {1, -2, 127, -128};
+  std::memcpy(block + 2, values, sizeof values);
+  float out[32];
+  dequantize(GgmlType::Q8_0, block, 0, 32, out);
+  if (out[0] != 0.5f || out[1] != -1.0f || out[2] != 63.5f || out[3] != -64.0f || out[31] != 0.0f)
+    fail("Q8_0 known block mismatch");
+}
+
 void testDequantAllTypes() {
   const std::array<GgmlType, 13> allTypes = {
       GgmlType::F32,    GgmlType::F16,    GgmlType::BF16,   GgmlType::Q8_0,   GgmlType::Q4_K,
@@ -551,6 +562,7 @@ void testMoeNativePack(std::mt19937_64 &rng) {
 int main() {
   std::mt19937_64 rng(0xcafebabe01234567ull);
   testFloatConversions();
+  testQ8KnownBlock();
   testDequantAllTypes();
   testPackHcInjectQ8(rng);
   testDenseM2dPack(rng);

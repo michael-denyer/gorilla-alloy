@@ -142,7 +142,7 @@ bool decodeChunkedBody(std::string &raw, size_t pos, std::string &out, HttpError
       err = {400, "invalid_request_error", "empty chunk size"};
       return false;
     }
-    // Reject signs, whitespace, and 0x prefixes that strtoull otherwise accepts.
+    // Reject the signs and 0x prefixes that strtoull accepts.
     for (unsigned char c : sizeLine) {
       if (!std::isxdigit(c)) {
         err = {400, "invalid_request_error", "invalid chunk size"};

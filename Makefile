@@ -134,8 +134,8 @@ $(BUILD)/lookup_test: tools/lookup_test.cpp src/lookup.cpp src/lookup.hpp | $(BU
 $(BUILD)/parser_test: tools/parser_test.cpp src/gguf.cpp src/safetensors.cpp src/tokenizer.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
-$(BUILD)/server_proto_test: tools/server_proto_test.cpp src/json.cpp src/http.cpp | $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ $^
+$(BUILD)/server_proto_test: tools/server_proto_test.cpp src/json.cpp src/http.cpp $(HOST_HEADERS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ tools/server_proto_test.cpp src/json.cpp src/http.cpp
 
 $(BUILD)/sampling_prop_test: tools/sampling_prop_test.cpp src/sampling_cpu.cpp src/sampling_cpu.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ tools/sampling_prop_test.cpp src/sampling_cpu.cpp
