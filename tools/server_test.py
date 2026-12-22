@@ -447,7 +447,7 @@ def main():
 
     print(f"[2/12] Starting server on {base}...", flush=True)
     proc = subprocess.Popen(
-        [*cmd, "--cors-origin", page],
+        [*cmd, "--cors-origin", page + "/"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

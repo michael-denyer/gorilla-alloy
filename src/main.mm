@@ -647,9 +647,10 @@ int serve(const char *argv0, int argc, char **argv) {
       o.policy.lookupRows = number<uint32_t>(flag, value());
     else if (flag == "--four-bit-draft")
       o.fourBitDraft = zeroOrOne(flag, value());
-    else if (flag == "--cors-origin")
+    else if (flag == "--cors-origin") {
       o.corsOrigin = value();
-    else
+      if (o.corsOrigin.ends_with('/')) o.corsOrigin.pop_back(); // as copied from an address bar
+    } else
       throw std::runtime_error("serve: unknown flag " + flag);
   }
   return runServer(o);
