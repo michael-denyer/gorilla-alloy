@@ -294,6 +294,11 @@ void testSeedsStayStable() {
   if (sampleFromLogitsCpu(tie, 2, cold, used) != (once.nextDouble() < 0.5 ? 0u : 1u))
     fail("a token of weight 0 changed how many numbers a draw takes");
 
+  // Top-p 0.5 leaves one token, which takes no number.
+  SamplingRng kept(0);
+  sampleFromLogitsCpu(clear, 2, {1.0f, 0, 0.5f, 0.0f, 0}, kept);
+  if (kept.nextU64() != 0xe220a8397b1dcdafull) fail("a single candidate took a number");
+
   // The weights are 3 and 1, so three draws in four pick the first token.
   const float skewed[] = {std::log(3.0f), 0.0f};
   const SamplingParams plain{1.0f, 0, 1.0f, 0.0f, 0};

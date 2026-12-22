@@ -52,8 +52,9 @@ bool isStrictUtf8(const std::string &s) {
   return true;
 }
 
-// Decodes a chunked body by the grammar of RFC 9112, plus the spaces, tabs and lone CR or LF around a
-// size that src/http.cpp allows. Returns false for anything else.
+// Decodes a chunked body with none of the code in src/http.cpp, and returns false for one that it must
+// refuse. Like src/http.cpp it allows spaces, tabs and a lone CR or LF around a size, ignores what an
+// extension holds, and stops at the chunk of size 0 without reading what follows.
 bool referenceChunks(const std::string &s, std::string &out) {
   const std::string digits = "0123456789abcdef", blank = " \t\r\n";
   size_t pos = 0;
