@@ -52,7 +52,8 @@ int main(int argc, char **argv) {
           double s = 0, mag = 0;
           for (uint32_t k = 0; k < K; ++k) s += double(w[k]) * xs[b * K + k], mag += std::fabs(double(w[k]) * xs[b * K + k]);
           const double got = ((float *)y.host)[b * N + n];
-          maxRel = std::max(maxRel, std::fabs(got - s) / (mag + 1e-30));
+          const double rel = std::fabs(got - s) / (mag + 1e-30);
+          maxRel = std::isnan(rel) ? INFINITY : std::max(maxRel, rel);
         }
       }
       const bool ok = maxRel < 1e-5;

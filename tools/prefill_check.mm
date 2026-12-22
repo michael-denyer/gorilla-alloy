@@ -108,7 +108,7 @@ uint32_t ingestPinned(Engine &eng, Prefill &pf, const std::vector<uint32_t> &tok
   return others;
 }
 
-// The relative L2 difference of n floats.
+// The relative L2 difference of n floats, infinite if it is not a number.
 double relL2(const float *got, const float *ref, size_t n) {
   double num = 0, den = 0;
   for (size_t i = 0; i < n; ++i) {
@@ -116,7 +116,8 @@ double relL2(const float *got, const float *ref, size_t n) {
     num += d * d;
     den += double(ref[i]) * ref[i];
   }
-  return den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+  const double error = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+  return std::isnan(error) ? INFINITY : error;
 }
 
 std::vector<double> layerErrors(const Layers &got, const Layers &ref) {
@@ -127,14 +128,15 @@ std::vector<double> layerErrors(const Layers &got, const Layers &ref) {
 
 // By layer, the error of the token at `rank` (0.5: the median, 1: the worst) among its tokens' 512 cached floats.
 // Rounding alone changes a few tokens of a long prompt a lot from layer 16 on: chunks of 128 and of 700 tokens differ
-// there as much as either differs from the 16-row path. The median token and the first layers show a fault.
+// there as much as either differs from the 16-row path. The median token and the first layers show a fault. A token
+// with a value that is not a number is one in any layer.
 std::vector<double> tokenErrors(const Layers &got, const Layers &ref, double rank, size_t layers) {
   std::vector<double> out;
   for (size_t i = 0; i < layers; ++i) {
     std::vector<double> errors;
     for (size_t t = 0; t < ref[i].size(); t += 512) errors.push_back(relL2(&got[i][t], &ref[i][t], 512));
     std::sort(errors.begin(), errors.end());
-    out.push_back(errors[size_t(rank * double(errors.size() - 1))]);
+    out.push_back(std::isinf(errors.back()) ? INFINITY : errors[size_t(rank * double(errors.size() - 1))]);
   }
   return out;
 }
@@ -142,8 +144,7 @@ std::vector<double> tokenErrors(const Layers &got, const Layers &ref, double ran
 // Prints the worst of the errors by layer; false if it is above `limit`.
 bool within(const char *what, const std::vector<double> &errors, double limit, bool showLayers) {
   double worst = 0;
-  for (double e : errors)
-    if (!(e <= worst)) worst = e;
+  for (double e : errors) worst = std::max(worst, e);
   const bool ok = worst <= limit;
   std::printf("  %-34s %.4f (limit %.3f)  %s\n", what, worst, limit, ok ? "PASS" : "FAIL");
   if (showLayers)
