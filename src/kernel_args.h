@@ -2,10 +2,12 @@
 #pragma once
 
 #ifdef __METAL_VERSION__
+typedef int i32;
 typedef uint u32;
 typedef ulong u64;
 #else
 #include <stdint.h>
+typedef int32_t i32;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #endif
@@ -147,6 +149,38 @@ struct TopkArgs {
   u32 n;        // columns a row
   u32 split;    // columns from `split` on are tokens `split + offset` on
   u32 offset;
+};
+
+// The draft's matmul2d kernels (kernels/draft_m2d.metal).
+struct DraftM2dArgs {
+  u32 K;
+  u32 N;
+  u32 batch;
+  u32 xStride;
+  u32 yStride;
+};
+
+// The verify tree that draft_ahead_accept_embed walks.
+struct DraftAheadTree {
+  u32 rows;
+  u32 oldPos;
+  u32 vocab;
+  u32 maxAccept;
+  u32 tokens[16];
+  i32 parents[16];
+};
+
+// Exact sampling (kernels/sampling.metal).
+struct SampleArgs {
+  u32 vocab;
+  float temperature;
+  float invTemp;
+  float minLogitOffset; // T * log(minP), or -INFINITY when minP == 0
+  float extractOffset;  // extract all tokens with z >= zMax + extractOffset
+  u32 maxExtract;       // capacity of candidate buffer
+  u32 row;              // row index in logits
+  float u;              // uniform draw in [0, 1) for single-pass sampling
+  u32 needSample;       // 1 to perform exact single-pass sample over the surviving set
 };
 
 // Metal 4 matmul2d(16, 32, 16) dense matmul args (kernels/dense_m2d.metal).

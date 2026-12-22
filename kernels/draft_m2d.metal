@@ -8,14 +8,6 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-struct DraftM2dArgs {
-  uint K;
-  uint N;
-  uint batch;
-  uint xStride;
-  uint yStride;
-};
-
 // Apple10 matmul2d(16, 32, 16) right-operand / destination lane quad coordinates.
 inline ushort2 m2d_lane_quad(ushort lane) {
   return ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
@@ -700,15 +692,6 @@ struct DraftAheadState {
   uint nextPos;
   uint oldPos;
   uint path[16];
-};
-
-struct DraftAheadTree {
-  uint rows;
-  uint oldPos;
-  uint vocab;
-  uint maxAccept;
-  uint tokens[16];
-  int parents[16];
 };
 
 // 1 TG of 512 threads: thread 0 walks target argmax vs verify tree to determine
