@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.2.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NAME="gorilla-alloy-${VERSION}-arm64-macos"
 DIST="${ROOT}/dist"

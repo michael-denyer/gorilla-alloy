@@ -28,7 +28,7 @@
 #include <vector>
 
 #ifndef GORILLA_ALLOY_VERSION
-#define GORILLA_ALLOY_VERSION "0.1.0"
+#define GORILLA_ALLOY_VERSION "0.2.0"
 #endif
 
 using namespace q4e;
