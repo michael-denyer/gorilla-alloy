@@ -133,6 +133,7 @@ brew install michael-denyer/tap/gorilla-alloy
 **macOS DMG:**
 
 Download `gorilla-alloy-0.1.0-arm64.dmg` from [GitHub Releases](https://github.com/michael-denyer/gorilla-alloy/releases), open it, and either:
+
 - Drag **Gorilla Alloy.app** to **Applications** (launching it opens Terminal with `gorilla-alloy` on `PATH`), or
 - Double-click **Install CLI.command** to install the binary and Metal 4 shader library into `/usr/local` (or `~/.local` if `/usr/local` is not writable).
 
@@ -237,6 +238,7 @@ Every optimization is gated against automated tests:
 - **`sample_check`** — chi-square + TV distance tests for exact tree rejection sampling.
 - **`cache_test`** — verifies 655/655 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus clean fallback on corrupt/truncated caches.
 - **`tools/server_test.py`** — 10/10 end-to-end checks including exact `T=0` match, SSE streaming, sampling determinism, stop sequences, multi-turn live prefix reuse (including `max_tokens` cutoffs), and clean SIGTERM shutdown.
+- **CI** — builds the engine, the kernels and every check on each pull request, and runs the prompt lookup test. The other checks need the model and a Metal 4 GPU, so run `make test` locally.
 
 See [docs/design.md](docs/design.md) for the deep-dive architecture and [docs/results.md](docs/results.md) for the full benchmark and kernel history.
 

@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Every hook in .pre-commit-config.yaml, so a hook added there gates CI too.
+  hooks:
+    name: Hooks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      # This hook scans only staged changes; gitleaks.yml scans the commits.
+      SKIP: gitleaks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # actionlint runs the shellcheck on PATH over every `run:` block, so its version is pinned too.
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: prek@0.6.0,shellcheck@0.11.0
+      # Dependabot bumps the hook but cannot bump the archive in gitleaks.yml.
+      - name: Check gitleaks version parity
+        run: |
+          hook=$(sed -n '/gitleaks\/gitleaks$/{n;s/.*# v//p;}' .pre-commit-config.yaml)
+          workflow=$(sed -n 's|.*/releases/download/v\([0-9.]*\)/.*|\1|p' .github/workflows/gitleaks.yml)
+          echo "hook: $hook, workflow: $workflow"
+          [ -n "$hook" ] && [ "$hook" = "$workflow" ]
+      - name: Run hooks
+        run: prek run --all-files --show-diff-on-failure
+
+  # Runs only what needs neither the 15 GB model nor a Metal 4 GPU. Run
+  # `make test` on an Apple Silicon Mac for the kernel and decoding checks.
+  build:
+    name: Build and model-free tests
+    runs-on: xcode-27
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner image ships Xcode without the Metal compiler.
+      - name: Install the Metal toolchain
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Build the engine, the kernels and every check
+        run: |
+          make -j"$(sysctl -n hw.ncpu)" all \
+            build/ane_test build/cache_test build/dequant_test build/draft_check \
+            build/greedy_trace build/layer_check build/lookup_test build/matmul_bench \
+            build/matmul_test build/pinned_check build/prefill_check build/sample_check \
+            build/step_profile build/tok_test
+      - name: Test prompt lookup
+        run: build/lookup_test
+      - name: Package the release tarball and run its binary
+        run: |
+          make release-tarball
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP" --strip-components=1
+          "$RUNNER_TEMP/bin/gorilla-alloy" --version
