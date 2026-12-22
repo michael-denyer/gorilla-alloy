@@ -14,13 +14,10 @@ struct MatmulArgs {
   u32 K;           // elements per row
   u32 N;           // rows
   u64 rowBytes;    // bytes per row
-  u64 expertBytes; // bytes per expert matrix (matmul_experts)
   u32 batch;       // vectors (matmul)
   u32 xStride;     // floats between X vectors
   u32 yStride;     // floats between Y vectors
   u32 accumulate;  // Y += instead of Y =
-  u32 xPerSlot;    // matmul_experts: X row per slot, else slot / slotsPerX
-  u32 slotsPerX;
   u32 round;       // round outputs to bf16
   u32 kSlices;     // mma: 128-value K slices per split, writing partial sums (0: no split)
   u32 splits;      // mma_reduce: partial sums to add

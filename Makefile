@@ -92,10 +92,6 @@ $(BUILD)/cache_test: $(CACHE_TEST_SRC) $(HOST_HEADERS) | $(BUILD)
 $(BUILD)/ane_test: tools/ane_test.mm src/ane.mm | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $^
 
-# One expert tensor of each routed-expert type: every slot of mma_grouped has the same bits as the slot alone.
-GROUPED_CHECKS := blk.0.ffn_gate_exps.weight blk.0.ffn_up_exps.weight blk.0.ffn_down_exps.weight \
-                  blk.15.ffn_down_exps.weight blk.40.ffn_down_exps.weight
-
 test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/layout_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
 	@printf 'Hello, world!\0<|im_start|>user\n2 + 2 = 4\n<|im_end|>\0日本語テスト 🚀' > $(BUILD)/tok_smoke.in
 	@printf '9419 11 1814 0\n248045 846 198 17 478 220 17 283 220 19 198 248046\n247359 181801 10838 248 222\n' > $(BUILD)/tok_smoke.exp
@@ -111,7 +107,6 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequa
 	$(BUILD)/layout_test $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
 	$(BUILD)/dequant_test $(GGUF)
 	$(BUILD)/matmul_test $(GGUF) $(BUILD)/gorilla-alloy.metallib
-	for t in $(GROUPED_CHECKS); do $(BUILD)/matmul_bench $(GGUF) $(BUILD)/gorilla-alloy.metallib grouped:$$t || exit 1; done
 	for t in 13 14; do $(BUILD)/matmul_bench $(GGUF) $(BUILD)/gorilla-alloy.metallib decodediff:$$t || exit 1; done
 	$(BUILD)/ane_test 8 2048 6144
 	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE --chunk 64 --max-tok 128

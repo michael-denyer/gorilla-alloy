@@ -5,8 +5,8 @@
 // has the same bits in every column of a 16-vector batch as alone.
 // matmul_bench GGUF METALLIB NAME [ROUNDS]
 // NAME is a tensor name or its part after a '.' ("ffn_up_shexp.weight" for
-// every block's), or one of the probes dispatch, peak, decode, grouped:TENSOR
-// and decodediff:TYPE.
+// every block's), or one of the probes dispatch, peak, decode and
+// decodediff:TYPE.
 #include "../src/gguf.hpp"
 #include "../src/gpu.hpp"
 #include "../src/kernel_args.h"
@@ -170,70 +170,6 @@ int main(int argc, char **argv) {
     std::vector<BufView> files;
     for (auto &f : model.files) files.push_back(gpu.wrap(f.base, f.size));
 
-    if (name.rfind("grouped:", 0) == 0) { // grouped:TENSOR, mma_grouped's slot results against each slot alone
-      const std::string tensorName = name.substr(8);
-      const Tensor &t = model.tensors.at(tensorName);
-      const uint32_t K = uint32_t(t.dims[0]), N = uint32_t(t.dims[1]), expert = 5, kSlots = 16;
-      MatmulArgs a{};
-      a.K = K;
-      a.N = N;
-      a.rowBytes = t.rowBytes();
-      a.expertBytes = a.rowBytes * N;
-      a.xStride = K;
-      a.yStride = N;
-      a.xPerSlot = 1;
-      a.slotsPerX = 1;
-      a.round = 1;
-      BufView x = gpu.alloc(sizeof(float) * kSlots * K), y = gpu.alloc(sizeof(float) * kSlots * N);
-      BufView groups = gpu.alloc(sizeof(uint32_t) * (kGroupActive + 1 + 256));
-      std::mt19937 rng(5);
-      std::normal_distribution<float> nd;
-      float *xs = reinterpret_cast<float *>(x.host);
-      for (uint32_t i = 0; i < kSlots * K; ++i) xs[i] = bfRound(nd(rng));
-      auto *g = reinterpret_cast<uint32_t *>(groups.host);
-      const float *ys = reinterpret_cast<const float *>(y.host);
-      // One dispatch with the given slots on `expert`.
-      auto run = [&](const std::vector<uint32_t> &slots) {
-        std::fill(g, g + kGroupActive + 1 + 256, 0u);
-        for (uint32_t e = expert + 1; e <= 256; ++e) g[e] = uint32_t(slots.size());
-        std::copy(slots.begin(), slots.end(), g + 257);
-        g[kGroupActive] = 1;
-        g[kGroupActive + 1] = expert;
-        std::fill(reinterpret_cast<float *>(y.host), reinterpret_cast<float *>(y.host) + kSlots * N, NAN);
-        id<MTLCommandBuffer> cb = [gpu.queue() commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:gpu.pipeline("mma_grouped_" + std::to_string(uint32_t(t.type)))];
-        [enc setBuffer:files[t.file].buffer offset:t.offset atIndex:0];
-        [enc setBuffer:x.buffer offset:x.offset atIndex:1];
-        [enc setBuffer:y.buffer offset:y.offset atIndex:2];
-        [enc setBytes:&a length:sizeof a atIndex:3];
-        [enc setBuffer:groups.buffer offset:groups.offset atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        [enc endEncoding];
-        commitChecked(cb);
-      };
-      std::vector<std::vector<float>> alone(kSlots);
-      for (uint32_t s = 0; s < kSlots; ++s) {
-        run({s});
-        alone[s].assign(ys + size_t(s) * N, ys + size_t(s + 1) * N);
-        if (std::any_of(alone[s].begin(), alone[s].end(), [](float v) { return std::isnan(v); }))
-          throw std::runtime_error("slot " + std::to_string(s) + " alone was not written");
-      }
-      if (alone[0] == alone[1]) throw std::runtime_error("different inputs gave the same output");
-      uint32_t bad = 0;
-      for (uint32_t n = 1; n <= kSlots; ++n) {
-        std::vector<uint32_t> slots(n);
-        for (uint32_t i = 0; i < n; ++i) slots[i] = (i * 7 + n) % kSlots; // scattered, in a different order each n
-        run(slots);
-        uint32_t differ = 0;
-        for (const uint32_t s : slots) differ += std::memcmp(ys + size_t(s) * N, alone[s].data(), sizeof(float) * N) != 0;
-        if (differ) std::printf("%u slots: %u differ from the slot alone\n", n, differ);
-        bad += differ;
-      }
-      std::printf("%s (type %u, K %u, N %u), expert %u, 1 to %u slots: %s\n", tensorName.c_str(), uint32_t(t.type), K, N,
-                  expert, kSlots, bad ? "slot results differ" : "every slot has the same bits as alone");
-      return bad ? 1 : 0;
-    }
     if (name.rfind("decodediff:", 0) == 0) { // quant.h's decode32 against probe.metal's byte decoder, every value
       const uint32_t type = uint32_t(std::stoul(name.substr(11)));
       BufView count = gpu.alloc(sizeof(uint32_t));
