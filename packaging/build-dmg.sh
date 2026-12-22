@@ -53,7 +53,7 @@ cat > "${APP}/Contents/Info.plist" <<EOF
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>LSMinimumSystemVersion</key>
-  <string>${MIN_MACOS}</string>
+  <string>${MIN_MACOS:?vtool printed no minos line}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
