@@ -157,18 +157,26 @@ void testValidate() {
   expectThrows({1.0f, 0, 1.0f, -inf, 0}, "-inf minP");
 
   // Empty vocab and empty distribution errors.
-  try {
-    float dummy = 0.0f;
-    buildFilteredDistributionCpu(&dummy, 0, {});
-    fail("buildFilteredDistributionCpu should throw on empty vocab");
-  } catch (const std::runtime_error &) {
+  {
+    bool threw = false;
+    try {
+      float dummy = 0.0f;
+      buildFilteredDistributionCpu(&dummy, 0, {});
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    if (!threw) fail("buildFilteredDistributionCpu should throw on empty vocab");
   }
-  try {
-    FilteredDistribution empty;
-    SamplingRng rng(1);
-    sampleFromDistribution(empty, rng);
-    fail("sampleFromDistribution should throw on empty distribution");
-  } catch (const std::runtime_error &) {
+  {
+    bool threw = false;
+    try {
+      FilteredDistribution empty;
+      SamplingRng rng(1);
+      sampleFromDistribution(empty, rng);
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    if (!threw) fail("sampleFromDistribution should throw on empty distribution");
   }
 }
 

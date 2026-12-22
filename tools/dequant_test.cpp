@@ -1,7 +1,8 @@
 // Compares q4e::dequantize with libggml-base's dequantize_row_* on rows of one tensor per type in the GGUF.
 #include "../src/dequant.hpp"
+#include <bit>
+#include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <dlfcn.h>
 #include <map>
 #include <vector>
@@ -30,7 +31,7 @@ int main(int argc, char **argv) {
     for (uint64_t r : {uint64_t(0), uint64_t(1), rows / 3, rows / 2, rows - 1}) {
       q4e::dequantizeRow(*t, r, a.data());
       fn(t->data + r * t->rowBytes(), b.data(), int64_t(t->dims[0]));
-      for (size_t k = 0; k < a.size(); ++k) mismatches += std::memcmp(&a[k], &b[k], 4) != 0;
+      for (size_t k = 0; k < a.size(); ++k) mismatches += std::bit_cast<uint32_t>(a[k]) != std::bit_cast<uint32_t>(b[k]);
       checked += a.size();
     }
     std::printf("%-8s %-40s %llu values, %llu bitwise mismatches\n", q4e::typeName(type), t->name.c_str(),

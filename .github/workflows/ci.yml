@@ -39,6 +39,65 @@ jobs:
           [ -n "$hook" ] && [ "$hook" = "$workflow" ]
       - name: Run hooks
         run: prek run --all-files --show-diff-on-failure
+      - name: Check Homebrew formula syntax
+        run: ruby -c Formula/gorilla-alloy.rb
+
+  sanitizers:
+    name: Sanitizers (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run pure-C++ tests with ASan and UBSan
+        run: |
+          mkdir -p build
+          clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o build/lookup_test tools/lookup_test.cpp src/lookup.cpp
+          build/lookup_test
+          clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o build/parser_test tools/parser_test.cpp src/gguf.cpp src/safetensors.cpp src/tokenizer.cpp
+          build/parser_test
+          clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o build/server_proto_test tools/server_proto_test.cpp src/json.cpp src/http.cpp
+          build/server_proto_test
+          clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o build/sampling_prop_test tools/sampling_prop_test.cpp src/sampling_cpu.cpp
+          build/sampling_prop_test
+          clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o build/dequant_prop_test tools/dequant_prop_test.cpp src/dequant.cpp src/gguf.cpp
+          build/dequant_prop_test
+
+  cpp-lint:
+    name: C++ static analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install clang-tidy if missing
+        run: |
+          if ! command -v clang-tidy >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-tidy
+          fi
+      - name: Run clang-tidy on pure C++ sources
+        run: |
+          clang-tidy --config-file=.clang-tidy \
+            src/*.cpp tools/lookup_test.cpp tools/parser_test.cpp tools/server_proto_test.cpp \
+            tools/sampling_prop_test.cpp tools/dequant_prop_test.cpp tools/dequant_test.cpp tools/tok_test.cpp \
+            -- -std=c++20 -Wall -Wextra -Wno-unused-parameter -DGORILLA_ALLOY_VERSION='"0.1.0"'
 
   # Runs only what needs neither the 15 GB model nor a Metal 4 GPU. Run
   # `make test` on an Apple Silicon Mac for the kernel and decoding checks.
@@ -57,16 +116,22 @@ jobs:
         run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
       - name: Build the engine, the kernels and every check
         run: |
-          make -j"$(sysctl -n hw.ncpu)" all \
-            build/ane_test build/cache_test build/dequant_test build/draft_check \
+          make -j"$(sysctl -n hw.ncpu)" WERROR=-Werror all \
+            build/ane_test build/cache_test build/dequant_prop_test build/dequant_test build/draft_check \
             build/fault_inject.dylib build/greedy_trace build/layer_check build/layout_test \
             build/lookup_test build/matmul_bench \
             build/matmul_test build/parser_test build/pinned_check build/prefill_check \
-            build/sample_check build/step_profile build/tok_test
+            build/sample_check build/sampling_prop_test build/server_proto_test build/step_profile build/tok_test
       - name: Test prompt lookup
         run: build/lookup_test
       - name: Test that malformed model files are refused
         run: build/parser_test
+      - name: Test HTTP/JSON server protocol handling
+        run: build/server_proto_test
+      - name: Test CPU sampling properties
+        run: build/sampling_prop_test
+      - name: Test dequantization and packer properties
+        run: build/dequant_prop_test
       - name: Test how the command line is read
         run: python3 tools/cli_test.py
       - name: Test how cache files are made and removed
@@ -75,6 +140,17 @@ jobs:
         run: python3 tools/install_test.py
       - name: Package the release tarball and run its binary
         run: |
-          make release-tarball
+          make WERROR=-Werror release-tarball
           tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP" --strip-components=1
           "$RUNNER_TEMP/bin/gorilla-alloy" --version
+      - name: Build and verify the DMG
+        run: |
+          make WERROR=-Werror dmg
+          dmg_mount="$RUNNER_TEMP/dmg-mount"
+          mkdir -p "$dmg_mount"
+          cleanup() { hdiutil detach "$dmg_mount" -quiet 2>/dev/null || true; }
+          trap cleanup EXIT
+          hdiutil attach dist/*.dmg -nobrowse -readonly -mountpoint "$dmg_mount" -quiet
+          plist="$dmg_mount/Gorilla Alloy.app/Contents/Info.plist"
+          plutil -lint "$plist"
+          plutil -extract LSMinimumSystemVersion raw "$plist"
