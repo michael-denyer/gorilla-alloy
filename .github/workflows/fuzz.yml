@@ -1,0 +1,42 @@
+name: Fuzz
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * 2"
+  workflow_dispatch:
+
+permissions: {}
+
+# The event is part of the group, so a push to main does not cancel the weekly run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: Fuzz targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the targets and replay the seeds
+        run: make -j4 fuzz-seeds
+      # Not on pull requests: random inputs can find an old bug, which would
+      # block a change that has nothing to do with it.
+      - name: Fuzz each target for 10 minutes
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: make -j4 --keep-going --output-sync fuzz FUZZ_SECONDS=600
+      - name: Upload the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-inputs
+          path: build/fuzz/failed-*
+          if-no-files-found: ignore
