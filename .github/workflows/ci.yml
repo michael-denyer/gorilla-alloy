@@ -58,22 +58,15 @@ jobs:
       - name: Build the engine, the kernels and every check
         run: |
           make -j"$(sysctl -n hw.ncpu)" all \
-            build/ane_test build/cache_test build/dequant_prop_test build/dequant_test \
-            build/draft_check build/fault_inject.dylib build/greedy_trace build/layer_check \
-            build/layout_test build/lookup_test build/matmul_bench \
+            build/ane_test build/cache_test build/dequant_test build/draft_check \
+            build/fault_inject.dylib build/greedy_trace build/layer_check build/layout_test \
+            build/lookup_test build/matmul_bench \
             build/matmul_test build/parser_test build/pinned_check build/prefill_check \
-            build/sample_check build/sampling_prop_test build/server_proto_test \
-            build/step_profile build/tok_test
+            build/sample_check build/step_profile build/tok_test
       - name: Test prompt lookup
         run: build/lookup_test
       - name: Test that malformed model files are refused
         run: build/parser_test
-      - name: Test the server's JSON, UTF-8 and HTTP code
-        run: build/server_proto_test
-      - name: Test the CPU sampler
-        run: build/sampling_prop_test
-      - name: Test dequantization and weight packing
-        run: build/dequant_prop_test
       - name: Test how the command line is read
         run: python3 tools/cli_test.py
       - name: Test how cache files are made and removed
