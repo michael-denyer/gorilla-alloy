@@ -66,8 +66,8 @@ private:
     BufView ringK, ringV;                                      // [kWindow][256] F32
   };
 
-  Weight bf16(const std::string &name, bool fourBit);
-  BufView f32(const std::string &name);
+  Weight bf16(const std::string &name, uint32_t N, uint32_t K);
+  BufView f32(const std::string &name, const std::vector<uint64_t> &shape);
 
   Gpu &gpu_;
   const Safetensors &weights_;

@@ -143,6 +143,11 @@ void safetensorsCases() {
           if (t.bytes != 8 || t.data != s.base() + good.size() - 8) throw std::runtime_error("wrong tensor");
         }),
         "loaded");
+  // The draft's loader asks for the shapes its kernels are written for.
+  check("safetensors: expected shape", outcome([] { Safetensors(path).tensor("t", {2, 2}); }), "loaded");
+  check("safetensors: another shape", outcome([] { Safetensors(path).tensor("t", {4, 1}); }), "unexpected shape");
+  write(safetensors(R"({"t":{"dtype":"F32","shape":[2,200000],"data_offsets":[0,8]}})"));
+  check("safetensors: another type", outcome([] { Safetensors(path).tensor("t"); }), "no BF16 draft tensor");
   refusesEveryPrefix<Safetensors>("safetensors: cut short", good);
   const uint64_t tooLong = 1ull << 40;
   refuses<Safetensors>("safetensors: header longer than the file",

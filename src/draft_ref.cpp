@@ -56,6 +56,7 @@ std::vector<float> Draft::vec(const std::string &name) const {
 // Y[j][n] = W[n] . X[j] for a BF16 [N, K] weight.
 std::vector<float> Draft::mv(const std::string &name, const float *X, uint32_t nx) const {
   const auto &e = w_.tensor(name);
+  if (e.shape.size() != 2) throw std::runtime_error("unexpected shape of draft tensor " + name);
   const uint64_t N = e.shape[0], K = e.shape[1];
   std::vector<float> Y(nx * N);
   auto work = [&](uint64_t a, uint64_t b) {

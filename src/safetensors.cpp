@@ -133,8 +133,14 @@ Safetensors::~Safetensors() {
 
 const Safetensors::Entry &Safetensors::tensor(const std::string &name) const {
   auto it = tensors_.find(name);
-  if (it == tensors_.end()) throw std::runtime_error("missing draft tensor " + name);
+  if (it == tensors_.end() || it->second.dtype != "BF16") throw std::runtime_error("no BF16 draft tensor " + name);
   return it->second;
+}
+
+const Safetensors::Entry &Safetensors::tensor(const std::string &name, const std::vector<uint64_t> &shape) const {
+  const Entry &e = tensor(name);
+  if (e.shape != shape) throw std::runtime_error("unexpected shape of draft tensor " + name);
+  return e;
 }
 
 } // namespace q4e
