@@ -242,7 +242,7 @@ def main():
     prompt_text = "Write a Python function to compute the factorial of n iteratively."
     max_toks_match = 48
 
-    print("[1/9] Running gorilla-alloy spec reference for T=0 exact match...", flush=True)
+    print("[1/11] Running gorilla-alloy spec reference for T=0 exact match...", flush=True)
     spec_text, spec_ids = run_q4e_spec(
         q4e_bin, prompt_text, max_toks_match, args.rows, args.lookup_rows, args.four_bit_draft
     )
@@ -271,7 +271,7 @@ def main():
     if args.draft:
         cmd += ["--draft", args.draft]
 
-    print(f"[2/9] Starting server on {base}...", flush=True)
+    print(f"[2/11] Starting server on {base}...", flush=True)
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -315,7 +315,7 @@ def main():
         )
 
         # 3. /v1/models and HTTP errors
-        print("[3/9] Testing /v1/models and HTTP error responses...", flush=True)
+        print("[3/11] Testing /v1/models and HTTP error responses...", flush=True)
         st, models = http_req(base, "GET", "/v1/models")
         assert st == 200, f"/v1/models failed: {st} {models}"
         assert models["object"] == "list" and len(models["data"]) == 1
@@ -348,7 +348,7 @@ def main():
         print(f"      model_id={model_id!r}, 404/400/413 checks passed", flush=True)
 
         # 4. Non-streaming T=0 exact match vs q4e spec
-        print("[4/9] Testing non-streaming T=0 exact match vs q4e spec...", flush=True)
+        print("[4/11] Testing non-streaming T=0 exact match vs q4e spec...", flush=True)
         st, resp = http_req(
             base,
             "POST",
@@ -391,7 +391,7 @@ def main():
         )
 
         # 5. Streaming SSE T=0 exact match
-        print("[5/9] Testing streaming SSE T=0 exact match...", flush=True)
+        print("[5/11] Testing streaming SSE T=0 exact match...", flush=True)
         chunks = http_sse(
             args.host,
             port,
@@ -415,7 +415,7 @@ def main():
         print(f"      EXACT MATCH ({len(chunks)} SSE chunks)", flush=True)
 
         # 6. temperature=0.7 + seed determinism
-        print("[6/9] Testing temperature=0.7 + seed determinism...", flush=True)
+        print("[6/11] Testing temperature=0.7 + seed determinism...", flush=True)
         sample_prompt = "Invent three unusual names for a lighthouse on a foggy coast."
         st1, r1 = http_req(
             base,
@@ -466,7 +466,7 @@ def main():
         print("      seed=42 identical across 2 runs, seed=99999 differs", flush=True)
 
         # 7. Stop sequences (non-streaming string + streaming array)
-        print("[7/9] Testing stop sequences (non-streaming and streaming)...", flush=True)
+        print("[7/11] Testing stop sequences (non-streaming and streaming)...", flush=True)
         count_prompt = "Count from 1 to 10 separated by commas, like: 1, 2, 3, ..."
         st_s, r_s = http_req(
             base,
@@ -507,7 +507,7 @@ def main():
         print(f"      stop='5' truncated cleanly to {text_s!r}", flush=True)
 
         # 8. max_tokens limit, multi-turn + chat_template_kwargs, and serialized concurrency
-        print("[8/9] Testing max_tokens, multi-turn, and concurrent request serialization...", flush=True)
+        print("[8/11] Testing max_tokens, multi-turn, and concurrent request serialization...", flush=True)
         st_m, r_m = http_req(
             base,
             "POST",
@@ -572,7 +572,7 @@ def main():
         )
 
         # 9. Multi-turn prefix reuse (cache_n > 0 and exact match vs cold)
-        print("[9/10] Testing multi-turn prefix reuse (live + prompt snapshot)...", flush=True)
+        print("[9/11] Testing multi-turn prefix reuse (live + prompt snapshot)...", flush=True)
         long_ctx = (
             "Project Alloy tracks thermal budgets across Apple Silicon GPU cores. "
             "Each scheduler tick measures DRAM bandwidth, shared L2 residency, and command queue latency. "
