@@ -5,7 +5,8 @@ export MACOSX_DEPLOYMENT_TARGET := 27.3
 PREFIX ?= /usr/local
 DIST := dist
 CXX := clang++
-CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter -DGORILLA_ALLOY_VERSION=\"$(VERSION)\"
+WERROR ?=
+CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter $(WERROR) -DGORILLA_ALLOY_VERSION=\"$(VERSION)\"
 OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 FRAMEWORKS := -framework Metal -framework Foundation -framework IOSurface
 BUILD := build
@@ -27,7 +28,7 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 $(BUILD)/%.air: kernels/%.metal $(KERNEL_HEADERS) | $(BUILD)
-	xcrun metal -std=metal4.0 -O2 -c $< -o $@
+	xcrun metal -std=metal4.0 -O2 $(WERROR) -c $< -o $@
 
 $(BUILD)/gorilla-alloy.metallib: $(AIR)
 	xcrun metallib $^ -o $@
@@ -93,7 +94,7 @@ $(BUILD)/cache_test: $(CACHE_TEST_SRC) $(HOST_HEADERS) | $(BUILD)
 $(BUILD)/ane_test: tools/ane_test.mm src/ane.mm | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $^
 
-test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/sampling_prop_test $(BUILD)/dequant_prop_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/layout_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
+test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/server_proto_test $(BUILD)/sampling_prop_test $(BUILD)/dequant_prop_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/layout_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
 	@printf 'Hello, world!\0<|im_start|>user\n2 + 2 = 4\n<|im_end|>\0日本語テスト 🚀' > $(BUILD)/tok_smoke.in
 	@printf '9419 11 1814 0\n248045 846 198 17 478 220 17 283 220 19 198 248046\n247359 181801 10838 248 222\n' > $(BUILD)/tok_smoke.exp
 	@(printf '\0'; printf 'banana%.0s' $$(seq 7000)) >> $(BUILD)/tok_smoke.in
@@ -102,6 +103,7 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/sampl
 	diff -u $(BUILD)/tok_smoke.exp $(BUILD)/tok_smoke.out
 	$(BUILD)/lookup_test
 	$(BUILD)/parser_test
+	$(BUILD)/server_proto_test
 	$(BUILD)/sampling_prop_test
 	$(BUILD)/dequant_prop_test
 	python3 tools/cli_test.py $(BUILD)/gorilla-alloy
@@ -169,12 +171,13 @@ clean:
 # ships without libFuzzer, so on a Mac LIB_FUZZING_ENGINE names the runtime of another clang.
 LIB_FUZZING_ENGINE ?= -fsanitize=fuzzer
 FUZZ_SECONDS ?= 60
+FUZZ_SMOKE_RUNS ?= 5000
 FUZZ_DIR := $(BUILD)/fuzz
 FUZZ_TARGETS := fuzz_gguf fuzz_safetensors fuzz_tokenizer fuzz_vocabulary fuzz_server
 FUZZ_SRC := src/gguf.cpp src/safetensors.cpp src/tokenizer.cpp src/json.cpp src/http.cpp
 FUZZ_FLAGS := $(CXXFLAGS) -O1 -fno-omit-frame-pointer -include fuzz/memory_file.hpp \
               -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all
-.PHONY: fuzz fuzz-seeds $(FUZZ_TARGETS)
+.PHONY: fuzz fuzz-seeds fuzz-smoke $(FUZZ_TARGETS)
 
 $(FUZZ_DIR)/%: fuzz/%.cpp $(wildcard fuzz/*.hpp) $(FUZZ_SRC) $(HOST_HEADERS) src/unicode_tables.inc
 	mkdir -p $(FUZZ_DIR)
@@ -188,6 +191,13 @@ $(FUZZ_DIR)/seeds: fuzz/make_seeds.py
 fuzz-seeds: $(FUZZ_TARGETS:%=$(FUZZ_DIR)/%) $(FUZZ_DIR)/seeds
 	for t in $(FUZZ_TARGETS); do \
 		$(FUZZ_DIR)/$$t -runs=0 -artifact_prefix=$(FUZZ_DIR)/failed-$$t- $(FUZZ_DIR)/seeds/$$t || exit 1; \
+	done
+
+# Short deterministic pass per target for pull requests.
+fuzz-smoke: $(FUZZ_TARGETS:%=$(FUZZ_DIR)/%) $(FUZZ_DIR)/seeds
+	for t in $(FUZZ_TARGETS); do \
+		rm -rf $(FUZZ_DIR)/smoke-$$t && mkdir -p $(FUZZ_DIR)/smoke-$$t; \
+		$(FUZZ_DIR)/$$t -seed=1 -runs=$(FUZZ_SMOKE_RUNS) -timeout=10 -artifact_prefix=$(FUZZ_DIR)/failed-$$t- $(FUZZ_DIR)/smoke-$$t $(FUZZ_DIR)/seeds/$$t || exit 1; \
 	done
 
 $(FUZZ_TARGETS): %: $(FUZZ_DIR)/% $(FUZZ_DIR)/seeds
