@@ -47,7 +47,7 @@ namespace {
 
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
-constexpr int kIoTimeoutSec = 30; // for a client that sends or reads nothing
+constexpr int kIoTimeoutSec = 30; // without progress by the client; not applied while generating
 constexpr int kMaxJsonDepth = 64;
 constexpr uint32_t kDefaultMaxTokens = 512;
 
