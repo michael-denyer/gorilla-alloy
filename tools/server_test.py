@@ -19,7 +19,8 @@ Verifies:
      before the stop string with finish_reason="stop".
   9. max_tokens enforcement with finish_reason="length", and replies that stay valid
      UTF-8 when the limit cuts a character.
- 10. Clean SIGTERM shutdown (exit code 0).
+ 10. A client that stops reading its stream does not hold up the others.
+ 11. Clean SIGTERM shutdown (exit code 0).
 
 Standard library only (Python 3.9+).
 """
@@ -105,10 +106,10 @@ def http_sse(host, port, path, body, timeout=120.0):
     return chunks
 
 
-def chat(base, prompt, **params):
+def chat(base, prompt, timeout=120.0, **params):
     """One user message, at temperature 0 unless params say otherwise. Returns the parsed reply."""
     body = {"messages": [{"role": "user", "content": prompt}], "temperature": 0, **params}
-    status, reply = http_req(base, "POST", "/v1/chat/completions", body=body)
+    status, reply = http_req(base, "POST", "/v1/chat/completions", body=body, timeout=timeout)
     assert status == 200, f"expected 200, got {status} {reply}"
     return reply
 
@@ -150,6 +151,33 @@ def check_replies_are_utf8(host, port, base):
         cut += plain.endswith("\ufffd")
     assert cut > 0, "no limit cut a character, so this prompt no longer tests anything"
     return cut
+
+
+def start_chat(host, port, prompt, **params):
+    """Send a chat request and return the connection without reading any of the reply."""
+    body = {"messages": [{"role": "user", "content": prompt}], "temperature": 0, **params}
+    conn = http.client.HTTPConnection(host, port, timeout=120.0)
+    conn.request("POST", "/v1/chat/completions", body=json.dumps(body), headers={"Content-Type": "application/json"})
+    return conn
+
+
+def check_stalled_reader(host, port, base):
+    """A client that stops reading its stream delays nobody else, and still gets all of it later."""
+    prompt = "Write a long essay about the ocean."
+    # Every chunk repeats `model`, so the reply is far larger than the socket's buffers.
+    stalled = start_chat(host, port, prompt, model="m" * 100_000, max_tokens=64, stream=True)
+    time.sleep(0.5)
+    t0 = time.monotonic()
+    chat(base, "Say hi.", timeout=20.0, max_tokens=1)
+    waited = time.monotonic() - t0
+
+    events = stalled.getresponse().read().decode("utf-8").split("\n\n")
+    stalled.close()
+    assert events[-2:] == ["data: [DONE]", ""], f"the stalled stream was cut short: {events[-1][-200:]!r}"
+    deltas = [json.loads(e[len("data: ") :])["choices"][0]["delta"] for e in events[:-2]]
+    streamed = "".join(d.get("content", "") for d in deltas)
+    assert streamed == content(chat(base, prompt, max_tokens=64)), f"the stalled stream lost text: {streamed!r}"
+    return waited
 
 
 def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, four_bit):
@@ -636,8 +664,13 @@ def main():
             flush=True,
         )
 
-        # 10. Clean SIGTERM shutdown
-        print("[10/10] Testing clean SIGTERM shutdown...", flush=True)
+        # 10. One client cannot hold up the others
+        print("[10/11] Testing a client that stops reading...", flush=True)
+        waited = check_stalled_reader(args.host, port, base)
+        print(f"      stalled stream: next client answered in {waited:.2f}s, stream complete afterwards", flush=True)
+
+        # 11. Clean SIGTERM shutdown
+        print("[11/11] Testing clean SIGTERM shutdown...", flush=True)
         proc.send_signal(signal.SIGTERM)
         rc = proc.wait(timeout=15.0)
         assert rc == 0, f"expected clean exit 0 on SIGTERM, got {rc}\nstderr:\n{proc.stderr.read()}"
