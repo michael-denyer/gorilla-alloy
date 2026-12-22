@@ -206,6 +206,8 @@ A follow-up turn that reuses the prefix (`cache_n` above 0) can give different t
 
 Web pages cannot use the server unless you name their origin, for example `--cors-origin http://localhost:3000`, or allow all of them with `--cors-origin '*'`. A page that uses the model can also read its replies. Programs that are not web pages, such as `curl` and the OpenAI SDKs, need no flag.
 
+Ctrl-C or `SIGTERM` stops the server once the requests in progress are done. A second one stops it at once.
+
 ```sh
 curl -s http://127.0.0.1:8123/v1/chat/completions \
   -H 'Content-Type: application/json' \

@@ -54,7 +54,11 @@ constexpr uint32_t kDefaultMaxTokens = 512;
 
 volatile sig_atomic_t gStopRequested = 0;
 
-void handleSignal(int) { gStopRequested = 1; }
+// The first signal lets the requests in progress finish, the second one does not.
+void handleSignal(int signal) {
+  if (gStopRequested) ::_exit(128 + signal);
+  gStopRequested = 1;
+}
 
 std::string gCorsHeader; // of every reply; set before the first connection
 
@@ -1396,6 +1400,8 @@ int runServer(const ServerOptions &options) {
   }
 
   ::close(listenFd);
+  if (gStopRequested)
+    std::fprintf(stderr, "gorilla-alloy serve: stopping after the requests in progress; signal again to stop now\n");
   if (loader.joinable()) loader.join();
 
   // Wait for any in-flight client handlers to finish cleanly before destroying Engine/DraftModel.

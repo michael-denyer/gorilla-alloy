@@ -22,7 +22,8 @@ Verifies:
      UTF-8 when the limit cuts a character, and reasoning apart from the answer.
  10. A client that stops reading its stream, or leaves, does not hold up the others.
  11. Clean SIGTERM shutdown (exit code 0).
- 12. A GPU error, or a lack of threads, fails one request and not the server.
+ 12. A GPU error, or a lack of threads, fails one request and not the server, and a
+     second SIGTERM ends it in the middle of a reply.
 
 Standard library only (Python 3.9+).
 """
@@ -329,6 +330,17 @@ def check_thread_shortage(base, fault):
     assert http_req(base, "GET", "/health")[0] == 200
 
 
+def check_second_signal(proc, host, port):
+    """The first SIGTERM lets a running reply finish, the second one ends the server at once."""
+    stream = start_chat(host, port, "Write a long essay about the ocean.", max_tokens=4000, stream=True).getresponse()
+    stream.readline()
+    proc.send_signal(signal.SIGTERM)
+    received = b"".join(stream.readline() for _ in range(200))
+    assert received.count(b"data: ") == 100 and b"[DONE]" not in received, f"the reply ended: {received[-300:]!r}"
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=5.0) == 128 + signal.SIGTERM, f"exit code {proc.returncode}"
+
+
 class Fault:
     """Within `with`, what tools/fault_inject.mm makes fail."""
 
@@ -353,6 +365,7 @@ def check_failures(cmd, host, port, base, ready_timeout):
             check_web_pages(base, None)  # started without --cors-origin
             check_gpu_failures(host, port, base, Fault(gpu))
             check_thread_shortage(base, Fault(threads))
+            check_second_signal(proc, host, port)
         finally:
             proc.kill()
             proc.wait()
@@ -836,9 +849,9 @@ def main():
         print("      Clean exit 0 on SIGTERM", flush=True)
 
         # 12. Failures inside a request
-        print("[12/12] Testing GPU errors and a lack of threads...", flush=True)
+        print("[12/12] Testing GPU errors, a lack of threads and a second SIGTERM...", flush=True)
         check_failures(cmd, args.host, port, base, args.ready_timeout)
-        print("      only the request at hand failed", flush=True)
+        print("      only the request at hand failed, and the second signal stopped the server at once", flush=True)
         print("ALL SERVER TESTS PASSED")
         return 0
     finally:
