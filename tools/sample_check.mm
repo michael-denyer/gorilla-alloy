@@ -1,5 +1,6 @@
 // sample_check: verifies that speculation gives the text plain decoding gives, that the
 // GPU sampler matches the CPU FP64 reference, and that --seed is deterministic.
+// usage: sample_check GGUF METALLIB DRAFT [--n N] [sampling flags]
 #include "../src/draft.hpp"
 #include "../src/engine.hpp"
 #include "../src/safetensors.hpp"
@@ -19,22 +20,6 @@
 using namespace q4e;
 
 namespace {
-
-const char *kDefaultGguf =
-    "/.cache/huggingface/hub/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/snapshots/"
-    "9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b/Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf";
-
-const char *kDefaultDraft = "/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/"
-                            "c5a9152602aa9af9165e518f1df3aa09688217fe/model.safetensors";
-
-std::string defaultGguf() { return std::string(getenv("HOME")) + kDefaultGguf; }
-std::string defaultDraft() { return std::string(getenv("HOME")) + kDefaultDraft; }
-
-std::string metallibPath(const char *argv0) {
-  std::string self = argv0;
-  const size_t slash = self.rfind('/');
-  return (slash == std::string::npos ? std::string(".") : self.substr(0, slash)) + "/gorilla-alloy.metallib";
-}
 
 // Regularized lower incomplete gamma P(a, x) via series expansion (x < a + 1),
 // and regularized upper incomplete gamma Q(a, x) via Lentz continued fraction (x >= a + 1).
@@ -215,7 +200,11 @@ int main(int argc, char **argv) {
   sp.minP = 0.0f;
   sp.seed = 42;
 
-  for (int i = 1; i + 1 < argc; i += 2) {
+  if (argc < 4) {
+    std::fprintf(stderr, "usage: sample_check GGUF METALLIB DRAFT [--n N] [sampling flags]\n");
+    return 2;
+  }
+  for (int i = 4; i + 1 < argc; i += 2) {
     const std::string f = argv[i];
     if (f == "--n") N = uint32_t(std::strtoul(argv[i + 1], nullptr, 10));
     else if (f == "--rows") policy.rows = uint32_t(std::strtoul(argv[i + 1], nullptr, 10));
@@ -232,8 +221,8 @@ int main(int argc, char **argv) {
   sp.validate();
 
   try {
-    Engine engine(defaultGguf(), metallibPath(argv[0]));
-    Safetensors weights(defaultDraft());
+    Engine engine(argv[1], argv[2]);
+    Safetensors weights(argv[3]);
     DraftModel draft(engine.gpu(), weights, engine.model(), true);
     Tokenizer tok(engine.model());
 

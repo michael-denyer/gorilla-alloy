@@ -17,6 +17,7 @@ KERNEL_HEADERS := $(wildcard kernels/*.h) src/quant_tables.h src/types.h src/ker
 HOST_HEADERS := $(wildcard src/*.hpp src/*.h)
 AIR := $(patsubst kernels/%.metal,$(BUILD)/%.air,$(KERNELS))
 GGUF := $(HOME)/.cache/huggingface/hub/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/snapshots/9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b/Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf
+DRAFT := $(HOME)/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe/model.safetensors
 
 .PHONY: all test test-full install dmg release-tarball clean
 all: $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib
@@ -97,15 +98,15 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequa
 	for t in 13 14; do $(BUILD)/matmul_bench $(GGUF) $(BUILD)/gorilla-alloy.metallib decodediff:$$t || exit 1; done
 	$(BUILD)/ane_test 8 2048 6144
 	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE --chunk 64 --max-tok 128
-	$(BUILD)/sample_check --n 2
+	$(BUILD)/sample_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $(DRAFT) --n 2
 
 test-full: all test $(BUILD)/layer_check $(BUILD)/cache_test $(BUILD)/fault_inject.dylib
 	for l in $$(seq 0 39); do $(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib bits:$$l || exit 1; done
 	$(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib head
 	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE --chunk 2048
-	$(BUILD)/sample_check --n 10
+	$(BUILD)/sample_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $(DRAFT) --n 10
 	$(BUILD)/cache_test $(GGUF) $(BUILD)/gorilla-alloy.metallib
-	python3 tools/server_test.py --bin $(BUILD)/gorilla-alloy
+	python3 tools/server_test.py --bin $(BUILD)/gorilla-alloy --model $(GGUF) --draft $(DRAFT)
 
 $(BUILD)/lookup_test: tools/lookup_test.cpp src/lookup.cpp src/lookup.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ tools/lookup_test.cpp src/lookup.cpp
