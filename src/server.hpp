@@ -16,6 +16,7 @@ struct ServerOptions {
   uint32_t maxContext = Engine::kDefaultMaxContext;
   TreePolicy policy; // defaults: rows = 7, lookupRows = 15
   bool fourBitDraft = true;
+  std::string corsOrigin; // the web page origin that may use the server, "*" for any, empty for none
 };
 
 // Runs a POSIX-socket OpenAI-compatible HTTP/1.1 server until SIGINT or SIGTERM.

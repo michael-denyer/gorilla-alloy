@@ -204,6 +204,8 @@ A request stops when its client disconnects. Closing only the sending side, as `
 
 A follow-up turn that reuses the prefix (`cache_n` above 0) can give different text than the same request without it, even with a `seed` or at temperature 0. Prompt processing and decoding round differently.
 
+Web pages cannot use the server unless you name their origin, for example `--cors-origin http://localhost:3000`, or allow all of them with `--cors-origin '*'`. A page that uses the model can also read its replies. Programs that are not web pages, such as `curl` and the OpenAI SDKs, need no flag.
+
 ```sh
 curl -s http://127.0.0.1:8123/v1/chat/completions \
   -H 'Content-Type: application/json' \

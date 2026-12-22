@@ -6,7 +6,8 @@ Verifies:
   2. GET /ready returns 503 {"ready":false} before load completes, then 200 {"ready":true}.
   3. GET /v1/models returns OpenAI model list JSON.
   4. Error handling: 404 on unknown route, 400 on malformed JSON / invalid params,
-     413 on an oversized body, including a chunk size that overflows.
+     413 on an oversized body, including a chunk size that overflows, 403 for web
+     pages that --cors-origin does not name.
   5. Non-streaming POST /v1/chat/completions (temperature=0):
      - Valid OpenAI response fields, usage, timings, metrics.
      - Exact text & token match against `gorilla-alloy spec`.
@@ -106,6 +107,31 @@ def http_sse(host, port, path, body, timeout=120.0):
     conn.close()
     assert saw_done, "SSE stream did not end with data: [DONE]"
     return chunks
+
+
+def from_page(base, origin, method="POST"):
+    """What a web page of this origin gets: the status, the allowed origin and the body."""
+    headers = {"Origin": origin, "Content-Type": "text/plain"}  # a type that browsers send without asking first
+    body = json.dumps({"messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 1}).encode()
+    req = urllib.request.Request(f"{base}/v1/chat/completions", data=body, headers=headers, method=method)
+    try:
+        reply = DIRECT.open(req, timeout=60.0)
+    except urllib.error.HTTPError as e:
+        reply = e
+    with reply:
+        return reply.status, reply.headers.get("Access-Control-Allow-Origin"), reply.read().decode("utf-8")
+
+
+def check_web_pages(base, allowed):
+    """Only pages of the allowed origin may use the server, and only they may read its replies."""
+    for method in ("POST", "OPTIONS"):
+        for origin in ("https://example.com", "null", "http://localhost:3001"):
+            status, allows, text = from_page(base, origin, method)
+            assert status == 403 and "--cors-origin" in text, f"{method} from {origin}: {status} {text}"
+            assert allows == allowed, f"{method} from {origin}: allows {allows}"
+        if allowed:
+            status, allows, text = from_page(base, allowed, method)
+            assert status in (200, 204) and allows == allowed, f"{method} from {allowed}: {status} {allows} {text}"
 
 
 def chat(base, prompt, timeout=120.0, **params):
@@ -280,6 +306,7 @@ def check_failures(cmd, host, port, base, ready_timeout):
         proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             wait_until_ready(proc, base, ready_timeout)
+            check_web_pages(base, None)  # started without --cors-origin
             check_gpu_failures(host, port, base, Fault(gpu))
             check_thread_shortage(base, Fault(threads))
         finally:
@@ -351,6 +378,7 @@ def main():
         "--four-bit-draft",
         str(args.four_bit_draft),
     ]
+    page = "http://localhost:3000"
     if args.model:
         cmd += ["--model", args.model]
     if args.draft:
@@ -358,7 +386,7 @@ def main():
 
     print(f"[2/12] Starting server on {base}...", flush=True)
     proc = subprocess.Popen(
-        cmd,
+        [*cmd, "--cors-origin", page],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -404,7 +432,8 @@ def main():
             raw413 = sock.recv(4096).decode("utf-8", errors="replace")
         assert raw413.startswith("HTTP/1.1 413 "), f"expected 413, got {raw413!r}"
         check_chunk_size_overflow(args.host, port)
-        print(f"      model_id={model_id!r}, 404/400/413 checks passed", flush=True)
+        check_web_pages(base, page)
+        print(f"      model_id={model_id!r}, 404/400/413 and web page checks passed", flush=True)
 
         # 4. Non-streaming T=0 exact match vs q4e spec
         print("[4/12] Testing non-streaming T=0 exact match vs q4e spec...", flush=True)

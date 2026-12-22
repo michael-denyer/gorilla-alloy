@@ -56,6 +56,8 @@ volatile sig_atomic_t gStopRequested = 0;
 
 void handleSignal(int) { gStopRequested = 1; }
 
+std::string gCorsHeader; // of every reply; set before the first connection
+
 // ------------------------------------------------------------------ JSON
 
 struct JsonValue {
@@ -426,6 +428,7 @@ const char *statusText(int code) {
   case 200: return "OK";
   case 204: return "No Content";
   case 400: return "Bad Request";
+  case 403: return "Forbidden";
   case 404: return "Not Found";
   case 405: return "Method Not Allowed";
   case 413: return "Payload Too Large";
@@ -478,7 +481,7 @@ void sendJson(int fd, int status, const std::string &body) {
   oss << "HTTP/1.1 " << status << " " << statusText(status) << "\r\n"
       << "Content-Type: application/json\r\n"
       << "Content-Length: " << body.size() << "\r\n"
-      << "Access-Control-Allow-Origin: *\r\n"
+      << gCorsHeader
       << "Connection: close\r\n\r\n"
       << body;
   sendAll(fd, oss.str());
@@ -989,9 +992,8 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       const std::string hdr =
           "HTTP/1.1 200 OK\r\n"
           "Content-Type: text/event-stream\r\n"
-          "Cache-Control: no-cache\r\n"
-          "Access-Control-Allow-Origin: *\r\n"
-          "Connection: close\r\n\r\n";
+          "Cache-Control: no-cache\r\n" +
+          gCorsHeader + "Connection: close\r\n\r\n";
       if (!sendAll(fd, hdr)) return;
 
       const std::string roleChunk =
@@ -1219,10 +1221,20 @@ void handleClient(ServerState &st, int fd) {
 
   ::fcntl(fd, F_SETFL, O_NONBLOCK); // for sendReady()
 
+  // Browsers name the web page that sends a request. Any page can reach this port, so only the
+  // one the user allowed is served.
+  if (const auto it = req.headers.find("origin"); it != req.headers.end()) {
+    const std::string &allowed = st.opts.corsOrigin;
+    if (allowed != "*" && allowed != it->second) {
+      sendError(fd, 403, "invalid_request_error",
+                "web pages from " + it->second + " may not use this server; start it with --cors-origin to allow them");
+      return;
+    }
+  }
+
   if (req.method == "OPTIONS") {
     const std::string cors =
-        "HTTP/1.1 204 No Content\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
+        "HTTP/1.1 204 No Content\r\n" + gCorsHeader +
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
         "Connection: close\r\n\r\n";
@@ -1324,6 +1336,7 @@ int runServer(const ServerOptions &options) {
 
   ServerState st;
   st.opts = options;
+  if (!options.corsOrigin.empty()) gCorsHeader = "Access-Control-Allow-Origin: " + options.corsOrigin + "\r\n";
   st.modelId = deriveModelId(options.modelPath);
   st.createdAt = int64_t(std::time(nullptr));
 

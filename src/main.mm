@@ -87,7 +87,9 @@ int usage() {
                "                             decode, prefill and TTFT over the bench's short prompts\n"
                "  gorilla-alloy serve [--host 127.0.0.1] [--port 8123] [--model PATH] [--draft PATH]\n"
                "            [--max-context N] [--rows R] [--lookup-rows N] [--four-bit-draft 1]\n"
-               "                             OpenAI-compatible HTTP/1.1 server\n"
+               "            [--cors-origin ORIGIN]\n"
+               "                             OpenAI-compatible HTTP/1.1 server; web pages may use it only from\n"
+               "                             ORIGIN, such as http://localhost:3000, or '*' for any\n"
                "  Global flags (greedy, spec, bench, serve):\n"
                "    --max-context N          KV/QSA context length (default 32768)\n"
                "    --cache-dir PATH         repack cache directory (default $HOME/.cache/gorilla-alloy; env GORILLA_ALLOY_CACHE_DIR)\n"
@@ -630,6 +632,8 @@ int serve(const char *argv0, int argc, char **argv) {
       o.policy.lookupRows = uint32_t(std::strtoul(needVal(), nullptr, 10));
     else if (flag == "--four-bit-draft")
       o.fourBitDraft = std::atoi(needVal()) != 0;
+    else if (flag == "--cors-origin")
+      o.corsOrigin = needVal();
     else
       throw std::runtime_error("serve: unknown flag " + flag);
   }
