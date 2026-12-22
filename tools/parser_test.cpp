@@ -107,7 +107,7 @@ std::string oneTensor(const std::vector<uint64_t> &dims, uint64_t offset) {
 }
 
 void ggufCases() {
-  constexpr uint32_t u32 = 4, array = 9, u64 = 10;
+  constexpr uint32_t u32 = 4, str = 8, array = 9, u64 = 10;
   const std::string good = oneTensor({4, 2}, 0);
   write(good);
   check("gguf: well-formed", outcome([&] {
@@ -121,7 +121,9 @@ void ggufCases() {
   refuses<GgufModel>("gguf: array longer than the file",
                      Gguf(0, 1).str("a").put(array).put(u64).put((1ull << 61) + 1).bytes, "truncated array");
   refuses<GgufModel>("gguf: alignment of 0", Gguf(0, 1).str("general.alignment").put(u32).put(0u).bytes, "alignment");
+  refuses<GgufModel>("gguf: alignment is a string", Gguf(0, 1).str("general.alignment").put(str).str("32").bytes, "alignment");
   refuses<GgufModel>("gguf: tensor without dimensions", oneTensor({}, 0), "dimensions");
+  refuses<GgufModel>("gguf: tensor with zero dimension", oneTensor({0, 4}, 0), "zero tensor dimension");
   refuses<GgufModel>("gguf: tensor size wraps to 0", oneTensor({4, 1ull << 60}, 0), "past end of file");
   refuses<GgufModel>("gguf: tensor offset wraps to 0", oneTensor({8}, 0ull - 32), "past end of file");
 }
@@ -165,6 +167,9 @@ void safetensorsCases() {
   refuses<Safetensors>("safetensors: tensor offset wraps to 0", entry("[2,2]", "[18446744073709551600,18446744073709551608]"),
                        "past end");
   refuses<Safetensors>("safetensors: shape larger than the data", entry("[2,200000]", "[0,8]"), "does not match its shape");
+  refuses<Safetensors>("safetensors: missing data_offsets", safetensors(R"({"t":{"dtype":"BF16","shape":[2,2]}})", 8),
+                       "missing data_offsets");
+  refuses<Safetensors>("safetensors: zero tensor dimension", entry("[0,2]", "[0,0]"), "zero dimension");
 }
 
 std::string vocabulary(const std::vector<std::string> &tokens, const std::vector<int32_t> &types) {

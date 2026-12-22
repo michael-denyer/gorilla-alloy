@@ -78,51 +78,65 @@ bool isBf16Size(const std::vector<uint64_t> &shape, uint64_t bytes) {
 Safetensors::Safetensors(const std::string &path) {
   fd_ = ::open(path.c_str(), O_RDONLY);
   if (fd_ < 0) throw std::runtime_error("cannot open " + path);
-  struct stat st {};
-  ::fstat(fd_, &st);
-  size_ = uint64_t(st.st_size);
-  void *m = ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
-  if (m == MAP_FAILED) throw std::runtime_error("cannot mmap " + path);
-  base_ = static_cast<uint8_t *>(m);
-  uint64_t headerBytes = 0;
-  if (size_ >= 8) std::memcpy(&headerBytes, base_, 8);
-  if (size_ < 8 || headerBytes > size_ - 8) throw std::runtime_error("safetensors header past end: " + path);
-  const uint64_t dataStart = 8 + headerBytes;
-  Json j{reinterpret_cast<const char *>(base_ + 8), reinterpret_cast<const char *>(base_ + dataStart)};
-  j.expect('{');
-  while (!j.peek('}')) {
-    const std::string name = j.str();
-    j.expect(':');
-    if (name == "__metadata__") {
-      j.skip();
-    } else {
-      Entry e;
-      uint64_t begin = 0, end = 0;
-      j.expect('{');
-      while (!j.peek('}')) {
-        const std::string key = j.str();
-        j.expect(':');
-        if (key == "dtype") e.dtype = j.str();
-        else if (key == "shape" || key == "data_offsets") {
-          std::vector<uint64_t> v;
-          j.expect('[');
-          while (!j.peek(']')) { v.push_back(j.num()); if (j.peek(',')) j.expect(','); }
-          j.expect(']');
-          if (key == "shape") e.shape = v;
-          else begin = v.at(0), end = v.at(1);
-        } else j.skip();
-        if (j.peek(',')) j.expect(',');
+  try {
+    struct stat st {};
+    ::fstat(fd_, &st);
+    size_ = uint64_t(st.st_size);
+    void *m = ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
+    if (m == MAP_FAILED) throw std::runtime_error("cannot mmap " + path);
+    base_ = static_cast<uint8_t *>(m);
+    uint64_t headerBytes = 0;
+    if (size_ >= 8) std::memcpy(&headerBytes, base_, 8);
+    if (size_ < 8 || headerBytes > size_ - 8) throw std::runtime_error("safetensors header past end: " + path);
+    const uint64_t dataStart = 8 + headerBytes;
+    Json j{reinterpret_cast<const char *>(base_ + 8), reinterpret_cast<const char *>(base_ + dataStart)};
+    j.expect('{');
+    while (!j.peek('}')) {
+      const std::string name = j.str();
+      j.expect(':');
+      if (name == "__metadata__") {
+        j.skip();
+      } else {
+        Entry e;
+        uint64_t begin = 0, end = 0;
+        bool hasOffsets = false;
+        j.expect('{');
+        while (!j.peek('}')) {
+          const std::string key = j.str();
+          j.expect(':');
+          if (key == "dtype") e.dtype = j.str();
+          else if (key == "shape" || key == "data_offsets") {
+            std::vector<uint64_t> v;
+            j.expect('[');
+            while (!j.peek(']')) { v.push_back(j.num()); if (j.peek(',')) j.expect(','); }
+            j.expect(']');
+            if (key == "shape") {
+              e.shape = v;
+            } else {
+              if (v.size() != 2) throw std::runtime_error("safetensors tensor needs two data_offsets: " + name);
+              begin = v[0], end = v[1], hasOffsets = true;
+            }
+          } else j.skip();
+          if (j.peek(',')) j.expect(',');
+        }
+        j.expect('}');
+        if (!hasOffsets) throw std::runtime_error("safetensors tensor missing data_offsets: " + name);
+        for (uint64_t d : e.shape)
+          if (d == 0) throw std::runtime_error("safetensors tensor has zero dimension: " + name);
+        e.offset = dataStart + begin;
+        e.bytes = end - begin;
+        if (begin > end || end > size_ - dataStart) throw std::runtime_error("safetensors tensor past end: " + name);
+        if (e.dtype == "BF16" && !isBf16Size(e.shape, e.bytes))
+          throw std::runtime_error("safetensors tensor does not match its shape: " + name);
+        e.data = base_ + e.offset;
+        tensors_.emplace(name, std::move(e));
       }
-      j.expect('}');
-      e.offset = dataStart + begin;
-      e.bytes = end - begin;
-      if (begin > end || end > size_ - dataStart) throw std::runtime_error("safetensors tensor past end: " + name);
-      if (e.dtype == "BF16" && !isBf16Size(e.shape, e.bytes))
-        throw std::runtime_error("safetensors tensor does not match its shape: " + name);
-      e.data = base_ + e.offset;
-      tensors_.emplace(name, std::move(e));
+      if (j.peek(',')) j.expect(',');
     }
-    if (j.peek(',')) j.expect(',');
+  } catch (...) {
+    if (base_) ::munmap(base_, size_);
+    if (fd_ >= 0) ::close(fd_);
+    throw;
   }
 }
 
