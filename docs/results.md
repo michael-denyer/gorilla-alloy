@@ -214,6 +214,7 @@ The scalar CPU reference picks the engine's token at 2 of the 5 splits and splas
 | Dispatches / step | 1,473 | **699** | **-774 (-52.5%)** |
 
 8-row profiled per-part breakdown (`step_profile 8 8`, `swarm_step_base.txt` 32.03 ms vs `swarm_step_b8de870.txt` 22.28 ms; cool `exp_c9` was 20.78 ms):
+
 - Routed experts: 13.89 -> **9.47 ms** (-4.43 ms; `experts/dense` 1.26 -> **0.9618**)
 - Dense matmuls + `mma_reduce`: 11.01 + 1.43 = 12.44 -> **9.84 + 0.00 ms** (-2.60 ms; cool `6704e3f` 9.05 ms)
 - Hyper-connection (`hc_*`): 1.88 -> **0.53 ms** (-1.36 ms; `hc_low` and `hc_mix` fused)
@@ -222,6 +223,7 @@ The scalar CPU reference picks the engine's token at 2 of the 5 splits and splas
 - Attention (`attn_*`): 0.44 -> **0.42 ms**; PLE + other: 0.15 -> **0.09 ms**
 
 Exact extra repack RAM on main (`src/engine.mm`, all 40 layers, all GGUF shards):
+
 - Routed experts (120 tensors: 45 `IQ3_S`->Q4 134 B, 31 `IQ3_XXS`->`IQ3_XXS_98` 98 B, 44 `IQ2_S`/`IQ2_XS`->`IQ2_B216S` 98 B): **14.030 GB** (13.066 GiB; saved **2.831 GB** vs original all-Q4 16.861 GB)
 - Dense tile-major repack (excl. `output`/`ple`/`output_hc`): **1.279 GB** (1.191 GiB)
 - Router BF16 exact copy: **41.9 MB**
@@ -249,6 +251,7 @@ Notable rejected ideas: `IQ3_S_130_u32` and `IQ3_S_110` repacks (lost on real ro
 | Memory / pageouts (5-min cool) | — | 83% free post | 82%->21% free, **+0 pageouts** (`69,456->69,456`) | zero swap pressure |
 
 Final 5-minute cooled headline per-round stability on `0ec09df` (VM quiet, `ver_gpu` spread **+1.4%**):
+
 - `r0`: **274.1 tok/s** (`1.38 + 17.06 ms`, `ver_gpu 16.84 ms`, `d/v 0.0817`, `prefill 665`, `TTFT 155.2 ms`)
 - `r1`: **253.4 tok/s** (`1.39 + 17.19 ms`, `ver_gpu 16.97 ms`, `d/v 0.0822`, short `edit` nonce 249.3)
 - `r2`: **273.9 tok/s** (`1.40 + 17.20 ms`, `ver_gpu 16.97 ms`, `d/v 0.0822`, `edit 372.6`, `math 324.1`)
@@ -256,10 +259,12 @@ Final 5-minute cooled headline per-round stability on `0ec09df` (VM quiet, `ver_
 - `r4`: **270.3 tok/s** (`1.39 + 17.30 ms`, `ver_gpu 17.08 ms`, `d/v 0.0812`, `edit 364.4`)
 
 Profiled per-part breakdown (`step_profile`, `te_code.bin`, `2e03eb5` -> `0ec09df`):
+
 - **`T=8` (`21.95 -> 17.90 ms`, 519 disp)**: `experts` (+ shared in `0ec09df`) `9.30 ->` **7.63 ms**; `dense_all` `9.45 ->` **7.55 ms** (`dense` 5.50 + `hc_proj` 2.06); `gdn` `1.56 ->` **0.93 ms**; `moe_glue` (+ router in `0ec09df`) `0.57 ->` **0.69 ms**; `hc_norm` `0.56 ->` **0.56 ms** (`Q8_0` inject, -7.7 MB); `attn` `0.42 ->` **0.40 ms**; `other` `0.08 ->` **0.14 ms**.
 - **`T=16` (`34.58 -> 22.77 ms`, 514 disp)**: `experts` (+ shared) `15.88 ->` **11.14 ms**; `dense_all` `14.61 ->` **8.08 ms** (`dense` 5.82 + `hc_proj` 2.26; only **+0.53 ms** from `T=8->16`!); `gdn` `2.18 ->` **1.46 ms**; `moe_glue` (+ router) `0.58 ->` **0.95 ms**; `hc_norm` `0.66 ->` **0.69 ms**; `attn` `0.54 ->` **0.34 ms**; `other` `0.12 ->` **0.11 ms**.
 
 Exact extra target repack RAM on `0ec09df` (`src/engine.mm`, all 40 layers + globals):
+
 - Routed experts (`MoeNativePlanes`, 120 tensors: 6 `IQ2_XS` 74 B, 38 `IQ2_S` 82 B, 31 `IQ3_XXS` 98 B, 45 `IQ3_S` 110 B): **12.109 GB (11.277 GiB)** (**-1.921 GB** vs `2e03eb5`)
 - Shared experts (`MoeNativePlanes`, 120 tensors `Q5_K`/`Q6_K`/`IQ4_XS`): **0.088 GB**
 - Dense `matmul2d` planes (incl. `output.weight`, `output_hc`, PLE, excl. router/shared): **1.660 GB (1.546 GiB)**
@@ -267,6 +272,7 @@ Exact extra target repack RAM on `0ec09df` (`src/engine.mm`, all 40 layers + glo
 - **Total extra target repack RAM: 13.899 GB (12.944 GiB)** (plus -7.7 MB on `h.inject` `Q8_0` and -35.5 MB on `AF4G32` draft head/KV).
 
 Landed Swarm v2 commits (10 feature commits across 9 waves, zero regressions kept):
+
 1. `c65f2cc` + `5602f5c` (`spec2`): Metal 4 `matmul2d` AF4G64/BF16/Q6_K draft + hash-indexed `LookupIndex` / Bayesian `LookupAcceptance` (`--lookup-rows 15`, `d/v -20.4%`).
 2. `1de04d0` (`spec2`, merged `caa0768`): Draft-ahead tail CB (`Encoder::commitAsync`) + prefill `addContext` pipelining (`d/v -11.0%`, bit-exact).
 3. `0649ad9` (`gdn2`, merged `7b2b82e`): Single-dispatch fused GDN (`gdn_fused_r8`/`r16`, -60 disp, FP32 state preserved, `gdn -35%`).
@@ -297,6 +303,7 @@ Phase 2 verify-rows sweep on `0ec09df` (`spec2` #157, `q4e bench --four-bit-draf
 Because our `ROW8` knee (`M=8` dense + `gdn_r8` + ~35–42 experts) runs at 16.9–17.2 ms (vs splash's 17.85 ms), `T=8->9` adds `+5.6%` (`+1.04 ms`) and `T=8->16` adds `+30.8%` (`18.55 -> 24.27 ms` on bench), whereas `rows=15` adds only `+11.8%` tokens (`+8.4%` prose .. `+16.0%` edit), while shrinking to `T=6..7` loses `-5.2..14.4%` tokens for `-3.4..7.5%` time.
 
 Notable rejected Swarm v2 probes:
+
 - **`moe2` (#141)**: `<=2`-slot register column tile (0.00 ms tie at `T=8`/`T=16`, breaks `bits:*`; uniform `matmul2d` is already 5.54 us/tile); `IQ3_S_130` (+0.94 GB RAM, dead tie vs exact 110 B); hoisted `SuperMeta` `qh/sc` (+5–6% slower); 4-SG 128-thread TG (+1.5% slower); `ROW8` on `moe_m2d_chained` (no-op); `matmul2d<bf,bf,f32>` router (+0.02 ms vs zero-partial `simdgroup_float8x8`).
 - **`gdn2` (#143)**: `gdn_decode_transform` + 8x8 MMA (`0.81 ms` T=8 / `1.23 ms` T=16, broke `spec==greedy` at tok 18 from ~1-ULP FP32 difference vs 1-row `gdn_fold_one`); 8-lane `gdn_fused` (tied `4l`); stream-parallel `hc_norm_s{1,2,4}` (lost at `T=8`/`T=16` from 162 device-scope fences); 1-TG `hc_norm_{256..1024}` (`0.96–1.45` vs `0.56 ms`); 16-token tile `attn_decode_gqa8` (`0.31–0.33` vs `0.26–0.27 ms`).
 - **`dense2` (#151)**: `hc_down_low` `nBf16` reg/MPP (+0.04 ms vs 128-bit `float4` loads at 16 KB stride); 4-SG stream-parallel `hc_up_mix` (tied/noisy vs 8-SG); const-LUT `IQ4_XS` (+0.026 ms vs TG `half2` LUT); 4-SG `dense_m2d`/`pair`; `Q5_K` narrow byte meta; `Q5_K`/`Q6_K` `half2` FMA; `splits=2/5/8/10`; 2-phase 8 KB fold at `T=16`.
@@ -353,19 +360,23 @@ Both final cooled runs (`run_final_v3.sh`, 5-min cooldown, canary `T=1` `13.00 -
 | Extra target RAM (vs raw GGUF) | — | 13.899 GB repack (2K KV) | **13.899 GB repack + 349.7 MB** (`32K` KV 340.8 + QSA 21.1 + scratch 9.1 MB; prefill 0 extra weight RAM) | mem free `85% -> 18%`, pageouts `101,314 -> 101,338` (`+24`) |
 
 Short-prompt per-category medians (`5 rounds`, `max_tokens 512`, uncontended v3 runs vs v2 cooled `35e5de4` and splash `259.2`):
+
 - **`T=0` greedy (`bench_spec3_b2fa640_t0.jsonl`, `265.3` med)**: `prose=148.9`, `code=272.2`, `json=284.2`, `edit=335.7`, `math=311.8`, `sql=243.4` *(v2 cooled: `151.7 / 272.5 / 285.7 / 364.4 / 314.0 / 241.5`)*.
 - **`T=0.7` sampling (`bench_spec3_b2fa640_t07.jsonl`, `235.1` med)**: `prose=133.8`, `code=237.9`, `json=255.8`, `edit=310.0`, `math=265.1`, `sql=229.7`.
 
 Comparison against Splash 1.9.0 long-context baseline (`#171`, `decode-profile --cycles 20 --ple-memory off`, fp32 state, B1 median fused GPU):
+
 - **Decode (`+1.41 ms` draft on our clean `longctx_prof_real` `T=8` verify)**: `2K` **`~18.87 ms/cyc`** vs splash `18.78 ms`; `8K` **`~19.57* ms/cyc`** (clean `18.16*` unprof spike; `attn+qsa` only `+0.027 ms` above `2K`) vs splash **`19.85 ms`**; `32K` **`~19.06 ms/cyc`** vs splash **`19.43 ms`**.
 - **Prefill (`c2048` clean `e91af13` / `prefill` #205)**: `2K` **`2,753 tok/s (743.9 ms)`** vs splash `3,339 tok/s (613.4 ms)` (**82.5%**, peak `2,782` = 83.3%); `16K` **`2,098 tok/s (7,813 ms)`** vs splash `8K: 3,167 / 32K: 2,765 tok/s` (**4.2×–4.7×** faster than our 16-row path).
 
 `r16` kernel wins (`rows3 60ba3de`, `step_profile` vs `35e5de4`, bit-identical):
+
 - `moe_router_route_group_m2d_r16`: `T=9` `0.674 -> 0.572 ms (-15.1%)`, `T=11` `0.688 -> 0.579 ms (-15.8%)`, `T=16` `0.774 -> 0.631 ms (-18.5%)`.
 - `gdn_fused_r16`: `T=9` `1.163 -> 1.080 ms (-7.1%)`, `T=11` `1.156 -> 1.153 ms`, `T=16` `1.468 -> 1.448 ms` (even in contended final run; `rows3` ABAB `1.487/1.466 -> 1.451/1.445 ms`).
 - Total dispatches: `T=1/8/9` `539`, `T=11` `537`, `T=16` `534` (`+20` vs v2 from QSA `proj`/`prep_commit`).
 
 Landed Swarm v3 commits (6 feature commits across all 4 tracks):
+
 1. `b2fa640` (`spec3`, merged `3504330` / `b3fd69e`): Phase A exact sampling (`--temperature`, `--top-k`, `--top-p`, `--min-p`, `--seed`, deterministic-tree rejection sampling, `tools/sample_check`, `T=0` bit-identical).
 2. `cdd448e` (`longctx`, merged `e45570c` / `aaf7c51`): `--max-context N` (default `32768`), exact QSA indexer (`BF16->FP32` proj, radix top-512 + tail), sparse `matmul2d(8,32,256)` attention (`p >= 2051`), matching `src/reference.cpp`.
 3. `4f17471` (`longctx`, merged `31a2bac` / `693343c`): 64-token (16-block) sparse QSA attention tile `attn_decode_qsa_m2d_b16` + `bps=64` (`attn` `-52%..-56%` at `T=1`, `-15%..-16%` at `T=8`).
@@ -374,6 +385,7 @@ Landed Swarm v3 commits (6 feature commits across all 4 tracks):
 6. `9c2c0d3` (`spec3`, merged `89d562c` / `c99897d`): Phase B `--adaptive-rows` flag (`VerifyBudget`-style prefix truncation, online EMA calibration; **default off**, stays `--rows 7`).
 
 Notable rejected / reverted Swarm v3 ideas:
+
 - **`prefill` non-deterministic QSA atomic (`99c67be`, FAIL #195)**: `atomic_fetch_add_explicit(&shOutGt, ...)` emitted strictly-greater blocks in arbitrary order, flipping online-softmax rounding and causing `4K` run-to-run divergence (`g1 vs g2` tok 230, `spec15 vs greedy` tok 182); fixed in `fedfc7a` with deterministic ascending `simd_prefix_exclusive_sum`.
 - **`prefill` ABAB `8 KB` `sKV` TG-staged `prefill_attn_sparse` (#205)**: `+21.4%` slower at `4K` (`208.5/223.5 -> 261.4/263.0 ms`), `+7.0%` at `16K` (TG occupancy loss outweighed `uint4` coalescing). Also reverted: `32x64x32` 4-SG MoE (`9.42` vs `11.69 TMAC/s`), `24 KB` DB dense / `128x64` / `64x128` / `2x64x64` tiles, `dimHalf`-split sparse attn (`+6%`).
 - **`spec3` Phase B adaptive verify rows (#198/#207)**: post-`rows3` real-tree curve `v/d = 9.315 + 0.535*T` (`+0.75 ms/row` @ `d=1.40ms`, `+3.6%/row` at `T=8`); fixed `rows=7` beat `rows=8..15` and `rows=3..6`, and same-window ABBA `adapt grow45/cap11/grow35` trailed by `-0.3%/-0.4%/-2.0%` (shrinking below 8 hurt `prose` `150 -> 143`). Flag retained off by default.
