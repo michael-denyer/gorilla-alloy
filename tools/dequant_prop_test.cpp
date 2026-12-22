@@ -186,12 +186,12 @@ void testDequantAllTypes() {
         } else if (ty == GgmlType::F16) {
           for (uint64_t i = 0; i < n; ++i) {
             const float exp = halfToFloat(readU16(src.data() + i * 2));
-            if (std::memcmp(&outA[i], &exp, 4) != 0) fail("F16 dequantize mismatch");
+            if (std::bit_cast<uint32_t>(outA[i]) != std::bit_cast<uint32_t>(exp)) fail("F16 dequantize mismatch");
           }
         } else if (ty == GgmlType::BF16) {
           for (uint64_t i = 0; i < n; ++i) {
             const float exp = bf16ToFloat(readU16(src.data() + i * 2));
-            if (std::memcmp(&outA[i], &exp, 4) != 0) fail("BF16 dequantize mismatch");
+            if (std::bit_cast<uint32_t>(outA[i]) != std::bit_cast<uint32_t>(exp)) fail("BF16 dequantize mismatch");
           }
         } else if (mode == 0) {
           for (uint64_t i = 0; i < n; ++i) {

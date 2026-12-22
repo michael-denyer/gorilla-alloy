@@ -28,6 +28,18 @@ jobs:
           persist-credentials: false
       - name: Build the targets and replay the seeds
         run: make -j4 fuzz-seeds
+      - name: Run deterministic fuzz smoke pass
+        if: github.event_name == 'pull_request'
+        run: make fuzz-smoke FUZZ_SMOKE_RUNS=5000
+      # Keep corpus caching off pull_request so PR runs cannot poison the weekly corpus.
+      - name: Restore and save fuzz corpus
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/fuzz/corpus
+          key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ runner.os }}-
       # Not on pull requests: random inputs can find an old bug, which would
       # block a change that has nothing to do with it.
       - name: Fuzz each target for 10 minutes
