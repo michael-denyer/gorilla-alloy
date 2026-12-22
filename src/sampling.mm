@@ -18,16 +18,12 @@ struct SampleArgsHost {
   float minLogitOffset;
   float extractOffset;
   uint32_t maxExtract;
-  uint32_t excludeCount;
   uint32_t row;
-  uint32_t exclude[16];
   float u;
   uint32_t needSample;
-  uint32_t pad0;
-  uint32_t pad1;
 };
 
-static_assert(sizeof(SampleArgsHost) == 112, "SampleArgs layout mismatch");
+static_assert(sizeof(SampleArgsHost) == 36, "SampleArgs layout mismatch");
 
 struct CandPair {
   uint32_t id;
@@ -119,6 +115,12 @@ FilteredDistribution finalizeFromCandidates(std::vector<CandPair> &cands, uint32
   return out;
 }
 
+// The index of the child that is `token`, or -1.
+int childWith(uint32_t token, const uint32_t *children, uint32_t childCount) {
+  const uint32_t *end = children + childCount, *it = std::find(children, end, token);
+  return it == end ? -1 : int(it - children);
+}
+
 } // namespace
 
 void SamplingParams::validate() const {
@@ -199,85 +201,8 @@ uint32_t sampleFromLogitsCpu(const float *logits, uint32_t vocab, const Sampling
 
 int sampleTreeNodeFromDistribution(const FilteredDistribution &dist, const uint32_t *children, uint32_t childCount,
                                    SamplingRng &rng, uint32_t *outToken) {
-  if (childCount == 0) {
-    *outToken = sampleFromDistribution(dist, rng);
-    return -1;
-  }
-
-  // Exact categorical acceptance over distinct child tokens C:
-  // Accept child c_j with exact target probability p(c_j);
-  // reject all children and draw bonus from p(. | V \ C).
-  double childW[16] = {};
-  double sumIn = 0.0;
-  uint32_t n = std::min<uint32_t>(childCount, 16u);
-  for (uint32_t j = 0; j < n; ++j) {
-    const uint32_t tok = children[j];
-    // Defensive dedup (buildVerify already deduplicates).
-    bool dup = false;
-    for (uint32_t k = 0; k < j; ++k) {
-      if (children[k] == tok) {
-        dup = true;
-        break;
-      }
-    }
-    if (dup) continue;
-    for (size_t i = 0; i < dist.ids.size(); ++i) {
-      if (dist.ids[i] == tok) {
-        childW[j] = dist.weights[i];
-        sumIn += dist.weights[i];
-        break;
-      }
-    }
-  }
-
-  const double sumOut = std::max(0.0, dist.totalWeight - sumIn);
-  const double total = sumIn + sumOut;
-  const double draw = rng.nextDouble() * total;
-  if (draw < sumIn || !(sumOut > 0.0)) {
-    // Accept one child with probability p(c_j) / sumIn.
-    double target = draw;
-    if (target >= sumIn) target = rng.nextDouble() * sumIn;
-    double cum = 0.0;
-    int lastPos = -1;
-    for (uint32_t j = 0; j < n; ++j) {
-      if (childW[j] <= 0.0) continue;
-      lastPos = int(j);
-      cum += childW[j];
-      if (cum > target) {
-        *outToken = children[j];
-        return int(j);
-      }
-    }
-    if (lastPos >= 0) {
-      *outToken = children[lastPos];
-      return lastPos;
-    }
-  }
-
-  // Reject all children: sample bonus from V \ C with exact weights.
-  double target = draw - sumIn;
-  if (target < 0.0 || target >= sumOut) target = rng.nextDouble() * sumOut;
-  double cum = 0.0;
-  uint32_t lastValid = dist.ids[0];
-  for (size_t i = 0; i < dist.ids.size(); ++i) {
-    const uint32_t id = dist.ids[i];
-    bool excl = false;
-    for (uint32_t j = 0; j < n; ++j) {
-      if (children[j] == id) {
-        excl = true;
-        break;
-      }
-    }
-    if (excl) continue;
-    lastValid = id;
-    cum += dist.weights[i];
-    if (cum > target) {
-      *outToken = id;
-      return -1;
-    }
-  }
-  *outToken = lastValid;
-  return -1;
+  *outToken = sampleFromDistribution(dist, rng);
+  return childWith(*outToken, children, childCount);
 }
 
 Sampler::Sampler(Gpu &gpu) : gpu_(gpu) {
@@ -286,8 +211,7 @@ Sampler::Sampler(Gpu &gpu) : gpu_(gpu) {
 }
 
 void Sampler::dispatchExtract(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
-                              float extractOffset, uint32_t maxExtract, const uint32_t *exclude, uint32_t excludeCount,
-                              float u, bool needSample) {
+                              float extractOffset, uint32_t maxExtract, float u, bool needSample) {
   SampleArgsHost a{};
   a.vocab = vocab;
   a.temperature = params.temperature;
@@ -295,9 +219,7 @@ void Sampler::dispatchExtract(BufView logits, uint32_t row, uint32_t vocab, cons
   a.minLogitOffset = minLogitOffsetFor(params);
   a.extractOffset = extractOffset;
   a.maxExtract = maxExtract;
-  a.excludeCount = std::min<uint32_t>(excludeCount, 16u);
   a.row = row;
-  for (uint32_t i = 0; i < a.excludeCount; ++i) a.exclude[i] = exclude[i];
   a.u = u;
   a.needSample = needSample ? 1u : 0u;
 
@@ -330,7 +252,7 @@ bool Sampler::tryBuildExactFromGpu(const RowStats &stats, const SamplingParams &
       ws[i] = std::exp((double(cands[i].logit) - dZMax) * invT);
       wExt += ws[i];
     }
-    const double wAll = double(stats.sumOut) + double(stats.sumIn);
+    const double wAll = double(stats.sumOut);
     if (!(wAll > 0.0) || wExt > wAll * 1.0001) return false;
     const double cutoffHi = double(params.topP) * wAll * (1.0 + 1e-5);
     const double cutoffLo = double(params.topP) * wExt * (1.0 - 1e-5);
@@ -365,7 +287,7 @@ bool Sampler::tryBuildExactFromGpu(const RowStats &stats, const SamplingParams &
     const double dZMax = double(stats.zMax);
     double extractedSum = 0.0;
     for (const auto &c : cands) extractedSum += std::exp((double(c.logit) - dZMax) * invT);
-    const double total = double(stats.sumOut) + double(stats.sumIn);
+    const double total = double(stats.sumOut);
     if (!(total > 0.0) || extractedSum < double(params.topP) * total * 1.0005) return false;
 
     // Sort descending, cut at topP * total (using exact global total!).
@@ -408,7 +330,7 @@ uint32_t Sampler::sampleRow(BufView logits, uint32_t row, uint32_t vocab, const 
 
   if (isPureTempOrMinP(params, vocab) && vocab % 4 == 0) {
     const float u = std::min(float(rng.nextDouble()), 0.99999994f);
-    dispatchExtract(logits, row, vocab, params, -INFINITY, 0, nullptr, 0, u, true);
+    dispatchExtract(logits, row, vocab, params, -INFINITY, 0, u, true);
     const auto *st = reinterpret_cast<const RowStats *>(statsBuf_.host);
     if (st->sumOut > 0.0f) return st->sampled;
     return st->argmax;
@@ -417,13 +339,13 @@ uint32_t Sampler::sampleRow(BufView logits, uint32_t row, uint32_t vocab, const 
   if (vocab % 4 == 0) {
     const float minOff = minLogitOffsetFor(params);
     const float extOff = (params.minP > 0.0f && params.topK == 0) ? (minOff - 1e-4f) : (-12.0f * params.temperature);
-    dispatchExtract(logits, row, vocab, params, extOff, kMaxExtract, nullptr, 0, 0.0f, false);
+    dispatchExtract(logits, row, vocab, params, extOff, kMaxExtract, 0.0f, false);
     const auto *st = reinterpret_cast<const RowStats *>(statsBuf_.host);
     FilteredDistribution dist;
     if (tryBuildExactFromGpu(*st, params, dist)) return sampleFromDistribution(dist, rng);
     // If top-k simply needed a wider logit window (no overflow), retry once on GPU.
     if (params.topK > 0 && st->overflow == 0 && st->count < params.topK) {
-      dispatchExtract(logits, row, vocab, params, -18.0f * params.temperature, kMaxExtract, nullptr, 0, 0.0f, false);
+      dispatchExtract(logits, row, vocab, params, -18.0f * params.temperature, kMaxExtract, 0.0f, false);
       if (tryBuildExactFromGpu(*st, params, dist)) return sampleFromDistribution(dist, rng);
     }
   }
@@ -434,109 +356,8 @@ uint32_t Sampler::sampleRow(BufView logits, uint32_t row, uint32_t vocab, const 
 
 int Sampler::sampleTreeNode(BufView logits, uint32_t row, uint32_t vocab, const uint32_t *children, uint32_t childCount,
                             const SamplingParams &params, SamplingRng &rng, uint32_t *outToken) {
-  params.validate();
-  if (childCount == 0) {
-    *outToken = sampleRow(logits, row, vocab, params, rng);
-    return -1;
-  }
-  if (params.isGreedy() || params.topK == 1) {
-    const float *l = reinterpret_cast<const float *>(logits.host) + size_t(row) * vocab;
-    float best = -INFINITY;
-    uint32_t idx = 0;
-    for (uint32_t v = 0; v < vocab; ++v) {
-      if (l[v] > best) best = l[v], idx = v;
-    }
-    *outToken = idx;
-    for (uint32_t j = 0; j < childCount; ++j)
-      if (children[j] == idx) return int(j);
-    return -1;
-  }
-
-  // Deduplicate children defensively.
-  uint32_t uniq[16];
-  uint32_t uniqCount = 0;
-  for (uint32_t j = 0; j < childCount && uniqCount < 16u; ++j) {
-    bool dup = false;
-    for (uint32_t k = 0; k < uniqCount; ++k)
-      if (uniq[k] == children[j]) dup = true;
-    if (!dup) uniq[uniqCount++] = children[j];
-  }
-
-  if (isPureTempOrMinP(params, vocab) && vocab % 4 == 0) {
-    // Draw independent uniforms up front so one GPU dispatch yields exact sumIn,
-    // exact sumOut, and an independent exact bonus draw from p(. | V \ C).
-    const double uAccept = rng.nextDouble();
-    const float uBonus = std::min(float(rng.nextDouble()), 0.99999994f);
-    dispatchExtract(logits, row, vocab, params, -INFINITY, 0, uniq, uniqCount, uBonus, true);
-    const auto *st = reinterpret_cast<const RowStats *>(statsBuf_.host);
-    const float *l = reinterpret_cast<const float *>(logits.host) + size_t(row) * vocab;
-    const double dZMax = double(st->zMax);
-    const double invT = 1.0 / double(params.temperature);
-    const double minP = double(params.minP);
-
-    double childW[16] = {};
-    double sumIn = 0.0;
-    for (uint32_t j = 0; j < uniqCount; ++j) {
-      const uint32_t tok = uniq[j];
-      const double w = std::exp((double(l[tok]) - dZMax) * invT);
-      if (params.minP == 0.0f || w >= minP || tok == st->argmax) {
-        childW[j] = w;
-        sumIn += w;
-      }
-    }
-    const double sumOut = double(st->sumOut);
-    const double total = sumIn + sumOut;
-    if (total > 0.0) {
-      const double draw = uAccept * total;
-      if (draw < sumIn || !(sumOut > 0.0)) {
-        double target = draw;
-        if (target >= sumIn) target = rng.nextDouble() * sumIn;
-        double cum = 0.0;
-        int lastPos = -1;
-        for (uint32_t j = 0; j < uniqCount; ++j) {
-          if (childW[j] <= 0.0) continue;
-          lastPos = int(j);
-          cum += childW[j];
-          if (cum > target) {
-            *outToken = uniq[j];
-            for (uint32_t orig = 0; orig < childCount; ++orig)
-              if (children[orig] == *outToken) return int(orig);
-            return -1;
-          }
-        }
-        if (lastPos >= 0) {
-          *outToken = uniq[lastPos];
-          for (uint32_t orig = 0; orig < childCount; ++orig)
-            if (children[orig] == *outToken) return int(orig);
-          return -1;
-        }
-      }
-      // Bonus token was already sampled on GPU using the independent uBonus.
-      *outToken = (st->sumOut > 0.0f) ? st->sampled : st->argmax;
-      return -1;
-    }
-  }
-
-  if (vocab % 4 == 0) {
-    const float minOff = minLogitOffsetFor(params);
-    const float extOff = (params.minP > 0.0f && params.topK == 0) ? (minOff - 1e-4f) : (-12.0f * params.temperature);
-    dispatchExtract(logits, row, vocab, params, extOff, kMaxExtract, nullptr, 0, 0.0f, false);
-    const auto *st = reinterpret_cast<const RowStats *>(statsBuf_.host);
-    FilteredDistribution dist;
-    if (tryBuildExactFromGpu(*st, params, dist)) {
-      return sampleTreeNodeFromDistribution(dist, children, childCount, rng, outToken);
-    }
-    if (params.topK > 0 && st->overflow == 0 && st->count < params.topK) {
-      dispatchExtract(logits, row, vocab, params, -18.0f * params.temperature, kMaxExtract, nullptr, 0, 0.0f, false);
-      if (tryBuildExactFromGpu(*st, params, dist)) {
-        return sampleTreeNodeFromDistribution(dist, children, childCount, rng, outToken);
-      }
-    }
-  }
-
-  const float *l = reinterpret_cast<const float *>(logits.host) + size_t(row) * vocab;
-  const FilteredDistribution dist = buildFilteredDistributionCpu(l, vocab, params);
-  return sampleTreeNodeFromDistribution(dist, children, childCount, rng, outToken);
+  *outToken = sampleRow(logits, row, vocab, params, rng);
+  return childWith(*outToken, children, childCount);
 }
 
 TreeSampleResult Sampler::sampleTree(BufView logits, uint32_t vocab, const uint32_t *tokens, const int32_t *parents,

@@ -57,7 +57,7 @@ Writing one token at a time forces the GPU to re-read gigabytes of weights for e
 2. **Check all guesses at once (`16.8 ms`):** The 35B target model verifies **all 8 tree positions in one parallel Metal 4 forward pass** — reading the expert weights once instead of eight times.
 3. **Keep every exact match:** We walk down the branch and keep every token the 35B model agrees with, plus one bonus token it produces naturally. On real prompts that averages **3.6–4.9 tokens per cycle** — completely identical output to slow one-token-at-a-time decoding, just much faster.
 
-When you enable `temperature > 0`, **exact tree rejection sampling** preserves the exact target probability distribution across the whole tree using a deterministic `SplitMix64` RNG.
+When you enable `temperature > 0`, **exact tree sampling** draws every token from the target's own distribution with a deterministic `SplitMix64` RNG, and follows the tree for as long as it holds the drawn tokens. A seed gives the same text with or without speculation.
 
 ---
 
@@ -170,7 +170,7 @@ build/gorilla-alloy greedy "Write a haiku about Metal shaders." 64 \
 # Speculative decode: 256 tokens, tree of 7 draft rows, up to 15 lookup rows, 4-bit draft
 build/gorilla-alloy spec "Write a C++20 LRU cache." 256 7 15 1
 
-# Stochastic speculative decode (exact tree rejection sampling)
+# Sampled speculative decode (same text as the greedy command with the same flags)
 build/gorilla-alloy spec "Write a C++20 LRU cache." 256 7 15 1 \
   --temperature 0.7 --top-p 0.9 --seed 42
 
@@ -201,6 +201,8 @@ Endpoints:
 - `POST /v1/chat/completions` — OpenAI chat completions (non-streaming and SSE `stream: true`), supporting `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`, `max_tokens`, `reasoning_effort`, and `chat_template_kwargs.enable_thinking`, returning `usage`, `timings` (including real `cache_n` and `prompt_n`), and `metrics.speculation`.
 
 A request stops when its client disconnects. Closing only the sending side, as `nc` does after piped input, counts as disconnecting.
+
+A follow-up turn that reuses the prefix (`cache_n` above 0) can give different text than the same request without it, even with a `seed` or at temperature 0. Prompt processing and decoding round differently.
 
 ```sh
 curl -s http://127.0.0.1:8123/v1/chat/completions \
@@ -237,7 +239,7 @@ Every optimization is gated against automated tests:
 - **`make test`** — tokenizer, prompt lookup (6,000 cases), dequantization, GPU matmul, grouped MoE bit-identity, `Q5_K`/`Q6_K` decode diff, ANE, prefill smoke, exact sampling, and `spec == greedy`.
 - **`layer_check` (`bits:0..39` + `head`) & `LAYER_CHECK_LONG=3000/8000`** — confirms batch/tree invariance and sparse QSA parity.
 - **`pinned_check`** — 120 positions verified under GPU routing.
-- **`sample_check`** — chi-square + TV distance tests for exact tree rejection sampling.
+- **`sample_check`** — chi-square + TV distance tests for exact tree sampling, and seeded speculation against plain sampling token for token.
 - **`cache_test`** — verifies 655/655 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus clean fallback on corrupt/truncated caches.
 - **`tools/server_test.py`** — 11/11 end-to-end checks including exact `T=0` match, SSE streaming, sampling determinism, stop sequences, multi-turn live prefix reuse (including `max_tokens` cutoffs), clients that stop reading or leave, and clean SIGTERM shutdown.
 - **CI** — builds the engine, the kernels and every check on each pull request, and runs the prompt lookup test. The other checks need the model and a Metal 4 GPU, so run `make test` locally.

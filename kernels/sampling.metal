@@ -11,19 +11,14 @@ struct SampleArgs {
   float minLogitOffset; // T * log(minP), or -INFINITY when minP == 0
   float extractOffset;  // extract all tokens with z >= zMax + extractOffset
   uint maxExtract;      // capacity of candidate buffer
-  uint excludeCount;    // number of excluded token ids in exclude[]
   uint row;             // row index in logits
-  uint exclude[16];     // child token ids excluded from bonus sampling
   float u;              // uniform draw in [0, 1) for single-pass sampling
-  uint needSample;      // 1 to perform exact single-pass sample over non-excluded surviving set
-  uint pad0;
-  uint pad1;
+  uint needSample;      // 1 to perform exact single-pass sample over the surviving set
 };
 
 struct SampleRowOut {
   float zMax;
-  float sumIn;     // sum of exp((z - zMax)/T) for excluded tokens surviving minCut
-  float sumOut;    // sum of exp((z - zMax)/T) for non-excluded tokens surviving minCut
+  float sumOut;    // sum of exp((z - zMax)/T) for tokens surviving minCut
   uint count;      // total tokens >= zMax + extractOffset (may exceed maxExtract)
   uint overflow;   // 1 if count > maxExtract
   uint sampled;    // sampled token id when needSample == 1 and sumOut > 0
@@ -35,13 +30,6 @@ struct SampleCand {
   uint id;
   float logit;
 };
-
-static inline bool is_excluded(uint id, constant SampleArgs &a) {
-  for (uint i = 0; i < a.excludeCount; ++i) {
-    if (a.exclude[i] == id) return true;
-  }
-  return false;
-}
 
 static inline void neumaier_add(thread float &sum, thread float &comp, float x) {
   const float t = sum + x;
@@ -67,7 +55,6 @@ kernel void sampling_extract_sample_row(device const float *logits [[buffer(0)]]
   threadgroup uint bi[32];
   threadgroup float tgSumOut[32];
   threadgroup float tgCompOut[32];
-  threadgroup float tgSumIn[32];
   threadgroup uint tgAbove[32];
   threadgroup atomic_uint tgCount;
   threadgroup float tgSgPrefix[32];
@@ -118,11 +105,9 @@ kernel void sampling_extract_sample_row(device const float *logits [[buffer(0)]]
   const float invT = a.invTemp;
   const bool hasMinCut = isfinite(minCut);
   const bool doExtract = (a.maxExtract > 0u);
-  const bool hasExcl = (a.excludeCount > 0u);
 
   // Pass 2: exact sums (Neumaier compensated), aboveMin count, and optional candidate extraction.
   float sOut = 0.0f, cOut = 0.0f;
-  float sIn = 0.0f, cIn = 0.0f;
   uint above = 0u;
   for (uint i = tid; i < n4; i += 1024) {
     const float4 v = x4[i];
@@ -135,11 +120,7 @@ kernel void sampling_extract_sample_row(device const float *logits [[buffer(0)]]
       if (surv) {
         ++above;
         const float w = precise::exp((z - zMax) * invT);
-        if (hasExcl && is_excluded(id, a)) {
-          neumaier_add(sIn, cIn, w);
-        } else {
-          neumaier_add(sOut, cOut, w);
-        }
+        neumaier_add(sOut, cOut, w);
       }
       if (doExtract && (z >= extCut || id == argmaxId)) {
         const uint slot = atomic_fetch_add_explicit(&tgCount, 1u, memory_order_relaxed);
@@ -152,36 +133,29 @@ kernel void sampling_extract_sample_row(device const float *logits [[buffer(0)]]
   }
 
   const float myOut = sOut + cOut;
-  const float myIn = sIn + cIn;
 
   const float sgOut = simd_sum(sOut);
   const float sgCOut = simd_sum(cOut);
-  const float sgIn = simd_sum(myIn);
   const uint sgAbove = simd_sum(above);
   if (sgl == 0) {
     tgSumOut[sgi] = sgOut;
     tgCompOut[sgi] = sgCOut;
-    tgSumIn[sgi] = sgIn;
     tgAbove[sgi] = sgAbove;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (tid == 0) {
     float totOut = 0.0f, compOut = 0.0f;
-    float totIn = 0.0f, compIn = 0.0f;
     uint totAbove = 0u;
     for (uint k = 0; k < 32; ++k) {
       neumaier_add(totOut, compOut, tgSumOut[k]);
       neumaier_add(totOut, compOut, tgCompOut[k]);
-      neumaier_add(totIn, compIn, tgSumIn[k]);
       totAbove += tgAbove[k];
     }
     const float finalOut = totOut + compOut;
-    const float finalIn = totIn + compIn;
     tgTotalOutArr[0] = finalOut;
     const uint cnt = atomic_load_explicit(&tgCount, memory_order_relaxed);
     out->zMax = zMax;
-    out->sumIn = finalIn;
     out->sumOut = finalOut;
     out->count = cnt;
     out->overflow = (doExtract && cnt > a.maxExtract) ? 1u : 0u;
@@ -194,7 +168,7 @@ kernel void sampling_extract_sample_row(device const float *logits [[buffer(0)]]
   const float totalOut = tgTotalOutArr[0];
   if (a.needSample == 0u || !(totalOut > 0.0f)) return;
 
-  // Pass 3: exact single-pass inverse-CDF sampling over non-excluded surviving tokens.
+  // Pass 3: exact single-pass inverse-CDF sampling over the surviving tokens.
   // Prefix sum over the 1024 thread sums.
   const float sgInc = simd_prefix_inclusive_sum(myOut);
   const float sgExc = sgInc - myOut;
@@ -236,7 +210,7 @@ kernel void sampling_extract_sample_row(device const float *logits [[buffer(0)]]
       const uint id = b + j;
       const float z = vals[j];
       const bool surv = (!hasMinCut) || (z >= minCut) || (id == argmaxId);
-      if (!surv || (hasExcl && is_excluded(id, a))) continue;
+      if (!surv) continue;
       lastId = id;
       const float w = precise::exp((z - zMax) * invT);
       neumaier_add(acc, accC, w);

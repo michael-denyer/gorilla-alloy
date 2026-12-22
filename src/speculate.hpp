@@ -101,7 +101,7 @@ public:
 
   // Decodes up to maxTokens after the prompt, calling emit for each token
   // (a stop token ends the output and is not emitted). When sampling.temperature > 0,
-  // uses exact tree rejection sampling preserving the target distribution.
+  // samples each token as plain decoding does: a seed gives the same text without speculation.
   // beforeChunk runs before each chunk of the prompt. It and emit may throw to stop
   // the generation; the engine and the draft then need reset().
   GenerationStats generate(const std::vector<uint32_t> &prompt, uint32_t maxTokens, const TreePolicy &policy,
