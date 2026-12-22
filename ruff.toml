@@ -1,0 +1,6 @@
+# Matches the width the tools already use, so formatting rewraps as little as possible.
+line-length = 120
+
+[lint]
+# SIM115: the tools are one-shot scripts, so exiting closes their files.
+ignore = ["SIM115"]
