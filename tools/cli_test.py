@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Checks how gorilla-alloy takes its arguments, without the model: python3 tools/cli_test.py [PROGRAM]"""
+
+import os
+import subprocess
+import sys
+
+PROGRAM = sys.argv[1] if len(sys.argv) > 1 else "build/gorilla-alloy"
+HOME = {"HOME": "/nowhere"}
+MODEL = "/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/"
+
+# arguments, environment, what the error must say
+CASES = [
+    ("bench --rounds", HOME, "missing value for --rounds"),
+    ("bench --rounds five", HOME, "--rounds: not a valid number: five"),
+    ("bench --rows -1", HOME, "--rows: not a valid number: -1"),
+    ("bench --four-bit-draft yes", HOME, "--four-bit-draft: not 0 or 1: yes"),
+    ("bench --temperature 0.7x", HOME, "--temperature: not a valid number: 0.7x"),
+    ("bench --speed 1", HOME, "unknown flag --speed"),
+    ("greedy hi 64k", HOME, "N: not a valid number: 64k"),
+    ("greedy Why is the sky blue", HOME, "unexpected argument the (put the prompt in quotes)"),
+    ("spec hi 64 7 15 2", HOME, "FOUR_BIT: not 0 or 1: 2"),
+    ("serve --port 80a80", HOME, "--port: not a valid number: 80a80"),
+    ("serve --port 0", HOME, "--port must be 1 to 65535"),
+    ("serve --port 65536", HOME, "--port: not a valid number: 65536"),
+    ("tokenize hi --max-context 32k", HOME, "--max-context: not a valid number: 32k"),
+    ("tokenize hi --max-context 0", HOME, "--max-context must be above 0"),
+    ("tokenize hi --model /nowhere/a.gguf", HOME, "cannot open /nowhere/a.gguf"),
+    ("tokenize hi", {}, "HOME is not set, so name the model files with --model and --draft"),
+    ("tokenize hi", HOME, f"cannot open /nowhere/.cache/huggingface/hub{MODEL}"),
+    ("tokenize hi", {**HOME, "HF_HOME": "/hf"}, f"cannot open /hf/hub{MODEL}"),
+    ("tokenize hi", {"HF_HOME": "/hf", "HF_HUB_CACHE": "/hub"}, f"cannot open /hub{MODEL}"),
+]
+
+
+def main() -> int:
+    failed = 0
+    for arguments, env, expected in CASES:
+        command = [os.path.abspath(PROGRAM), *arguments.split()]
+        try:
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5, check=False)
+            outcome = f"exit {result.returncode}: {result.stderr.strip()}"
+            ok = result.returncode == 1 and expected in result.stderr
+        except subprocess.TimeoutExpired:
+            outcome, ok = "still running after 5 s", False
+        failed += not ok
+        print(f"{'PASS' if ok else 'FAIL'} {' '.join(f'{k}={v}' for k, v in env.items())} {arguments}: {outcome}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

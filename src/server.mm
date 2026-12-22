@@ -1353,7 +1353,7 @@ int runServer(const ServerOptions &options) {
         st.ready.store(true, std::memory_order_release);
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "gorilla-alloy serve: ready in %.2f s (model=%s, max_context=%u, rows=%u, lookup_rows=%u, four_bit_draft=%d)\n",
-                     sec, st.modelId.c_str(), options.maxContext, options.policy.rows, options.policy.lookupRows,
+                     sec, st.modelId.c_str(), st.engine->maxContext(), options.policy.rows, options.policy.lookupRows,
                      options.fourBitDraft ? 1 : 0);
         std::fflush(stderr);
       } catch (const std::exception &e) {

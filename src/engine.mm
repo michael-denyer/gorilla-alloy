@@ -416,11 +416,10 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   const uint32_t ggufCtx = model_->hasMeta("qwen4exp.context_length")
                                ? uint32_t(model_->metaU("qwen4exp.context_length"))
                                : 1048576u;
-  uint32_t reqCtx = options_.maxContext ? options_.maxContext : kDefaultMaxContext;
-  if (const char *envCtx = std::getenv("Q4E_MAX_CONTEXT"); envCtx && envCtx[0]) {
-    const unsigned long parsed = std::strtoul(envCtx, nullptr, 10);
-    if (parsed > 0) reqCtx = uint32_t(parsed);
-  }
+  uint32_t reqCtx = options_.maxContext;
+  if (const char *envCtx = std::getenv("Q4E_MAX_CONTEXT"); envCtx && !reqCtx)
+    reqCtx = uint32_t(std::strtoul(envCtx, nullptr, 10));
+  if (!reqCtx) reqCtx = kDefaultMaxContext;
   if (reqCtx > ggufCtx)
     throw std::runtime_error("max-context " + std::to_string(reqCtx) + " exceeds model context_length " +
                              std::to_string(ggufCtx));

@@ -81,7 +81,7 @@ $(BUILD)/ane_test: tools/ane_test.mm src/ane.mm | $(BUILD)
 GROUPED_CHECKS := blk.0.ffn_gate_exps.weight blk.0.ffn_up_exps.weight blk.0.ffn_down_exps.weight \
                   blk.15.ffn_down_exps.weight blk.40.ffn_down_exps.weight
 
-test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy.metallib
+test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib
 	@printf 'Hello, world!\0<|im_start|>user\n2 + 2 = 4\n<|im_end|>\0日本語テスト 🚀' > $(BUILD)/tok_smoke.in
 	@printf '9419 11 1814 0\n248045 846 198 17 478 220 17 283 220 19 198 248046\n247359 181801 10838 248 222\n' > $(BUILD)/tok_smoke.exp
 	@(printf '\0'; printf 'banana%.0s' $$(seq 7000)) >> $(BUILD)/tok_smoke.in
@@ -90,6 +90,7 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequa
 	diff -u $(BUILD)/tok_smoke.exp $(BUILD)/tok_smoke.out
 	$(BUILD)/lookup_test
 	$(BUILD)/parser_test
+	python3 tools/cli_test.py $(BUILD)/gorilla-alloy
 	$(BUILD)/dequant_test $(GGUF)
 	$(BUILD)/matmul_test $(GGUF) $(BUILD)/gorilla-alloy.metallib
 	for t in $(GROUPED_CHECKS); do $(BUILD)/matmul_bench $(GGUF) $(BUILD)/gorilla-alloy.metallib grouped:$$t || exit 1; done

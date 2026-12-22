@@ -7,11 +7,11 @@
 namespace q4e {
 
 struct BenchOptions {
-  std::string prompts = "/tmp/glimmer-bench/bench/prompts.json"; // its "short" prompts
-  std::string out;                                                // JSON lines of each request, when set
+  std::string prompts = "tools/bench_prompts.json"; // its "short" prompts
+  std::string out;                                  // JSON lines of each request, when set
   uint32_t rounds = 5;
   uint32_t maxTokens = 512;
-  bool fourBitDraft = false; // DraftModel's IQ4_NL draft
+  bool fourBitDraft = true; // DraftModel's IQ4_NL draft
   TreePolicy policy;
   SamplingParams sampling;
 };

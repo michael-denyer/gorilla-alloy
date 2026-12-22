@@ -12,6 +12,7 @@
 #include "tokenizer.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <mach-o/dyld.h>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -33,15 +35,51 @@ using namespace q4e;
 namespace {
 
 const char *kDefaultGguf =
-    "/.cache/huggingface/hub/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/snapshots/"
+    "/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/snapshots/"
     "9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b/Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf";
 
-std::string defaultGguf() { return std::string(getenv("HOME")) + kDefaultGguf; }
-
-const char *kDefaultDraft = "/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/"
+const char *kDefaultDraft = "/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/"
                             "c5a9152602aa9af9165e518f1df3aa09688217fe/model.safetensors";
 
-std::string defaultDraft() { return std::string(getenv("HOME")) + kDefaultDraft; }
+// Flags of every command. Empty or 0: not given.
+std::string gModel, gDraft, gCacheDir;
+uint32_t gMaxContext = 0;
+bool gNoCache = false;
+
+// The Hugging Face cache, found as its own tools find it.
+std::string hubCache() {
+  const auto env = [](const char *name) {
+    const char *value = std::getenv(name);
+    return std::string(value ? value : "");
+  };
+  if (const std::string hub = env("HF_HUB_CACHE"); !hub.empty()) return hub;
+  if (const std::string hf = env("HF_HOME"); !hf.empty()) return hf + "/hub";
+  if (const std::string home = env("HOME"); !home.empty()) return home + "/.cache/huggingface/hub";
+  throw std::runtime_error("HOME is not set, so name the model files with --model and --draft");
+}
+
+std::string modelPath() { return gModel.empty() ? hubCache() + kDefaultGguf : gModel; }
+std::string draftPath() { return gDraft.empty() ? hubCache() + kDefaultDraft : gDraft; }
+
+// All of `text` as a number.
+template <class T> T number(const std::string &name, const std::string &text) {
+  T value{};
+  const char *end = text.data() + text.size();
+  const auto [stop, error] = std::from_chars(text.data(), end, value);
+  if (error != std::errc{} || stop != end) throw std::runtime_error(name + ": not a valid number: " + text);
+  return value;
+}
+
+bool zeroOrOne(const std::string &name, const std::string &text) {
+  if (text != "0" && text != "1") throw std::runtime_error(name + ": not 0 or 1: " + text);
+  return text == "1";
+}
+
+// The value of the flag at argv[i]. Moves i to it.
+std::string flagValue(int argc, char **argv, int &i) {
+  if (i + 1 >= argc) throw std::runtime_error(std::string("missing value for ") + argv[i]);
+  return argv[++i];
+}
 
 std::string metallibPath(const char *argv0) {
   if (const char *env = std::getenv("GORILLA_ALLOY_METALLIB"); env && env[0]) return env;
@@ -80,17 +118,19 @@ int usage() {
                "  gorilla-alloy spec TEXT [N] [ROWS] [LOOKUP_ROWS] [FOUR_BIT] [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
                "                             speculative decode on the GPU, a tree of ROWS draft rows\n"
                "                             (default 7; 0: the selector's chain of 7), up to LOOKUP_ROWS of them the\n"
-               "                             lookup chain's (default 15), with the 4-bit draft if FOUR_BIT is 1\n"
+               "                             lookup chain's (default 15), with the 4-bit draft unless FOUR_BIT is 0\n"
                "  gorilla-alloy bench [--rounds N] [--rows R] [--max-tokens M] [--prompts PATH] [--out JSONL]\n"
-               "            [--four-bit-draft 1] [--lookup-rows N] [--adaptive-rows 0|1] [--max-context N]\n"
+               "            [--four-bit-draft 0|1] [--lookup-rows N] [--adaptive-rows 0|1]\n"
                "            [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
-               "                             decode, prefill and TTFT over the bench's short prompts\n"
-               "  gorilla-alloy serve [--host 127.0.0.1] [--port 8123] [--model PATH] [--draft PATH]\n"
-               "            [--max-context N] [--rows R] [--lookup-rows N] [--four-bit-draft 1]\n"
-               "            [--cors-origin ORIGIN]\n"
+               "                             decode, prefill and TTFT over the short prompts in PATH\n"
+               "                             (default tools/bench_prompts.json)\n"
+               "  gorilla-alloy serve [--host 127.0.0.1] [--port 8123] [--rows R] [--lookup-rows N]\n"
+               "            [--four-bit-draft 0|1] [--cors-origin ORIGIN]\n"
                "                             OpenAI-compatible HTTP/1.1 server; web pages may use it only from\n"
                "                             ORIGIN, such as http://localhost:3000, or '*' for any\n"
-               "  Global flags (greedy, spec, bench, serve):\n"
+               "  Flags of every command:\n"
+               "    --model PATH             target GGUF, its first shard (default: in the Hugging Face cache)\n"
+               "    --draft PATH             draft safetensors file (default: in the Hugging Face cache)\n"
                "    --max-context N          KV/QSA context length (default 32768)\n"
                "    --cache-dir PATH         repack cache directory (default $HOME/.cache/gorilla-alloy; env GORILLA_ALLOY_CACHE_DIR)\n"
                "    --no-cache               disable persistent repack cache (env GORILLA_ALLOY_NO_CACHE=1)\n"
@@ -107,7 +147,7 @@ using Clock = std::chrono::steady_clock;
 double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
 int refGreedy(const std::string &text, int count) {
-  GgufModel model(defaultGguf());
+  GgufModel model(modelPath());
   Tokenizer tok(model);
   ref::Model ref(model);
   const auto prompt = chatTokens(tok, text);
@@ -132,10 +172,10 @@ int refGreedy(const std::string &text, int count) {
 // verify is the target stepping through the anchor and the drafts until one
 // differs from its own pick; nothing needs rolling back.
 int refSpec(const std::string &text, int count) {
-  GgufModel model(defaultGguf());
+  GgufModel model(modelPath());
   Tokenizer tok(model);
   ref::Model target(model);
-  Safetensors weights(defaultDraft());
+  Safetensors weights(draftPath());
   ref::Draft draft(weights, model);
   const auto prompt = chatTokens(tok, text);
   const auto argmax = [](const ref::Vec &l) { return uint32_t(std::max_element(l.begin(), l.end()) - l.begin()); };
@@ -182,7 +222,7 @@ int refSpec(const std::string &text, int count) {
 // floats (position i's captures come from stepping token i), then
 // [count - 1][40][8] expert ids ("Q4TE" files only).
 int refTargetDump(const std::string &text, int count, const char *path) {
-  GgufModel model(defaultGguf());
+  GgufModel model(modelPath());
   Tokenizer tok(model);
   ref::Model target(model);
   std::vector<uint32_t> seq = chatTokens(tok, text);
@@ -217,7 +257,7 @@ int refTargetDump(const std::string &text, int count, const char *path) {
 // --emit-trees), forks the reference at the anchor, steps every row from its
 // parent's state, and counts the distinct experts the rows route to per layer.
 int refTreeRoutes(const char *targetPath, const char *treesPath) {
-  GgufModel model(defaultGguf());
+  GgufModel model(modelPath());
   FILE *tf = std::fopen(targetPath, "rb");
   if (!tf) throw std::runtime_error(std::string("cannot open ") + targetPath);
   uint32_t th[3];
@@ -293,8 +333,8 @@ int refDraftDump(const char *targetPath, const char *path) {
   if (std::fread(seq.data(), 4, total, in) != total || std::fread(caps.data(), 4, caps.size(), in) != caps.size())
     throw std::runtime_error("short target dump");
   std::fclose(in);
-  GgufModel model(defaultGguf());
-  Safetensors weights(defaultDraft());
+  GgufModel model(modelPath());
+  Safetensors weights(draftPath());
   ref::Draft draft(weights, model);
   draft.narrow = true;
   FILE *f = std::fopen(path, "wb");
@@ -331,10 +371,10 @@ int refDraftDump(const char *targetPath, const char *path) {
 // anchor, the rank of the true next tokens among the draft's top 16, and the
 // selector's pick when given the true predecessor.
 int refDraftEval(const std::string &text, int count) {
-  GgufModel model(defaultGguf());
+  GgufModel model(modelPath());
   Tokenizer tok(model);
   ref::Model target(model);
-  Safetensors weights(defaultDraft());
+  Safetensors weights(draftPath());
   ref::Draft draft(weights, model);
   std::vector<uint32_t> seq = chatTokens(tok, text);
   const size_t promptLen = seq.size();
@@ -408,33 +448,33 @@ float lead(const Engine &engine, uint32_t row) {
   return best - second;
 }
 
-uint32_t gMaxContext = Engine::kDefaultMaxContext;
-bool gNoCache = false;
-std::string gCacheDir;
+// Reads the sampling flag at argv[i] with its value. False when another flag is there.
+bool samplingFlag(int argc, char **argv, int &i, SamplingParams &sp) {
+  const std::string flag = argv[i];
+  if (flag == "--temperature")
+    sp.temperature = number<float>(flag, flagValue(argc, argv, i));
+  else if (flag == "--top-k")
+    sp.topK = number<uint32_t>(flag, flagValue(argc, argv, i));
+  else if (flag == "--top-p")
+    sp.topP = number<float>(flag, flagValue(argc, argv, i));
+  else if (flag == "--min-p")
+    sp.minP = number<float>(flag, flagValue(argc, argv, i));
+  else if (flag == "--seed")
+    sp.seed = number<uint64_t>(flag, flagValue(argc, argv, i));
+  else
+    return false;
+  return true;
+}
 
-// Parses optional sampling flags starting at argv[at], returning the positional args found before/outside flags.
-std::vector<std::string> splitSamplingFlags(int argc, char **argv, int at, SamplingParams &sp) {
+// The arguments from argv[at] on that are not sampling flags, at most `most` of them.
+std::vector<std::string> splitSamplingFlags(int argc, char **argv, int at, size_t most, SamplingParams &sp) {
   std::vector<std::string> pos;
   for (int i = at; i < argc; ++i) {
+    if (samplingFlag(argc, argv, i, sp)) continue;
     const std::string arg = argv[i];
-    auto needVal = [&]() -> const char * {
-      if (i + 1 >= argc) throw std::runtime_error("missing value for " + arg);
-      return argv[++i];
-    };
-    if (arg == "--temperature")
-      sp.temperature = std::strtof(needVal(), nullptr);
-    else if (arg == "--top-k")
-      sp.topK = uint32_t(std::strtoul(needVal(), nullptr, 10));
-    else if (arg == "--top-p")
-      sp.topP = std::strtof(needVal(), nullptr);
-    else if (arg == "--min-p")
-      sp.minP = std::strtof(needVal(), nullptr);
-    else if (arg == "--seed")
-      sp.seed = std::strtoull(needVal(), nullptr, 10);
-    else if (arg.rfind("--", 0) == 0)
-      throw std::runtime_error("unknown flag " + arg);
-    else
-      pos.push_back(arg);
+    if (arg.rfind("--", 0) == 0) throw std::runtime_error("unknown flag " + arg);
+    if (pos.size() == most) throw std::runtime_error("unexpected argument " + arg + " (put the prompt in quotes)");
+    pos.push_back(arg);
   }
   sp.validate();
   return pos;
@@ -447,7 +487,7 @@ int greedy(const char *argv0, const std::string &text, int count, const Sampling
   eo.maxContext = gMaxContext;
   eo.useCache = !gNoCache;
   eo.cacheDir = gCacheDir;
-  Engine engine(defaultGguf(), metallibPath(argv0), eo);
+  Engine engine(modelPath(), metallibPath(argv0), eo);
   std::unique_ptr<Sampler> sampler;
   if (sampleMode) sampler = std::make_unique<Sampler>(engine.gpu());
   SamplingRng rng(sampling.seed);
@@ -495,18 +535,11 @@ int greedy(const char *argv0, const std::string &text, int count, const Sampling
   return 0;
 }
 
-// The default policy with the optional ROWS and LOOKUP_ROWS at argv[at] and argv[at + 1].
-TreePolicy policyArgs(int argc, char **argv, int at) {
+// The default policy with the optional ROWS and LOOKUP_ROWS at args[at] and args[at + 1].
+TreePolicy policyArgs(const std::vector<std::string> &args, size_t at) {
   TreePolicy p;
-  if (argc > at) p.rows = uint32_t(std::atoi(argv[at]));
-  if (argc > at + 1) p.lookupRows = uint32_t(std::atoi(argv[at + 1]));
-  return p;
-}
-
-TreePolicy policyVec(const std::vector<std::string> &pos, size_t at) {
-  TreePolicy p;
-  if (pos.size() > at) p.rows = uint32_t(std::atoi(pos[at].c_str()));
-  if (pos.size() > at + 1) p.lookupRows = uint32_t(std::atoi(pos[at + 1].c_str()));
+  if (args.size() > at) p.rows = number<uint32_t>("ROWS", args[at]);
+  if (args.size() > at + 1) p.lookupRows = number<uint32_t>("LOOKUP_ROWS", args[at + 1]);
   return p;
 }
 
@@ -516,8 +549,8 @@ int spec(const char *argv0, const std::string &text, int count, const TreePolicy
   eo.maxContext = gMaxContext;
   eo.useCache = !gNoCache;
   eo.cacheDir = gCacheDir;
-  Engine engine(defaultGguf(), metallibPath(argv0), eo);
-  Safetensors weights(defaultDraft());
+  Engine engine(modelPath(), metallibPath(argv0), eo);
+  Safetensors weights(draftPath());
   DraftModel draft(engine.gpu(), weights, engine.model(), fourBitDraft);
   Speculator speculator(engine, draft);
   Tokenizer tok(engine.model());
@@ -548,44 +581,36 @@ int spec(const char *argv0, const std::string &text, int count, const TreePolicy
 
 int bench(const char *argv0, int argc, char **argv) {
   BenchOptions o;
-  for (int i = 0; i + 1 < argc; i += 2) {
+  for (int i = 0; i < argc; ++i) {
+    if (samplingFlag(argc, argv, i, o.sampling)) continue;
     const std::string flag = argv[i];
+    const auto value = [&] { return flagValue(argc, argv, i); };
     if (flag == "--rounds")
-      o.rounds = uint32_t(std::atoi(argv[i + 1]));
+      o.rounds = number<uint32_t>(flag, value());
     else if (flag == "--rows")
-      o.policy.rows = uint32_t(std::atoi(argv[i + 1]));
+      o.policy.rows = number<uint32_t>(flag, value());
     else if (flag == "--max-tokens")
-      o.maxTokens = uint32_t(std::atoi(argv[i + 1]));
+      o.maxTokens = number<uint32_t>(flag, value());
     else if (flag == "--prompts")
-      o.prompts = argv[i + 1];
+      o.prompts = value();
     else if (flag == "--out")
-      o.out = argv[i + 1];
+      o.out = value();
     else if (flag == "--four-bit-draft")
-      o.fourBitDraft = std::atoi(argv[i + 1]) != 0;
+      o.fourBitDraft = zeroOrOne(flag, value());
     else if (flag == "--lookup-rows")
-      o.policy.lookupRows = uint32_t(std::atoi(argv[i + 1]));
+      o.policy.lookupRows = number<uint32_t>(flag, value());
     else if (flag == "--adaptive-rows")
-      o.policy.adaptive = std::atoi(argv[i + 1]) != 0;
+      o.policy.adaptive = zeroOrOne(flag, value());
     else if (flag == "--min-rows")
-      o.policy.minRows = uint32_t(std::atoi(argv[i + 1]));
+      o.policy.minRows = number<uint32_t>(flag, value());
     else if (flag == "--row-cost")
-      o.policy.rowCostRatio = std::strtof(argv[i + 1], nullptr);
+      o.policy.rowCostRatio = number<float>(flag, value());
     else if (flag == "--base-cost")
-      o.policy.baseCostRatio = std::strtof(argv[i + 1], nullptr);
+      o.policy.baseCostRatio = number<float>(flag, value());
     else if (flag == "--expert-cost")
-      o.policy.expertCostScale = std::strtof(argv[i + 1], nullptr);
+      o.policy.expertCostScale = number<float>(flag, value());
     else if (flag == "--online-cost")
-      o.policy.onlineCost = std::atoi(argv[i + 1]) != 0;
-    else if (flag == "--temperature")
-      o.sampling.temperature = std::strtof(argv[i + 1], nullptr);
-    else if (flag == "--top-k")
-      o.sampling.topK = uint32_t(std::strtoul(argv[i + 1], nullptr, 10));
-    else if (flag == "--top-p")
-      o.sampling.topP = std::strtof(argv[i + 1], nullptr);
-    else if (flag == "--min-p")
-      o.sampling.minP = std::strtof(argv[i + 1], nullptr);
-    else if (flag == "--seed")
-      o.sampling.seed = std::strtoull(argv[i + 1], nullptr, 10);
+      o.policy.onlineCost = zeroOrOne(flag, value());
     else
       throw std::runtime_error("bench: unknown flag " + flag);
   }
@@ -594,46 +619,36 @@ int bench(const char *argv0, int argc, char **argv) {
   eo.maxContext = gMaxContext;
   eo.useCache = !gNoCache;
   eo.cacheDir = gCacheDir;
-  Engine engine(defaultGguf(), metallibPath(argv0), eo);
-  Safetensors weights(defaultDraft());
+  Engine engine(modelPath(), metallibPath(argv0), eo);
+  Safetensors weights(draftPath());
   DraftModel draft(engine.gpu(), weights, engine.model(), o.fourBitDraft);
   return runBench(engine, draft, o);
 }
 
 int serve(const char *argv0, int argc, char **argv) {
   ServerOptions o;
-  o.modelPath = defaultGguf();
-  o.draftPath = defaultDraft();
+  o.modelPath = modelPath();
+  o.draftPath = draftPath();
   o.metallibPath = metallibPath(argv0);
   o.maxContext = gMaxContext;
   if (gNoCache) ::setenv("GORILLA_ALLOY_NO_CACHE", "1", 1);
   if (!gCacheDir.empty()) ::setenv("GORILLA_ALLOY_CACHE_DIR", gCacheDir.c_str(), 1);
   for (int i = 0; i < argc; ++i) {
     const std::string flag = argv[i];
-    auto needVal = [&]() -> const char * {
-      if (i + 1 >= argc) throw std::runtime_error("serve: missing value for " + flag);
-      return argv[++i];
-    };
+    const auto value = [&] { return flagValue(argc, argv, i); };
     if (flag == "--host")
-      o.host = needVal();
+      o.host = value();
     else if (flag == "--port") {
-      const long p = std::strtol(needVal(), nullptr, 10);
-      if (p <= 0 || p > 65535) throw std::runtime_error("serve: invalid --port");
-      o.port = uint16_t(p);
-    } else if (flag == "--model")
-      o.modelPath = needVal();
-    else if (flag == "--draft")
-      o.draftPath = needVal();
-    else if (flag == "--max-context")
-      o.maxContext = uint32_t(std::strtoul(needVal(), nullptr, 10));
-    else if (flag == "--rows")
-      o.policy.rows = uint32_t(std::strtoul(needVal(), nullptr, 10));
+      o.port = number<uint16_t>(flag, value());
+      if (!o.port) throw std::runtime_error("serve: --port must be 1 to 65535");
+    } else if (flag == "--rows")
+      o.policy.rows = number<uint32_t>(flag, value());
     else if (flag == "--lookup-rows")
-      o.policy.lookupRows = uint32_t(std::strtoul(needVal(), nullptr, 10));
+      o.policy.lookupRows = number<uint32_t>(flag, value());
     else if (flag == "--four-bit-draft")
-      o.fourBitDraft = std::atoi(needVal()) != 0;
+      o.fourBitDraft = zeroOrOne(flag, value());
     else if (flag == "--cors-origin")
-      o.corsOrigin = needVal();
+      o.corsOrigin = value();
     else
       throw std::runtime_error("serve: unknown flag " + flag);
   }
@@ -699,7 +714,7 @@ int replay(const char *targetPath, const char *latticePath, const TreePolicy &po
 }
 
 int tokenize(const std::string &text) {
-  GgufModel model(defaultGguf());
+  GgufModel model(modelPath());
   Tokenizer tok(model);
   const auto ids = tok.encode(text);
   for (size_t i = 0; i < ids.size(); ++i) std::printf(i ? " %u" : "%u", ids[i]);
@@ -737,72 +752,71 @@ int bandwidth(const char *argv0, double gib) {
   return 0;
 }
 
+// Takes the flags of every command out of the arguments.
+std::vector<char *> takeGlobalFlags(int argc, char **argv) {
+  std::vector<char *> rest;
+  for (int i = 0; i < argc; ++i) {
+    const std::string flag = argv[i];
+    const auto value = [&] { return flagValue(argc, argv, i); };
+    if (flag == "--model")
+      gModel = value();
+    else if (flag == "--draft")
+      gDraft = value();
+    else if (flag == "--max-context") {
+      gMaxContext = number<uint32_t>(flag, value());
+      if (!gMaxContext) throw std::runtime_error("--max-context must be above 0");
+    } else if (flag == "--cache-dir")
+      gCacheDir = value();
+    else if (flag == "--no-cache")
+      gNoCache = true;
+    else
+      rest.push_back(argv[i]);
+  }
+  return rest;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
-  // Strip global --max-context N, --cache-dir PATH, and --no-cache before command-specific positional parsing.
-  std::vector<char *> args;
-  args.reserve(argc);
-  for (int i = 0; i < argc; ++i) {
-    if (std::strcmp(argv[i], "--max-context") == 0) {
-      if (i + 1 >= argc) {
-        std::fprintf(stderr, "gorilla-alloy: missing value for --max-context\n");
-        return 2;
-      }
-      gMaxContext = uint32_t(std::strtoul(argv[++i], nullptr, 10));
-      continue;
-    }
-    if (std::strcmp(argv[i], "--cache-dir") == 0) {
-      if (i + 1 >= argc) {
-        std::fprintf(stderr, "gorilla-alloy: missing value for --cache-dir\n");
-        return 2;
-      }
-      gCacheDir = argv[++i];
-      continue;
-    }
-    if (std::strcmp(argv[i], "--no-cache") == 0) {
-      gNoCache = true;
-      continue;
-    }
-    args.push_back(argv[i]);
-  }
-  argc = int(args.size());
-  argv = args.data();
-  if (argc < 2) return usage();
-  const std::string cmd = argv[1];
-  if (cmd == "--version" || cmd == "-v" || cmd == "version") {
-    std::printf("gorilla-alloy %s\n", GORILLA_ALLOY_VERSION);
-    return 0;
-  }
-  if (cmd == "--help" || cmd == "-h" || cmd == "help") {
-    usage();
-    return 0;
-  }
   try {
+    std::vector<char *> args = takeGlobalFlags(argc, argv);
+    argc = int(args.size());
+    argv = args.data();
+    if (argc < 2) return usage();
+    const std::string cmd = argv[1];
+    if (cmd == "--version" || cmd == "-v" || cmd == "version") {
+      std::printf("gorilla-alloy %s\n", GORILLA_ALLOY_VERSION);
+      return 0;
+    }
+    if (cmd == "--help" || cmd == "-h" || cmd == "help") {
+      usage();
+      return 0;
+    }
     if (cmd == "tokenize" && argc >= 3) return tokenize(argv[2]);
-    if (cmd == "bandwidth") return bandwidth(argv[0], argc >= 3 ? std::atof(argv[2]) : 2.0);
+    if (cmd == "bandwidth") return bandwidth(argv[0], argc >= 3 ? number<double>("GiB", argv[2]) : 2.0);
+    const auto count = [&](int at, int otherwise) { return argc > at ? number<int>("N", argv[at]) : otherwise; };
     if (cmd == "greedy" && argc >= 3) {
       SamplingParams sp;
-      const auto pos = splitSamplingFlags(argc, argv, 3, sp);
-      return greedy(argv[0], argv[2], pos.empty() ? 64 : std::atoi(pos[0].c_str()), sp);
+      const auto pos = splitSamplingFlags(argc, argv, 3, 1, sp);
+      return greedy(argv[0], argv[2], pos.empty() ? 64 : number<uint32_t>("N", pos[0]), sp);
     }
     if (cmd == "spec" && argc >= 3) {
       SamplingParams sp;
-      const auto pos = splitSamplingFlags(argc, argv, 3, sp);
-      const int n = pos.empty() ? 128 : std::atoi(pos[0].c_str());
-      const TreePolicy pol = policyVec(pos, 1);
-      const bool fourBit = pos.size() > 3 && std::atoi(pos[3].c_str()) != 0;
+      const auto pos = splitSamplingFlags(argc, argv, 3, 4, sp);
+      const uint32_t n = pos.empty() ? 128 : number<uint32_t>("N", pos[0]);
+      const TreePolicy pol = policyArgs(pos, 1);
+      const bool fourBit = pos.size() > 3 ? zeroOrOne("FOUR_BIT", pos[3]) : true;
       return spec(argv[0], argv[2], n, pol, fourBit, sp);
     }
     if (cmd == "bench") return bench(argv[0], argc - 2, argv + 2);
     if (cmd == "serve") return serve(argv[0], argc - 2, argv + 2);
-    if (cmd == "replay" && argc >= 4) return replay(argv[2], argv[3], policyArgs(argc, argv, 4));
-    if (cmd == "ref-target-dump" && argc >= 5) return refTargetDump(argv[2], std::atoi(argv[3]), argv[4]);
+    if (cmd == "replay" && argc >= 4) return replay(argv[2], argv[3], policyArgs({argv + 4, argv + argc}, 0));
+    if (cmd == "ref-target-dump" && argc >= 5) return refTargetDump(argv[2], count(3, 0), argv[4]);
     if (cmd == "ref-draft-dump" && argc >= 4) return refDraftDump(argv[2], argv[3]);
     if (cmd == "ref-tree-routes" && argc >= 4) return refTreeRoutes(argv[2], argv[3]);
-    if (cmd == "ref-draft-eval" && argc >= 3) return refDraftEval(argv[2], argc >= 4 ? std::atoi(argv[3]) : 24);
-    if (cmd == "ref-spec" && argc >= 3) return refSpec(argv[2], argc >= 4 ? std::atoi(argv[3]) : 32);
-    if (cmd == "ref-greedy" && argc >= 3) return refGreedy(argv[2], argc >= 4 ? std::atoi(argv[3]) : 16);
+    if (cmd == "ref-draft-eval" && argc >= 3) return refDraftEval(argv[2], count(3, 24));
+    if (cmd == "ref-spec" && argc >= 3) return refSpec(argv[2], count(3, 32));
+    if (cmd == "ref-greedy" && argc >= 3) return refGreedy(argv[2], count(3, 16));
   } catch (const std::exception &e) {
     std::fprintf(stderr, "gorilla-alloy: %s\n", e.what());
     return 1;

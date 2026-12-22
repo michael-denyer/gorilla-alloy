@@ -1,0 +1,28 @@
+{
+  "short": [
+    {
+      "category": "prose",
+      "text": "Write a 300-word explanation, for a new engineer, of why a write-ahead log lets a database recover from a crash."
+    },
+    {
+      "category": "code",
+      "text": "Write a Python function that parses an ISO 8601 duration such as P3DT4H5M6S into total seconds. Include type hints, a docstring and five doctest examples. Reply with the code only."
+    },
+    {
+      "category": "json",
+      "text": "Return a JSON array of 12 objects, each a fictional bookstore order with the keys id (integer), customer (string), items (array of objects with title, quantity and unit_price), currency and status. Reply with the JSON only."
+    },
+    {
+      "category": "edit",
+      "text": "Rewrite this function so that it streams the file line by line instead of reading it whole, keeps its behaviour otherwise, and adds error handling for a missing file. Reply with the full new function only.\n\ndef count_levels(path):\n    data = open(path).read()\n    counts = {}\n    for line in data.split('\\n'):\n        if not line.strip():\n            continue\n        level = line.split(' ', 2)[1]\n        counts[level] = counts.get(level, 0) + 1\n    return dict(sorted(counts.items(), key=lambda kv: -kv[1]))"
+    },
+    {
+      "category": "math",
+      "text": "A tank holds 1,200 litres. Pipe A fills it in 40 minutes, pipe B in 60 minutes, and a drain empties it in 90 minutes. Starting empty with all three open, how long until it is full? Show each step, then give the answer in minutes and seconds."
+    },
+    {
+      "category": "sql",
+      "text": "Given tables customers(id, name, country), orders(id, customer_id, ordered_at, total) and order_items(order_id, product_id, quantity, price), write a PostgreSQL query that returns, for each country, the three customers with the highest total spend in 2025, with their rank and their share of the country's spend. Explain the query briefly after it."
+    }
+  ]
+}
