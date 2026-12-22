@@ -25,32 +25,32 @@ namespace {
 constexpr uint32_t H = 2048, W = 8192;
 bool failed = false;
 
-// Prints the worst difference and how many elements differ by more than one
-// bf16 step of their own magnitude (1/128 relative) plus half a bf16 step of
-// the vector's largest value: the size of 1-ulp flips upstream inside a block.
+// The largest relative L2 error ||gpu - ref|| / ||ref|| a row of this kind of
+// output may have: 16 to 22% above the worst a correct kernel reached over the
+// default steps, from the inputs of four prompts and of faults injected upstream.
+double l2Limit(const char *what) {
+  if (!std::strcmp(what, "attn:out")) return 0.019;
+  if (!std::strcmp(what, "gdn:out")) return 0.0095;
+  if (!std::strcmp(what, "moe:out")) return 0.0085;
+  if (!std::strcmp(what, "logits")) return 0.0012;
+  return 0.004;
+}
+
+// A row fails when its relative L2 error is over l2Limit(what), or when any
+// element differs by more than 2% of the row's largest value.
 void compare(const char *what, uint32_t row, const float *gpu, const float *ref, uint32_t n) {
-  double maxRef = 0, maxDiff = 0;
-  for (uint32_t i = 0; i < n; ++i) maxRef = std::fmax(maxRef, std::fabs(ref[i]));
-  uint32_t far = 0;
+  double maxRef = 0, maxDiff = 0, diff2 = 0, ref2 = 0;
   for (uint32_t i = 0; i < n; ++i) {
     const double d = std::fabs(double(gpu[i]) - ref[i]);
+    maxRef = std::fmax(maxRef, std::fabs(ref[i]));
     maxDiff = std::fmax(maxDiff, d);
-    if (d > std::fabs(ref[i]) / 128 + maxRef / 512 || !std::isfinite(gpu[i])) ++far;
+    diff2 += d * d, ref2 += double(ref[i]) * ref[i];
   }
-  const bool bad = far > n / 1000 || !(maxDiff <= 0.02 * maxRef + 1e-30);
+  const double l2 = std::sqrt(diff2 / std::fmax(ref2, 1e-60));
+  const bool bad = !(l2 <= l2Limit(what)) || !(maxDiff <= 0.02 * maxRef + 1e-30);
   failed = failed || bad;
-  if (bad && getenv("LAYER_CHECK_DETAIL")) {
-    uint32_t shown = 0;
-    for (uint32_t i = 0; i < n && shown < 6; ++i) {
-      const double d = std::fabs(double(gpu[i]) - ref[i]);
-      if (d > std::fabs(ref[i]) / 128 + maxRef / 512) {
-        std::printf("    [%u] gpu %.8g ref %.8g diff %.3g\n", i, gpu[i], ref[i], d);
-        ++shown;
-      }
-    }
-  }
-  std::printf("  row %u %-12s max|ref| %-10.4g max|diff| %-10.4g far %u/%u%s\n", row, what, maxRef, maxDiff, far, n,
-              bad ? "  MISMATCH" : "");
+  std::printf("  row %u %-12s max|ref| %-10.4g max|diff| %-10.4g max %.3f%% l2 %.3f%%%s\n", row, what, maxRef, maxDiff,
+              100 * maxDiff / std::fmax(maxRef, 1e-30), 100 * l2, bad ? "  MISMATCH" : "");
 }
 
 float *f(BufView v) { return reinterpret_cast<float *>(v.host); }
