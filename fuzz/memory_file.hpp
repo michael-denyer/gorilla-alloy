@@ -1,0 +1,83 @@
+// Serves a fuzz input to the parsers, which only read a file by path.
+//
+// The Makefile force-includes this header into every source of a fuzz target. Its macros replace the
+// five system calls the parsers make, which has two advantages over a temporary file:
+//  - The mapping is a heap block of exactly the input's size, so AddressSanitizer reports a read one
+//    byte past the end. A real mapping is zero-filled to the end of its page and hides that.
+//  - The mapping is freed after each input. A parser that throws in its constructor never unmaps or
+//    closes, so real files would use up the file descriptors within seconds.
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <memory>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace fuzz {
+
+// The file that every path opens while this object is alive.
+class MemoryFile {
+public:
+  MemoryFile(const uint8_t *data, size_t size) : data_(data), size_(size) { current = this; }
+  ~MemoryFile() {
+    // Without an open the parser no longer reads through this header, and the target tests nothing.
+    if (!opened_) std::abort();
+    current = nullptr;
+  }
+  MemoryFile(const MemoryFile &) = delete;
+  MemoryFile &operator=(const MemoryFile &) = delete;
+
+  int open() {
+    opened_ = true;
+    return 0;
+  }
+  int fstat(struct stat *st) const {
+    st->st_size = off_t(size_);
+    return 0;
+  }
+  void *mmap(size_t size) {
+    if (size == 0) return MAP_FAILED; // as the real mmap does for an empty file
+    mappings_.push_back(std::make_unique<uint8_t[]>(size));
+    std::memcpy(mappings_.back().get(), data_, size);
+    return mappings_.back().get();
+  }
+
+  static inline MemoryFile *current = nullptr;
+
+private:
+  const uint8_t *data_;
+  size_t size_;
+  bool opened_ = false;
+  std::vector<std::unique_ptr<uint8_t[]>> mappings_;
+};
+
+// Stands in for munmap and close: ~MemoryFile frees every mapping.
+template <typename... Args> void ignore(Args...) {}
+
+// Fails the run when a parser hands out a range that is not inside its file.
+inline void checkInside(const uint8_t *base, uint64_t size, const uint8_t *data, uint64_t bytes) {
+  const uint64_t offset = uint64_t(data - base);
+  if (offset > size || bytes > size - offset) std::abort();
+}
+
+// Bytes in a tensor of these dims, or UINT64_MAX when that does not fit. A parser that lets the
+// product wrap accepts dims far larger than the bytes it checked.
+inline uint64_t tensorBytes(uint64_t elementBytes, const std::vector<uint64_t> &dims) {
+  unsigned __int128 bytes = elementBytes;
+  for (uint64_t d : dims) bytes = std::min<unsigned __int128>(bytes * d, UINT64_MAX);
+  return uint64_t(bytes);
+}
+
+} // namespace fuzz
+
+#define open(...) fuzz::MemoryFile::current->open()
+#define fstat(fd, st) fuzz::MemoryFile::current->fstat(st)
+#define mmap(address, size, ...) fuzz::MemoryFile::current->mmap(size)
+#define munmap(...) fuzz::ignore(__VA_ARGS__)
+#define close(...) fuzz::ignore(__VA_ARGS__)

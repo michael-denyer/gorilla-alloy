@@ -127,3 +127,32 @@ dmg: all
 
 clean:
 	rm -rf $(BUILD) $(DIST)
+
+# Fuzz targets for the code that reads model files and prompts; see fuzz/README.md. Apple's clang
+# ships without libFuzzer, so on a Mac LIB_FUZZING_ENGINE names the runtime of another clang.
+LIB_FUZZING_ENGINE ?= -fsanitize=fuzzer
+FUZZ_SECONDS ?= 60
+FUZZ_DIR := $(BUILD)/fuzz
+FUZZ_TARGETS := fuzz_gguf fuzz_safetensors fuzz_tokenizer fuzz_vocabulary
+FUZZ_SRC := src/gguf.cpp src/safetensors.cpp src/tokenizer.cpp
+FUZZ_FLAGS := $(CXXFLAGS) -O1 -fno-omit-frame-pointer -include fuzz/memory_file.hpp \
+              -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all
+.PHONY: fuzz fuzz-seeds $(FUZZ_TARGETS)
+
+$(FUZZ_DIR)/%: fuzz/%.cpp $(wildcard fuzz/*.hpp) $(FUZZ_SRC) $(HOST_HEADERS) src/unicode_tables.inc
+	mkdir -p $(FUZZ_DIR)
+	$(CXX) $(FUZZ_FLAGS) -o $@ $< $(FUZZ_SRC) $(LIB_FUZZING_ENGINE)
+
+# Replays the valid seeds only, so it gives the same result on every run.
+fuzz-seeds: $(FUZZ_TARGETS:%=$(FUZZ_DIR)/%)
+	python3 fuzz/make_seeds.py $(FUZZ_DIR)/seeds
+	for t in $(FUZZ_TARGETS); do \
+		$(FUZZ_DIR)/$$t -runs=0 -artifact_prefix=$(FUZZ_DIR)/failed-$$t- $(FUZZ_DIR)/seeds/$$t || exit 1; \
+	done
+
+$(FUZZ_TARGETS): %: fuzz-seeds
+	mkdir -p $(FUZZ_DIR)/corpus/$@
+	$(FUZZ_DIR)/$@ -max_total_time=$(FUZZ_SECONDS) -timeout=10 -artifact_prefix=$(FUZZ_DIR)/failed-$@- \
+		$(FUZZ_DIR)/corpus/$@ $(FUZZ_DIR)/seeds/$@
+
+fuzz: $(FUZZ_TARGETS)
