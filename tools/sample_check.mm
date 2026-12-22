@@ -1,7 +1,6 @@
-// sample_check: verifies speculative tree sampling preserves the target
-// distribution, GPU sampler matches CPU FP64 reference, and --seed is deterministic.
+// sample_check: verifies that speculation gives the text plain decoding gives, that the
+// GPU sampler matches the CPU FP64 reference, and that --seed is deterministic.
 #include "../src/draft.hpp"
-#include "../src/encoder.hpp"
 #include "../src/engine.hpp"
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
@@ -9,7 +8,6 @@
 #include "../src/tokenizer.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -204,128 +202,10 @@ bool runSyntheticTests(Gpu &gpu, double bonferroniAlpha) {
   return ok;
 }
 
-// Memoized real-GPU node cache for a fixed prefix: computes exact target logits
-// (via Engine) and exact draft tree (via DraftModel) on the first visit to each
-// token path (y_1, ..., y_k), so drawing N >= 2000 4-token continuations runs in
-// seconds while using 100% real GPU model probabilities and real GPU draft trees.
-struct NodeData {
-  FilteredDistribution dist;
-  VerifyTree tree;
-};
-
-struct PrefixSampler {
-  Engine &engine;
-  DraftModel &draft;
-  const std::vector<uint32_t> &prompt;
-  const TreePolicy &policy;
-  const SamplingParams &sampling;
-  std::map<std::vector<uint32_t>, NodeData> cache;
-  uint32_t gpuEvals = 0;
-
-  // Evaluates the real target distribution and draft tree at prompt + cont.
-  const NodeData &getNode(const std::vector<uint32_t> &cont) {
-    auto it = cache.find(cont);
-    if (it != cache.end()) return it->second;
-
-    engine.reset();
-    draft.reset();
-    std::vector<uint32_t> full = prompt;
-    full.insert(full.end(), cont.begin(), cont.end());
-    for (size_t i = 0; i < full.size(); i += Engine::kMaxRows) {
-      const uint32_t rows = uint32_t(std::min<size_t>(Engine::kMaxRows, full.size() - i));
-      engine.begin(full.data() + i, rows);
-      Encoder enc(engine);
-      engine.embed(enc, rows);
-      for (uint32_t L = 0; L < Engine::kLayers; ++L) {
-        engine.layer(enc, L, rows);
-        if (L == 1) enc.flush();
-      }
-      engine.head(enc, rows);
-      draft.addContext(enc, engine.s.captures, rows);
-      enc.finish();
-      engine.accept(rows);
-    }
-    const uint32_t lastRow = uint32_t((full.size() - 1) % Engine::kMaxRows);
-    const float *logits = reinterpret_cast<const float *>(engine.s.logits.host) + size_t(lastRow) * Engine::kVocab;
-
-    NodeData nd;
-    nd.dist = buildFilteredDistributionCpu(logits, Engine::kVocab, sampling);
-
-    // Build real draft tree from anchor = full.back().
-    {
-      Encoder enc(engine.gpu());
-      draft.propose(enc, full.back());
-      enc.finish();
-    }
-    const DraftModel::Lattice lat = draft.lattice();
-    LookupIndex lookup;
-    lookup.append(full);
-    const LookupMatch match = (policy.lookupRows > 0 && policy.rows > 0)
-                                  ? lookup.proposals(std::min(policy.lookupRows, policy.rows))
-                                  : LookupMatch{};
-    LookupAcceptance acc;
-    nd.tree = buildVerify(lat, full.back(), match, acc, policy);
-    ++gpuEvals;
-    return cache.emplace(cont, std::move(nd)).first->second;
-  }
-
-  // Draws one 4-token plain continuation.
-  std::array<uint32_t, 4> drawPlain(SamplingRng &rng) {
-    std::array<uint32_t, 4> out{};
-    std::vector<uint32_t> cont;
-    cont.reserve(4);
-    for (int pos = 0; pos < 4; ++pos) {
-      const NodeData &nd = getNode(cont);
-      const uint32_t tok = sampleFromDistribution(nd.dist, rng);
-      out[pos] = tok;
-      cont.push_back(tok);
-    }
-    return out;
-  }
-
-  // Draws one 4-token continuation using the EXACT Speculator tree-walk algorithm.
-  std::array<uint32_t, 4> drawSpec(SamplingRng &rng) {
-    std::array<uint32_t, 4> out{};
-    std::vector<uint32_t> cont;
-    cont.reserve(4);
-    while (cont.size() < 4) {
-      const VerifyTree tree = getNode(cont).tree;
-      const uint32_t rows = uint32_t(tree.tokens.size());
-      // Walk tree from row 0 using real target distributions for each visited tree node.
-      uint32_t curRow = 0;
-      std::vector<uint32_t> nodeCont = cont;
-      while (cont.size() < 4) {
-        const NodeData &nd = getNode(nodeCont);
-        uint32_t childRows[16];
-        uint32_t childToks[16];
-        uint32_t childCount = 0;
-        for (uint32_t r = curRow + 1; r < rows && childCount < 16u; ++r) {
-          if (tree.parents[r] == int32_t(curRow)) {
-            childRows[childCount] = r;
-            childToks[childCount] = tree.tokens[r];
-            ++childCount;
-          }
-        }
-        uint32_t picked = 0;
-        const int accIdx = sampleTreeNodeFromDistribution(nd.dist, childToks, childCount, rng, &picked);
-        out[cont.size()] = picked;
-        cont.push_back(picked);
-        if (accIdx >= 0) {
-          curRow = childRows[accIdx];
-          nodeCont.push_back(picked);
-          continue;
-        }
-        break; // no child is that token: start next cycle from it
-      }
-    }
-    return out;
-  }
-};
-
 } // namespace
 
 int main(int argc, char **argv) {
-  uint32_t N = 2000;
+  uint32_t N = 4; // seeds for each prompt and sampling setting
   TreePolicy policy;
   policy.rows = 7;
   SamplingParams sp;
@@ -357,60 +237,28 @@ int main(int argc, char **argv) {
     DraftModel draft(engine.gpu(), weights, engine.model(), true);
     Tokenizer tok(engine.model());
 
-    // 12 tests (3 prefixes x 4 positions) + 9 synthetic tests => Bonferroni over 21.
-    const double alphaSynth = 0.001 / 9.0;
-    const double alphaModel = 0.001 / 12.0;
+    bool allOk = runSyntheticTests(engine.gpu(), 0.001 / 9.0); // Bonferroni over its 9 tests
 
-    bool allOk = runSyntheticTests(engine.gpu(), alphaSynth);
-
-    const std::vector<std::pair<const char *, std::string>> prefixes = {
-        {"prose", "Explain in one sentence why the sky appears blue during the day."},
+    const std::vector<std::pair<const char *, std::string>> prompts = {
+        {"prose", "Explain why the sky is blue."}, // under 33 tokens, so ingested without Prefill
         {"code", "Write a C function int gcd(int a, int b) that returns the greatest common divisor."},
         {"math", "Solve for x: 3x + 7 = 22. Answer concisely."},
     };
 
-    std::printf("\n=== Real-model tree spec vs plain chi-square (N=%u, T=%.2f, k=%u, p=%.2f, min_p=%.3f, rows=%u, "
-                "Bonferroni alpha=%.2e) ===\n",
-                N, sp.temperature, sp.topK, sp.topP, sp.minP, policy.rows, alphaModel);
-
-    for (size_t pIdx = 0; pIdx < prefixes.size(); ++pIdx) {
-      const auto prompt = chatTokens(tok, prefixes[pIdx].second);
-      PrefixSampler ps{engine, draft, prompt, policy, sp, {}, 0};
-      std::map<uint32_t, uint32_t> plainH[4], specH[4];
-      SamplingRng rPlain(SamplingRng::deriveSeed(sp.seed, pIdx, 1));
-      SamplingRng rSpec(SamplingRng::deriveSeed(sp.seed, pIdx, 2));
-      for (uint32_t i = 0; i < N; ++i) {
-        const auto a = ps.drawPlain(rPlain);
-        for (int pos = 0; pos < 4; ++pos) ++plainH[pos][a[pos]];
-      }
-      for (uint32_t i = 0; i < N; ++i) {
-        const auto b = ps.drawSpec(rSpec);
-        for (int pos = 0; pos < 4; ++pos) ++specH[pos][b[pos]];
-      }
-      std::printf("prefix %-5s (%u unique GPU nodes evaluated):\n", prefixes[pIdx].first, ps.gpuEvals);
-      for (int pos = 0; pos < 4; ++pos) {
-        const StatResult sr = compareHistograms(plainH[pos], specH[pos], N);
-        const bool pass = sr.pValue > alphaModel;
-        allOk &= pass;
-        std::printf("  pos %d: chi2=%7.2f df=%3d p=%.6f TV=%.4f buckets=%d  %s\n", pos + 1, sr.chi2, sr.df, sr.pValue,
-                    sr.tv, sr.buckets, pass ? "PASS" : "FAIL");
-      }
-    }
-
     // Seed determinism check on live uncached Speculator::generate.
     std::printf("\n=== Live uncached seed determinism check ===\n");
     Speculator speculator(engine, draft);
-    const auto detPrompt = chatTokens(tok, prefixes[1].second);
-    auto runLive = [&](SamplingParams ssp) {
+    auto runLive = [&](const std::vector<uint32_t> &prompt, const SamplingParams &ssp) {
       std::vector<uint32_t> ids;
-      speculator.generate(detPrompt, 32, policy, [&](uint32_t t) { ids.push_back(t); }, ssp);
+      speculator.generate(prompt, 32, policy, [&](uint32_t t) { ids.push_back(t); }, ssp);
       return ids;
     };
+    const auto detPrompt = chatTokens(tok, prompts[1].second);
     SamplingParams s1 = sp; s1.seed = 12345;
     SamplingParams s2 = sp; s2.seed = 99999;
-    const auto outA = runLive(s1);
-    const auto outB = runLive(s1);
-    const auto outC = runLive(s2);
+    const auto outA = runLive(detPrompt, s1);
+    const auto outB = runLive(detPrompt, s1);
+    const auto outC = runLive(detPrompt, s2);
     const bool detSame = (outA == outB) && !outA.empty();
     const bool detDiff = (outA != outC);
     allOk &= detSame && detDiff;
@@ -419,17 +267,17 @@ int main(int argc, char **argv) {
 
     // Plain decoding, one token a step, after the same prompt ingest path.
     Sampler plainSampler(engine.gpu());
-    auto runPlain = [&](const SamplingParams &ssp) {
+    auto runPlain = [&](const std::vector<uint32_t> &prompt, const SamplingParams &ssp) {
       engine.reset();
       SamplingRng rng(ssp.seed);
       uint32_t row = 0; // the logits row after the last token
-      if (detPrompt.size() >= 33 && Prefill::enabled(engine)) {
+      if (prompt.size() >= 33 && Prefill::enabled(engine)) {
         Prefill pf(engine);
-        pf.ingest(detPrompt.data(), uint32_t(detPrompt.size()));
+        pf.ingest(prompt.data(), uint32_t(prompt.size()));
       } else {
-        for (size_t i = 0; i < detPrompt.size(); i += Engine::kMaxRows) {
-          const uint32_t rows = uint32_t(std::min<size_t>(Engine::kMaxRows, detPrompt.size() - i));
-          engine.forward(detPrompt.data() + i, rows);
+        for (size_t i = 0; i < prompt.size(); i += Engine::kMaxRows) {
+          const uint32_t rows = uint32_t(std::min<size_t>(Engine::kMaxRows, prompt.size() - i));
+          engine.forward(prompt.data() + i, rows);
           engine.accept(rows);
           row = rows - 1;
         }
@@ -446,19 +294,26 @@ int main(int argc, char **argv) {
     };
 
     // Speculation must not change the text: greedy, and for each seed when sampling.
-    SamplingParams gsp;
-    gsp.temperature = 0.0f;
-    const auto plainGreedy = runPlain(gsp);
-    const bool gOk = (runLive(gsp) == plainGreedy);
-    allOk &= gOk;
-    std::printf("  T=0 spec == greedy : %s (%zu tokens)\n", gOk ? "PASS" : "FAIL", plainGreedy.size());
+    std::printf("\n=== Speculation vs plain decoding, token for token (rows=%u) ===\n", policy.rows);
     SamplingParams pure;
     pure.temperature = 1.0f;
-    for (SamplingParams ssp : {sp, pure}) {
-      uint32_t same = 0;
-      for (ssp.seed = 1; ssp.seed <= 4; ++ssp.seed) same += runLive(ssp) == runPlain(ssp);
-      allOk &= same == 4;
-      std::printf("  T=%.1f spec == plain: %s (%u of 4 seeds)\n", ssp.temperature, same == 4 ? "PASS" : "FAIL", same);
+    for (const auto &[name, text] : prompts) {
+      const auto prompt = chatTokens(tok, text);
+      for (SamplingParams ssp : {SamplingParams{}, sp, pure}) {
+        const uint32_t runs = ssp.isGreedy() ? 1 : N;
+        uint32_t same = 0;
+        size_t tokens = 0;
+        for (uint32_t i = 0; i < runs; ++i) {
+          ssp.seed = sp.seed + i;
+          const auto plain = runPlain(prompt, ssp);
+          same += runLive(prompt, ssp) == plain;
+          tokens += plain.size();
+        }
+        const bool pass = same == runs && tokens > 0;
+        allOk &= pass;
+        std::printf("  %-5s (%zu tokens) T=%.1f: %s (%u of %u runs, %zu tokens)\n", name, prompt.size(), ssp.temperature,
+                    pass ? "PASS" : "FAIL", same, runs, tokens);
+      }
     }
 
     std::printf("\nOVERALL: %s\n", allOk ? "PASS" : "FAIL");

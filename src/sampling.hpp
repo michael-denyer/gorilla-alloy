@@ -64,12 +64,6 @@ uint32_t sampleFromDistribution(const FilteredDistribution &dist, SamplingRng &r
 // Exact CPU sampling from raw logits (for tests and fallback).
 uint32_t sampleFromLogitsCpu(const float *logits, uint32_t vocab, const SamplingParams &params, SamplingRng &rng);
 
-// One node of a verify tree: draws the next token into *outToken as plain sampling
-// does, and returns the index of the child that is that token, or -1 if none is.
-// The draw never looks at the children, so the tree cannot change what a seed gives.
-int sampleTreeNodeFromDistribution(const FilteredDistribution &dist, const uint32_t *children, uint32_t childCount,
-                                   SamplingRng &rng, uint32_t *outToken);
-
 // GPU-accelerated sampler (with exact CPU fallback on candidate buffer overflow).
 // Used only when params.temperature > 0.
 class Sampler {
@@ -81,7 +75,9 @@ public:
   // Sample one token from logits[row][0..vocab-1].
   uint32_t sampleRow(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params, SamplingRng &rng);
 
-  // sampleTreeNodeFromDistribution() for the distribution of logits[row].
+  // One node of a verify tree: draws the next token into *outToken as sampleRow() does,
+  // and returns the index of the child that is that token, or -1 if none is. The draw
+  // never looks at the children, so the tree cannot change what a seed gives.
   int sampleTreeNode(BufView logits, uint32_t row, uint32_t vocab, const uint32_t *children, uint32_t childCount,
                      const SamplingParams &params, SamplingRng &rng, uint32_t *outToken);
 
