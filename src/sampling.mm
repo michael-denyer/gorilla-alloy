@@ -115,12 +115,6 @@ FilteredDistribution finalizeFromCandidates(std::vector<CandPair> &cands, uint32
   return out;
 }
 
-// The index of the child that is `token`, or -1.
-int childWith(uint32_t token, const uint32_t *children, uint32_t childCount) {
-  const uint32_t *end = children + childCount, *it = std::find(children, end, token);
-  return it == end ? -1 : int(it - children);
-}
-
 } // namespace
 
 void SamplingParams::validate() const {
@@ -197,12 +191,6 @@ uint32_t sampleFromDistribution(const FilteredDistribution &dist, SamplingRng &r
 
 uint32_t sampleFromLogitsCpu(const float *logits, uint32_t vocab, const SamplingParams &params, SamplingRng &rng) {
   return sampleFromDistribution(buildFilteredDistributionCpu(logits, vocab, params), rng);
-}
-
-int sampleTreeNodeFromDistribution(const FilteredDistribution &dist, const uint32_t *children, uint32_t childCount,
-                                   SamplingRng &rng, uint32_t *outToken) {
-  *outToken = sampleFromDistribution(dist, rng);
-  return childWith(*outToken, children, childCount);
 }
 
 Sampler::Sampler(Gpu &gpu) : gpu_(gpu) {
@@ -357,7 +345,8 @@ uint32_t Sampler::sampleRow(BufView logits, uint32_t row, uint32_t vocab, const 
 int Sampler::sampleTreeNode(BufView logits, uint32_t row, uint32_t vocab, const uint32_t *children, uint32_t childCount,
                             const SamplingParams &params, SamplingRng &rng, uint32_t *outToken) {
   *outToken = sampleRow(logits, row, vocab, params, rng);
-  return childWith(*outToken, children, childCount);
+  const uint32_t *end = children + childCount, *it = std::find(children, end, *outToken);
+  return it == end ? -1 : int(it - children);
 }
 
 TreeSampleResult Sampler::sampleTree(BufView logits, uint32_t vocab, const uint32_t *tokens, const int32_t *parents,

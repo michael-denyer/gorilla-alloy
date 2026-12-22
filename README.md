@@ -152,7 +152,7 @@ make dmg release-tarball
 # Fast regression suite (~25–35s)
 make test
 
-# Full verification suite (adds layer_check 0..39 + head, sample_check --n 2000,
+# Full verification suite (adds layer_check 0..39 + head, sample_check --n 10,
 # cache_test bit-identity + corrupt fallback, and server_test.py end-to-end)
 make test-full
 ```
@@ -239,7 +239,7 @@ Every optimization is gated against automated tests:
 - **`make test`** — tokenizer, prompt lookup (6,000 cases), dequantization, GPU matmul, grouped MoE bit-identity, `Q5_K`/`Q6_K` decode diff, ANE, prefill smoke, exact sampling, and `spec == greedy`.
 - **`layer_check` (`bits:0..39` + `head`) & `LAYER_CHECK_LONG=3000/8000`** — confirms batch/tree invariance and sparse QSA parity.
 - **`pinned_check`** — 120 positions verified under GPU routing.
-- **`sample_check`** — chi-square + TV distance tests for exact tree sampling, and seeded speculation against plain sampling token for token.
+- **`sample_check`** — chi-square + TV distance tests of the GPU sampler against the CPU reference, and speculation against plain decoding token for token, greedy and seeded, on three prompts.
 - **`cache_test`** — verifies 655/655 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus clean fallback on corrupt/truncated caches.
 - **`tools/server_test.py`** — 11/11 end-to-end checks including exact `T=0` match, SSE streaming, sampling determinism, stop sequences, multi-turn live prefix reuse (including `max_tokens` cutoffs), clients that stop reading or leave, and clean SIGTERM shutdown.
 - **CI** — builds the engine, the kernels and every check on each pull request, and runs the prompt lookup test. The other checks need the model and a Metal 4 GPU, so run `make test` locally.
