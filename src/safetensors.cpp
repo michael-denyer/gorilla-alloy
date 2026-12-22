@@ -1,5 +1,6 @@
 #include "safetensors.hpp"
 
+#include <charconv>
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
@@ -29,36 +30,48 @@ struct Json {
     expect('"');
     std::string s;
     while (p < end && *p != '"') {
-      if (*p == '\\') ++p;
+      if (*p == '\\' && ++p == end) break;
       s += *p++;
     }
-    ++p;
+    expect('"');
     return s;
   }
   uint64_t num() {
     ws();
     uint64_t v = 0;
-    while (p < end && *p >= '0' && *p <= '9') v = v * 10 + uint64_t(*p++ - '0');
+    const auto [next, error] = std::from_chars(p, end, v);
+    if (error != std::errc{}) throw std::runtime_error("safetensors header: expected a number");
+    p = next;
     return v;
   }
-  void skip() {
+  void skip(int depth = 0) {
+    if (depth > 64) throw std::runtime_error("safetensors header: nested too deeply");
     ws();
     if (peek('"')) { str(); return; }
     if (peek('{')) {
       expect('{');
-      while (!peek('}')) { str(); expect(':'); skip(); if (peek(',')) expect(','); }
+      while (!peek('}')) { str(); expect(':'); skip(depth + 1); if (peek(',')) expect(','); }
       expect('}');
       return;
     }
     if (peek('[')) {
       expect('[');
-      while (!peek(']')) { skip(); if (peek(',')) expect(','); }
+      while (!peek(']')) { skip(depth + 1); if (peek(',')) expect(','); }
       expect(']');
       return;
     }
+    const char *start = p;
     while (p < end && *p != ',' && *p != '}' && *p != ']') ++p;
+    if (p == start) throw std::runtime_error("safetensors header: expected a value");
   }
 };
+
+bool isBf16Size(const std::vector<uint64_t> &shape, uint64_t bytes) {
+  uint64_t want = 2;
+  for (uint64_t d : shape)
+    if (__builtin_mul_overflow(want, d, &want)) return false;
+  return want == bytes;
+}
 
 } // namespace
 
@@ -71,8 +84,9 @@ Safetensors::Safetensors(const std::string &path) {
   void *m = ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
   if (m == MAP_FAILED) throw std::runtime_error("cannot mmap " + path);
   base_ = static_cast<uint8_t *>(m);
-  uint64_t headerBytes;
-  std::memcpy(&headerBytes, base_, 8);
+  uint64_t headerBytes = 0;
+  if (size_ >= 8) std::memcpy(&headerBytes, base_, 8);
+  if (size_ < 8 || headerBytes > size_ - 8) throw std::runtime_error("safetensors header past end: " + path);
   const uint64_t dataStart = 8 + headerBytes;
   Json j{reinterpret_cast<const char *>(base_ + 8), reinterpret_cast<const char *>(base_ + dataStart)};
   j.expect('{');
@@ -102,7 +116,9 @@ Safetensors::Safetensors(const std::string &path) {
       j.expect('}');
       e.offset = dataStart + begin;
       e.bytes = end - begin;
-      if (e.offset + e.bytes > size_) throw std::runtime_error("safetensors tensor past end: " + name);
+      if (begin > end || end > size_ - dataStart) throw std::runtime_error("safetensors tensor past end: " + name);
+      if (e.dtype == "BF16" && !isBf16Size(e.shape, e.bytes))
+        throw std::runtime_error("safetensors tensor does not match its shape: " + name);
       e.data = base_ + e.offset;
       tensors_.emplace(name, std::move(e));
     }

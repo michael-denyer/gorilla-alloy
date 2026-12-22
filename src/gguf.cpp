@@ -1,5 +1,6 @@
 #include "gguf.hpp"
 
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -64,8 +65,9 @@ namespace {
 struct Reader {
   const uint8_t *p;
   const uint8_t *end;
+  uint64_t left() const { return uint64_t(end - p); }
   template <typename T> T get() {
-    if (p + sizeof(T) > end) throw std::runtime_error("gguf: truncated header");
+    if (sizeof(T) > left()) throw std::runtime_error("gguf: truncated header");
     T v;
     std::memcpy(&v, p, sizeof(T));
     p += sizeof(T);
@@ -73,7 +75,7 @@ struct Reader {
   }
   std::string str() {
     const uint64_t n = get<uint64_t>();
-    if (p + n > end) throw std::runtime_error("gguf: truncated string");
+    if (n > left()) throw std::runtime_error("gguf: truncated string");
     std::string s(reinterpret_cast<const char *>(p), n);
     p += n;
     return s;
@@ -105,6 +107,16 @@ int64_t readSigned(Reader &r, uint32_t t) {
 }
 double readFloat(Reader &r, uint32_t t) { return t == kF32 ? double(r.get<float>()) : r.get<double>(); }
 
+// The least that one array element takes in the file.
+uint64_t minBytes(uint32_t t) {
+  switch (t) {
+  case kU8: case kI8: case kBool: return 1;
+  case kU16: case kI16: return 2;
+  case kU32: case kI32: case kF32: return 4;
+  default: return 8;
+  }
+}
+
 MetaValue readValue(Reader &r, uint32_t t) {
   if (isUnsigned(t)) return readUnsigned(r, t);
   if (isSigned(t)) return readSigned(r, t);
@@ -114,6 +126,7 @@ MetaValue readValue(Reader &r, uint32_t t) {
   if (t != kArray) throw std::runtime_error("gguf: bad value type");
   const uint32_t et = r.get<uint32_t>();
   const uint64_t n = r.get<uint64_t>();
+  if (n > r.left() / minBytes(et)) throw std::runtime_error("gguf: truncated array");
   if (isUnsigned(et)) {
     std::vector<uint64_t> v(n);
     for (auto &x : v) x = readUnsigned(r, et);
@@ -199,11 +212,13 @@ void GgufModel::parse(uint32_t fileIndex) {
   }
   uint64_t alignment = 32;
   if (auto it = metadata.find("general.alignment"); it != metadata.end()) alignment = std::get<uint64_t>(it->second);
+  if (!std::has_single_bit(alignment)) throw std::runtime_error("gguf: alignment is not a power of two");
   std::vector<Tensor> pending;
   for (uint64_t i = 0; i < nTensors; ++i) {
     Tensor t;
     t.name = r.str();
     const uint32_t nd = r.get<uint32_t>();
+    if (nd < 1 || nd > 4) throw std::runtime_error("gguf: tensor needs 1 to 4 dimensions: " + t.name);
     for (uint32_t d = 0; d < nd; ++d) t.dims.push_back(r.get<uint64_t>());
     t.type = GgmlType(r.get<uint32_t>());
     t.offset = r.get<uint64_t>();
@@ -215,9 +230,11 @@ void GgufModel::parse(uint32_t fileIndex) {
   for (auto &t : pending) {
     const BlockShape s = blockShape(t.type);
     if (t.dims[0] % s.elements) throw std::runtime_error("row not a whole number of blocks: " + t.name);
-    t.bytes = t.elements() / s.elements * s.bytes;
-    t.offset += dataStart;
-    if (t.offset + t.bytes > f.size) throw std::runtime_error("tensor past end of file: " + t.name);
+    bool fits = !__builtin_mul_overflow(t.dims[0] / s.elements, s.bytes, &t.bytes);
+    for (size_t d = 1; d < t.dims.size(); ++d) fits &= !__builtin_mul_overflow(t.bytes, t.dims[d], &t.bytes);
+    fits &= !__builtin_add_overflow(t.offset, dataStart, &t.offset);
+    if (!fits || t.offset > f.size || t.bytes > f.size - t.offset)
+      throw std::runtime_error("tensor past end of file: " + t.name);
     t.data = f.base + t.offset;
     tensors.emplace(t.name, std::move(t));
   }

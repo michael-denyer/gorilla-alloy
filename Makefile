@@ -81,7 +81,7 @@ $(BUILD)/ane_test: tools/ane_test.mm src/ane.mm | $(BUILD)
 GROUPED_CHECKS := blk.0.ffn_gate_exps.weight blk.0.ffn_up_exps.weight blk.0.ffn_down_exps.weight \
                   blk.15.ffn_down_exps.weight blk.40.ffn_down_exps.weight
 
-test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy.metallib
+test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy.metallib
 	@printf 'Hello, world!\0<|im_start|>user\n2 + 2 = 4\n<|im_end|>\0日本語テスト 🚀' > $(BUILD)/tok_smoke.in
 	@printf '9419 11 1814 0\n248045 846 198 17 478 220 17 283 220 19 198 248046\n247359 181801 10838 248 222\n' > $(BUILD)/tok_smoke.exp
 	@(printf '\0'; printf 'banana%.0s' $$(seq 7000)) >> $(BUILD)/tok_smoke.in
@@ -89,6 +89,7 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/dequant_test $(BUILD)/matm
 	ulimit -t 5; $(BUILD)/tok_test $(GGUF) $(BUILD)/tok_smoke.in > $(BUILD)/tok_smoke.out
 	diff -u $(BUILD)/tok_smoke.exp $(BUILD)/tok_smoke.out
 	$(BUILD)/lookup_test
+	$(BUILD)/parser_test
 	$(BUILD)/dequant_test $(GGUF)
 	$(BUILD)/matmul_test $(GGUF) $(BUILD)/gorilla-alloy.metallib
 	for t in $(GROUPED_CHECKS); do $(BUILD)/matmul_bench $(GGUF) $(BUILD)/gorilla-alloy.metallib grouped:$$t || exit 1; done
@@ -106,6 +107,9 @@ test-full: all test $(BUILD)/layer_check $(BUILD)/cache_test
 
 $(BUILD)/lookup_test: tools/lookup_test.cpp src/lookup.cpp src/lookup.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ tools/lookup_test.cpp src/lookup.cpp
+
+$(BUILD)/parser_test: tools/parser_test.cpp src/gguf.cpp src/safetensors.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ $^
 
 SAMPLE_CHECK_SRC := tools/sample_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/prefill.mm
 $(BUILD)/sample_check: $(SAMPLE_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)

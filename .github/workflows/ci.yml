@@ -60,10 +60,12 @@ jobs:
           make -j"$(sysctl -n hw.ncpu)" all \
             build/ane_test build/cache_test build/dequant_test build/draft_check \
             build/greedy_trace build/layer_check build/lookup_test build/matmul_bench \
-            build/matmul_test build/pinned_check build/prefill_check build/sample_check \
-            build/step_profile build/tok_test
+            build/matmul_test build/parser_test build/pinned_check build/prefill_check \
+            build/sample_check build/step_profile build/tok_test
       - name: Test prompt lookup
         run: build/lookup_test
+      - name: Test that malformed model files are refused
+        run: build/parser_test
       - name: Test the DMG's installer
         run: python3 tools/install_test.py
       - name: Package the release tarball and run its binary
