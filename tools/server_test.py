@@ -21,6 +21,7 @@ Verifies:
      UTF-8 when the limit cuts a character.
  10. A client that stops reading its stream, or leaves, does not hold up the others.
  11. Clean SIGTERM shutdown (exit code 0).
+ 12. A GPU error, or a lack of threads, fails one request and not the server.
 
 Standard library only (Python 3.9+).
 """
@@ -34,6 +35,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -202,6 +204,89 @@ def check_abandoned_requests(host, port, base):
     return waits
 
 
+def wait_until_ready(proc, base, timeout):
+    """Wait for the model. Returns whether /health answered and /ready said 503 before it was there."""
+    saw_health_pre = False
+    saw_not_ready = False
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        if proc.poll() is not None:
+            raise RuntimeError(f"server exited early ({proc.returncode}):\n{proc.stderr.read()}")
+        try:
+            st_h, body_h = http_req(base, "GET", "/health", timeout=2.0)
+            assert st_h == 200 and body_h == {"status": "ok"}, f"/health bad: {st_h} {body_h}"
+            saw_health_pre = True
+            st_r, body_r = http_req(base, "GET", "/ready", timeout=2.0)
+            if st_r == 200:
+                assert body_r == {"ready": True}, f"/ready 200 bad: {body_r}"
+                return saw_health_pre, saw_not_ready
+            assert st_r == 503 and body_r == {"ready": False}, f"unexpected /ready: {st_r} {body_r}"
+            saw_not_ready = True
+        except OSError:
+            pass
+        time.sleep(0.1)
+    raise AssertionError(f"server not ready after {timeout}s")
+
+
+def check_gpu_failures(host, port, base, fault):
+    """A GPU error ends the request at hand with an error, and the next one is answered as usual."""
+    stream = start_chat(host, port, "Write a long essay about the ocean.", max_tokens=400, stream=True).getresponse()
+    for _ in range(20):
+        stream.readline()
+    with fault:
+        events = stream.read().decode("utf-8").strip().split("\n\n")
+    assert events[-1].startswith('data: {"error":'), f"the failed stream ended with {events[-1]!r}"
+
+    # A follow-up turn touches the GPU before it generates anything.
+    turns = [{"role": "user", "content": "Count from 1 to 30, separated by commas."}]
+    counted = content(chat(base, "", messages=turns, max_tokens=16))
+    turns += [{"role": "assistant", "content": counted}, {"role": "user", "content": "Which number comes next?"}]
+    with fault:
+        status, reply = http_req(base, "POST", "/v1/chat/completions", body={"messages": turns, "temperature": 0})
+    assert status == 500 and reply["error"]["message"], f"expected 500 on a GPU error, got {status} {reply}"
+    after_failure = content(chat(base, "", messages=turns, max_tokens=16))
+    chat(base, "Say hi.", max_tokens=1)
+    assert after_failure == content(chat(base, "", messages=turns, max_tokens=16)), f"wrong reply {after_failure!r}"
+
+
+def check_thread_shortage(base, fault):
+    """A connection that no thread can be made for is dropped, and the next one is served."""
+    with fault:
+        try:
+            raise AssertionError(f"answered without a thread: {http_req(base, 'GET', '/health')}")
+        except OSError:
+            pass
+    assert http_req(base, "GET", "/health")[0] == 200
+
+
+class Fault:
+    """Within `with`, what tools/fault_inject.mm makes fail."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        open(self.path, "w").close()
+
+    def __exit__(self, *_):
+        os.remove(self.path)
+
+
+def check_failures(cmd, host, port, base, ready_timeout):
+    with tempfile.TemporaryDirectory() as folder:
+        gpu, threads = os.path.join(folder, "gpu"), os.path.join(folder, "threads")
+        library = os.path.join(os.path.dirname(cmd[0]), "fault_inject.dylib")
+        env = {**os.environ, "DYLD_INSERT_LIBRARIES": library, "FAULT_GPU": gpu, "FAULT_THREADS": threads}
+        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            wait_until_ready(proc, base, ready_timeout)
+            check_gpu_failures(host, port, base, Fault(gpu))
+            check_thread_shortage(base, Fault(threads))
+        finally:
+            proc.kill()
+            proc.wait()
+
+
 def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, four_bit):
     cmd = [
         q4e_bin,
@@ -242,7 +327,7 @@ def main():
     prompt_text = "Write a Python function to compute the factorial of n iteratively."
     max_toks_match = 48
 
-    print("[1/11] Running gorilla-alloy spec reference for T=0 exact match...", flush=True)
+    print("[1/12] Running gorilla-alloy spec reference for T=0 exact match...", flush=True)
     spec_text, spec_ids = run_q4e_spec(
         q4e_bin, prompt_text, max_toks_match, args.rows, args.lookup_rows, args.four_bit_draft
     )
@@ -271,7 +356,7 @@ def main():
     if args.draft:
         cmd += ["--draft", args.draft]
 
-    print(f"[2/11] Starting server on {base}...", flush=True)
+    print(f"[2/12] Starting server on {base}...", flush=True)
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -281,41 +366,15 @@ def main():
     )
 
     try:
-        # Poll until socket accepts; verify /health=200 and /ready=503 -> 200.
         t0 = time.monotonic()
-        saw_health_pre = False
-        saw_not_ready = False
-        is_ready = False
-        while time.monotonic() - t0 < args.ready_timeout:
-            if proc.poll() is not None:
-                err = proc.stderr.read()
-                raise RuntimeError(f"server exited early ({proc.returncode}):\n{err}")
-            try:
-                st_h, body_h = http_req(base, "GET", "/health", timeout=2.0)
-                assert st_h == 200 and body_h == {"status": "ok"}, f"/health bad: {st_h} {body_h}"
-                saw_health_pre = True
-                st_r, body_r = http_req(base, "GET", "/ready", timeout=2.0)
-                if st_r == 503:
-                    assert body_r == {"ready": False}, f"/ready 503 bad: {body_r}"
-                    saw_not_ready = True
-                elif st_r == 200:
-                    assert body_r == {"ready": True}, f"/ready 200 bad: {body_r}"
-                    is_ready = True
-                    break
-                else:
-                    raise AssertionError(f"unexpected /ready status: {st_r} {body_r}")
-            except OSError:
-                pass
-            time.sleep(0.1)
-
-        assert is_ready, f"server not ready after {args.ready_timeout}s"
+        saw_health_pre, saw_not_ready = wait_until_ready(proc, base, args.ready_timeout)
         print(
             f"      Ready in {time.monotonic() - t0:.2f}s (health_ok={saw_health_pre}, saw_503_before_ready={saw_not_ready})",
             flush=True,
         )
 
         # 3. /v1/models and HTTP errors
-        print("[3/11] Testing /v1/models and HTTP error responses...", flush=True)
+        print("[3/12] Testing /v1/models and HTTP error responses...", flush=True)
         st, models = http_req(base, "GET", "/v1/models")
         assert st == 200, f"/v1/models failed: {st} {models}"
         assert models["object"] == "list" and len(models["data"]) == 1
@@ -348,7 +407,7 @@ def main():
         print(f"      model_id={model_id!r}, 404/400/413 checks passed", flush=True)
 
         # 4. Non-streaming T=0 exact match vs q4e spec
-        print("[4/11] Testing non-streaming T=0 exact match vs q4e spec...", flush=True)
+        print("[4/12] Testing non-streaming T=0 exact match vs q4e spec...", flush=True)
         st, resp = http_req(
             base,
             "POST",
@@ -391,7 +450,7 @@ def main():
         )
 
         # 5. Streaming SSE T=0 exact match
-        print("[5/11] Testing streaming SSE T=0 exact match...", flush=True)
+        print("[5/12] Testing streaming SSE T=0 exact match...", flush=True)
         chunks = http_sse(
             args.host,
             port,
@@ -415,7 +474,7 @@ def main():
         print(f"      EXACT MATCH ({len(chunks)} SSE chunks)", flush=True)
 
         # 6. temperature=0.7 + seed determinism
-        print("[6/11] Testing temperature=0.7 + seed determinism...", flush=True)
+        print("[6/12] Testing temperature=0.7 + seed determinism...", flush=True)
         sample_prompt = "Invent three unusual names for a lighthouse on a foggy coast."
         st1, r1 = http_req(
             base,
@@ -466,7 +525,7 @@ def main():
         print("      seed=42 identical across 2 runs, seed=99999 differs", flush=True)
 
         # 7. Stop sequences (non-streaming string + streaming array)
-        print("[7/11] Testing stop sequences (non-streaming and streaming)...", flush=True)
+        print("[7/12] Testing stop sequences (non-streaming and streaming)...", flush=True)
         count_prompt = "Count from 1 to 10 separated by commas, like: 1, 2, 3, ..."
         st_s, r_s = http_req(
             base,
@@ -507,7 +566,7 @@ def main():
         print(f"      stop='5' truncated cleanly to {text_s!r}", flush=True)
 
         # 8. max_tokens limit, multi-turn + chat_template_kwargs, and serialized concurrency
-        print("[8/11] Testing max_tokens, multi-turn, and concurrent request serialization...", flush=True)
+        print("[8/12] Testing max_tokens, multi-turn, and concurrent request serialization...", flush=True)
         st_m, r_m = http_req(
             base,
             "POST",
@@ -572,7 +631,7 @@ def main():
         )
 
         # 9. Multi-turn prefix reuse (cache_n > 0 and exact match vs cold)
-        print("[9/11] Testing multi-turn prefix reuse (live + prompt snapshot)...", flush=True)
+        print("[9/12] Testing multi-turn prefix reuse (live + prompt snapshot)...", flush=True)
         long_ctx = (
             "Project Alloy tracks thermal budgets across Apple Silicon GPU cores. "
             "Each scheduler tick measures DRAM bandwidth, shared L2 residency, and command queue latency. "
@@ -687,18 +746,23 @@ def main():
         )
 
         # 10. One client cannot hold up the others
-        print("[10/11] Testing clients that stop reading or leave...", flush=True)
+        print("[10/12] Testing clients that stop reading or leave...", flush=True)
         waited = check_stalled_reader(args.host, port, base)
         print(f"      stalled stream: next client answered in {waited:.2f}s, stream complete afterwards", flush=True)
         waits = check_abandoned_requests(args.host, port, base)
         print(f"      abandoned prompt: next client answered in {waits['prompt']}; reply: {waits['reply']}", flush=True)
 
         # 11. Clean SIGTERM shutdown
-        print("[11/11] Testing clean SIGTERM shutdown...", flush=True)
+        print("[11/12] Testing clean SIGTERM shutdown...", flush=True)
         proc.send_signal(signal.SIGTERM)
         rc = proc.wait(timeout=15.0)
         assert rc == 0, f"expected clean exit 0 on SIGTERM, got {rc}\nstderr:\n{proc.stderr.read()}"
         print("      Clean exit 0 on SIGTERM", flush=True)
+
+        # 12. Failures inside a request
+        print("[12/12] Testing GPU errors and a lack of threads...", flush=True)
+        check_failures(cmd, args.host, port, base, args.ready_timeout)
+        print("      only the request at hand failed", flush=True)
         print("ALL SERVER TESTS PASSED")
         return 0
     finally:

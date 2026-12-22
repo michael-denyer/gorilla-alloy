@@ -98,7 +98,7 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequa
 	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib docs/design.md --chunk 128 --max-tok 128
 	$(BUILD)/sample_check --n 2
 
-test-full: all test $(BUILD)/layer_check $(BUILD)/cache_test
+test-full: all test $(BUILD)/layer_check $(BUILD)/cache_test $(BUILD)/fault_inject.dylib
 	for l in $$(seq 0 39); do $(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib bits:$$l || exit 1; done
 	$(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib head
 	$(BUILD)/sample_check --n 10
@@ -114,6 +114,9 @@ $(BUILD)/parser_test: tools/parser_test.cpp src/gguf.cpp src/safetensors.cpp | $
 SAMPLE_CHECK_SRC := tools/sample_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/prefill.mm
 $(BUILD)/sample_check: $(SAMPLE_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(SAMPLE_CHECK_SRC)
+
+$(BUILD)/fault_inject.dylib: tools/fault_inject.mm | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) -framework Metal -framework Foundation -dynamiclib -o $@ $<
 
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/bin"

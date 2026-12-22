@@ -39,6 +39,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -483,10 +484,12 @@ void sendJson(int fd, int status, const std::string &body) {
   sendAll(fd, oss.str());
 }
 
+std::string errorBody(const std::string &type, const std::string &message) {
+  return "{\"error\":{\"message\":" + jsonEscape(message) + ",\"type\":" + jsonEscape(type) + "}}";
+}
+
 void sendError(int fd, int status, const std::string &type, const std::string &message) {
-  const std::string body =
-      "{\"error\":{\"message\":" + jsonEscape(message) + ",\"type\":" + jsonEscape(type) + "}}";
-  sendJson(fd, status, body);
+  sendJson(fd, status, errorBody(type, message));
 }
 
 std::string toLowerAscii(std::string s) {
@@ -1093,23 +1096,21 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
              std::memcmp(cached.data(), prompt.data(), cached.size() * sizeof(uint32_t)) == 0;
     };
     uint32_t reuseTokens = 0;
-    if (st.liveValid && st.engine->position() == st.draft->contextLength() &&
-        prefixMatches(st.engine->history(), promptIds)) {
-      st.engine->flushPending();
-      reuseTokens = st.engine->position();
-    } else if (st.promptSnap.valid() && prefixMatches(st.promptSnap.tokens, promptIds)) {
-      st.engine->restoreSnapshot(st.promptSnap);
-      st.draft->restoreSnapshot(st.draftPromptSnap);
-      reuseTokens = uint32_t(st.promptSnap.tokens.size());
-    } else {
-      st.promptSnap.clear();
-      st.liveValid = false;
-      reuseTokens = 0;
-    }
-
     GenerationStats stats;
     bool threwEarly = false;
     try {
+      if (st.liveValid && st.engine->position() == st.draft->contextLength() &&
+          prefixMatches(st.engine->history(), promptIds)) {
+        st.engine->flushPending();
+        reuseTokens = st.engine->position();
+      } else if (st.promptSnap.valid() && prefixMatches(st.promptSnap.tokens, promptIds)) {
+        st.engine->restoreSnapshot(st.promptSnap);
+        st.draft->restoreSnapshot(st.draftPromptSnap);
+        reuseTokens = uint32_t(st.promptSnap.tokens.size());
+      } else {
+        st.promptSnap.clear();
+        st.liveValid = false;
+      }
       stats = st.speculator->generate(
           promptIds, effectiveMax, st.opts.policy, emitToken, req.sampling, reuseTokens, [&]() {
             st.engine->saveSnapshot(st.promptSnap);
@@ -1131,7 +1132,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       st.promptSnap.clear();
       st.liveValid = false;
       lock.unlock();
-      if (req.stream) sendAll(fd, unsent);
+      if (req.stream) sendAll(fd, unsent + "data: " + errorBody("internal_error", e.what()) + "\n\n");
       else sendError(fd, 500, "internal_error", e.what());
       return;
     }
@@ -1213,7 +1214,6 @@ void handleClient(ServerState &st, int fd) {
   HttpError err{400, "invalid_request_error", "bad request"};
   if (!readHttpRequest(fd, req, err)) {
     sendError(fd, err.status, err.type, err.message);
-    ::close(fd);
     return;
   }
 
@@ -1227,7 +1227,6 @@ void handleClient(ServerState &st, int fd) {
         "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
         "Connection: close\r\n\r\n";
     sendAll(fd, cors);
-    ::close(fd);
     return;
   }
 
@@ -1237,7 +1236,6 @@ void handleClient(ServerState &st, int fd) {
     } else {
       sendJson(fd, 200, "{\"status\":\"ok\"}");
     }
-    ::close(fd);
     return;
   }
 
@@ -1249,7 +1247,6 @@ void handleClient(ServerState &st, int fd) {
     } else {
       sendJson(fd, 503, "{\"ready\":false}");
     }
-    ::close(fd);
     return;
   }
 
@@ -1265,7 +1262,6 @@ void handleClient(ServerState &st, int fd) {
           ",\"owned_by\":\"gorilla-alloy\"}]}";
       sendJson(fd, 200, body);
     }
-    ::close(fd);
     return;
   }
 
@@ -1275,12 +1271,10 @@ void handleClient(ServerState &st, int fd) {
     } else {
       handleChatCompletions(st, fd, req);
     }
-    ::close(fd);
     return;
   }
 
   sendError(fd, 404, "invalid_request_error", "not found: " + req.path);
-  ::close(fd);
 }
 
 int bindListenSocket(const std::string &host, uint16_t port) {
@@ -1391,11 +1385,23 @@ int runServer(const ServerOptions &options) {
       std::lock_guard<std::mutex> lock(st.connMutex);
       ++st.activeConns;
     }
-    std::thread([&st, clientFd]() {
-      handleClient(st, clientFd);
+    const auto finish = [&st, clientFd] {
+      ::close(clientFd);
       std::lock_guard<std::mutex> lock(st.connMutex);
       if (--st.activeConns == 0) st.connCv.notify_all();
-    }).detach();
+    };
+    try {
+      std::thread([&st, clientFd, finish] {
+        try {
+          handleClient(st, clientFd);
+        } catch (const std::exception &e) {
+          std::fprintf(stderr, "gorilla-alloy serve: a request failed: %s\n", e.what());
+        }
+        finish();
+      }).detach();
+    } catch (const std::system_error &) { // no thread to be had
+      finish();
+    }
   }
 
   ::close(listenFd);
