@@ -253,7 +253,7 @@ void testDenseM2dPack(std::mt19937_64 &rng) {
     if (!denseM2dSupported(ty, K, N)) fail("denseM2dSupported rejected valid shape");
     const DenseM2dLayout L = denseM2dLayout(ty);
     const BlockShape bs = blockShape(GgmlType(ty));
-    const uint64_t dataRow = (K / bs.elements) * bs.bytes;
+    const uint64_t dataRow = uint64_t(K / bs.elements) * bs.bytes;
     const uint64_t rowStride = dataRow + 13;
     std::vector<uint8_t> src(N * rowStride, 0xDD);
     for (uint32_t r = 0; r < N; ++r)
@@ -397,7 +397,7 @@ void testMoeNativePack(std::mt19937_64 &rng) {
     const uint32_t K = 512, N = 128, E = routed ? 3u : 1u;
     const uint32_t G = K / 32, U = K / 256, tilesPerExp = N / 64;
     const BlockShape bs = blockShape(ty);
-    const uint64_t rowBytes = (K / bs.elements) * bs.bytes;
+    const uint64_t rowBytes = uint64_t(K / bs.elements) * bs.bytes;
     const uint64_t expertBytes = rowBytes * N;
     std::vector<uint8_t> src(uint64_t(E) * expertBytes);
     fillRandomBytes(src, rng);
