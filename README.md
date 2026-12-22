@@ -256,7 +256,7 @@ The original GGUF weights (Ora 3.5 bpw) are never re-quantized on disk and are d
 
 Every optimization is gated against automated tests:
 
-- **`make test`** — tokenizer, prompt lookup (6,000 cases), malformed model files, the command line, the start-up check refusing a shader library built for macOS 26.0, dequantization, GPU matmul, grouped MoE bit-identity, `Q5_K`/`Q6_K` decode diff, ANE, chunked prefill, exact sampling, and `spec == greedy`.
+- **`make test`** — tokenizer, prompt lookup (6,000 cases), malformed model files, the command line, each start-up check refusing a shader library built for macOS 26.0, dequantization, GPU matmul, grouped MoE bit-identity, `Q5_K`/`Q6_K` decode diff, ANE, chunked prefill, exact sampling, and `spec == greedy`.
 - **`layer_check bits:0..39` & `LAYER_CHECK_LONG=3000/8000`** — confirms batch/tree invariance and sparse QSA parity.
 - **`layer_check 0..39` and `layer_check head`** — compares every block of a layer, and the head, with the CPU reference. A row fails when one element is off by more than 2% of the row's largest value, or when the row's relative L2 error is over the limit for its kind of block: 1.9% for attention, 0.95% for GDN, 0.85% for MoE, 0.12% for the head's logits and 0.4% for the rest. The limits are 16% to 22% above the worst that correct kernels reach. They hold for the default steps, not with `LAYER_CHECK_LONG`.
 - **`pinned_check`** — steps the whole model on the GPU and on the CPU reference, which takes the GPU's experts, through a text file or a target dump. It fails when a capture's relative L2 error is over 6.5%, when the logits' is over 4.5%, or when the top token differs. On the first 30 positions of `LICENSE`, which `make test-full` reads, a correct build reaches 5.2% and 3.8%.

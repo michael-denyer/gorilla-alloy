@@ -59,7 +59,8 @@ jobs:
         run: |
           make -j"$(sysctl -n hw.ncpu)" all \
             build/ane_test build/cache_test build/dequant_test build/draft_check \
-            build/fault_inject.dylib build/greedy_trace build/layer_check build/lookup_test build/matmul_bench \
+            build/fault_inject.dylib build/greedy_trace build/layer_check build/layout_test \
+            build/lookup_test build/matmul_bench \
             build/matmul_test build/parser_test build/pinned_check build/prefill_check \
             build/sample_check build/step_profile build/tok_test
       - name: Test prompt lookup

@@ -31,12 +31,13 @@ $(BUILD)/%.air: kernels/%.metal $(KERNEL_HEADERS) | $(BUILD)
 $(BUILD)/gorilla-alloy.metallib: $(AIR)
 	xcrun metallib $^ -o $@
 
-# The kernels of the decode check built for macOS 26.0, whose tensor layout they do not match.
+# The kernels of the start-up checks built for macOS 26.0, whose tensor layout they do not match.
 $(BUILD)/macos26/%.air: kernels/%.metal $(KERNEL_HEADERS)
 	mkdir -p $(BUILD)/macos26
 	MACOSX_DEPLOYMENT_TARGET=26.0 xcrun metal -std=metal4.0 -O2 -c $< -o $@
 
-$(BUILD)/macos26/gorilla-alloy.metallib: $(BUILD)/macos26/dense_m2d.air $(BUILD)/macos26/moe_m2d.air
+CHECKED_KERNELS := dense_m2d moe_m2d draft_m2d prefill_moe prefill_attn prefill_dense
+$(BUILD)/macos26/gorilla-alloy.metallib: $(CHECKED_KERNELS:%=$(BUILD)/macos26/%.air)
 	MACOSX_DEPLOYMENT_TARGET=26.0 xcrun metallib $^ -o $@
 
 $(BUILD)/gorilla-alloy: src/main.mm $(CPP_SRC) $(MM_SRC) $(HOST_HEADERS) | $(BUILD)
@@ -50,6 +51,10 @@ $(BUILD)/dequant_test: tools/dequant_test.cpp src/gguf.cpp src/dequant.cpp | $(B
 
 $(BUILD)/matmul_test: tools/matmul_test.mm src/gpu.mm src/gguf.cpp src/dequant.cpp | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $^
+
+LAYOUT_TEST_SRC := tools/layout_test.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm
+$(BUILD)/layout_test: $(LAYOUT_TEST_SRC) $(HOST_HEADERS) | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(LAYOUT_TEST_SRC)
 
 DRAFT_CHECK_SRC := tools/draft_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm
 $(BUILD)/draft_check: $(DRAFT_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
@@ -90,7 +95,7 @@ $(BUILD)/ane_test: tools/ane_test.mm src/ane.mm | $(BUILD)
 GROUPED_CHECKS := blk.0.ffn_gate_exps.weight blk.0.ffn_up_exps.weight blk.0.ffn_down_exps.weight \
                   blk.15.ffn_down_exps.weight blk.40.ffn_down_exps.weight
 
-test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
+test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/layout_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
 	@printf 'Hello, world!\0<|im_start|>user\n2 + 2 = 4\n<|im_end|>\0日本語テスト 🚀' > $(BUILD)/tok_smoke.in
 	@printf '9419 11 1814 0\n248045 846 198 17 478 220 17 283 220 19 198 248046\n247359 181801 10838 248 222\n' > $(BUILD)/tok_smoke.exp
 	@(printf '\0'; printf 'banana%.0s' $$(seq 7000)) >> $(BUILD)/tok_smoke.in
@@ -102,6 +107,7 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequa
 	python3 tools/cli_test.py $(BUILD)/gorilla-alloy
 	! GORILLA_ALLOY_METALLIB=$(BUILD)/macos26/gorilla-alloy.metallib $(BUILD)/gorilla-alloy --model $(GGUF) --no-cache greedy hi 1 2> $(BUILD)/macos26.err
 	grep 'wrong matrix products' $(BUILD)/macos26.err
+	$(BUILD)/layout_test $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
 	$(BUILD)/dequant_test $(GGUF)
 	$(BUILD)/matmul_test $(GGUF) $(BUILD)/gorilla-alloy.metallib
 	for t in $(GROUPED_CHECKS); do $(BUILD)/matmul_bench $(GGUF) $(BUILD)/gorilla-alloy.metallib grouped:$$t || exit 1; done
