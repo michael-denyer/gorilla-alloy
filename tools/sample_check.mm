@@ -264,6 +264,12 @@ int main(int argc, char **argv) {
     allOk &= detSame && detDiff;
     std::printf("  same seed identical: %s (%zu tokens)\n", detSame ? "PASS" : "FAIL", outA.size());
     std::printf("  diff seed distinct : %s\n", detDiff ? "PASS" : "FAIL");
+    // GPU memory is never given back, so what a request allocates is lost for good.
+    const uint64_t allocated = engine.gpu().allocatedBytes();
+    runLive(detPrompt, s1);
+    const uint64_t grown = engine.gpu().allocatedBytes() - allocated;
+    allOk &= grown == 0;
+    std::printf("  memory kept by the next request: %s (%llu bytes)\n", grown ? "FAIL" : "PASS", (unsigned long long)grown);
 
     // Plain decoding, one token a step, after the same prompt ingest path.
     Sampler plainSampler(engine.gpu());
