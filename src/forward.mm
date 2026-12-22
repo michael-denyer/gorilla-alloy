@@ -303,6 +303,7 @@ void Engine::reset() {
     [blit endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    throwIfFailed(cb);
   }
 }
 
@@ -400,6 +401,7 @@ void Engine::saveSnapshot(Snapshot &snap) {
     [blit endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    throwIfFailed(cb);
   }
   snap.tokens = history_;
   snap.parity = parity_;
@@ -427,6 +429,7 @@ void Engine::restoreSnapshot(const Snapshot &snap) {
     [blit endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    throwIfFailed(cb);
   }
   history_ = snap.tokens;
   pending_.clear();

@@ -22,8 +22,8 @@ Verifies:
      UTF-8 when the limit cuts a character, and reasoning apart from the answer.
  10. A client that stops reading its stream, or leaves, does not hold up the others.
  11. Clean SIGTERM shutdown (exit code 0).
- 12. A GPU error, or a lack of threads, fails one request and not the server, and a
-     second SIGTERM ends it in the middle of a reply.
+ 12. A GPU error at any point, or a lack of threads, fails one request and not the
+     server, and a second SIGTERM ends it in the middle of a reply.
 
 Standard library only (Python 3.9+).
 """
@@ -31,6 +31,7 @@ Standard library only (Python 3.9+).
 import argparse
 import concurrent.futures
 import http.client
+import itertools
 import json
 import os
 import signal
@@ -330,6 +331,35 @@ def check_gpu_failures(host, port, base, fault):
     assert after_failure == content(chat(base, "", messages=turns, max_tokens=16)), f"wrong reply {after_failure!r}"
 
 
+def check_each_gpu_command(base, path):
+    """Whichever single GPU command of two turns is lost, the client gets an error or the right text."""
+    messages = [
+        {"role": "user", "content": "Tell me a story about a lighthouse keeper who finds an old map in a bottle."}
+    ]
+    first = {"messages": messages, "max_tokens": 64, "stop": "."}
+    reply = chat(base, "", **first)
+    assert reply["choices"][0]["finish_reason"] == "stop", f"expected a stop: {reply}"
+    messages = [*messages, {"role": "assistant", "content": content(reply)}, {"role": "user", "content": "Go on."}]
+    second = {"messages": messages, "max_tokens": 8}
+    from_cache = chat(base, "", **second)
+    assert from_cache["timings"]["cache_n"] == reply["usage"]["prompt_tokens"], f"wrong cache use: {from_cache}"
+    chat(base, "Say hi.", max_tokens=1)  # drops the cache
+    whole = chat(base, "", **second)
+    # Rounding can give the second turn another text when its whole prompt is read at once.
+    right = {(r["usage"]["prompt_tokens"], r["timings"]["cache_n"]): content(r) for r in (reply, from_cache, whole)}
+
+    for command in itertools.count(1):
+        chat(base, "Say hi.", max_tokens=1)
+        with Fault(path, command) as fault:
+            for turn in (first, second):
+                status, reply = http_req(base, "POST", "/v1/chat/completions", body={"temperature": 0, **turn})
+                if status != 500:
+                    expected = right[reply["usage"]["prompt_tokens"], reply["timings"]["cache_n"]]
+                    assert content(reply) == expected, f"without GPU command {command}: {reply}"
+            if fault.commands_left():
+                return command - 1
+
+
 def check_thread_shortage(base, fault):
     """A connection that no thread can be made for is dropped, and the next one is served."""
     with fault:
@@ -352,13 +382,19 @@ def check_second_signal(proc, host, port):
 
 
 class Fault:
-    """Within `with`, what tools/fault_inject.mm makes fail."""
+    """Within `with`, tools/fault_inject.mm makes everything fail, or only the GPU command of that number."""
 
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, command=""):
+        self.path, self.command = path, command
 
     def __enter__(self):
-        open(self.path, "w").close()
+        with open(self.path, "w") as f:
+            f.write(str(self.command))
+        return self
+
+    def commands_left(self):
+        with open(self.path) as f:
+            return int(f.read())
 
     def __exit__(self, *_):
         os.remove(self.path)
@@ -378,8 +414,10 @@ def check_failures(cmd, host, port, base, ready_timeout):
             check_web_pages(base, None)  # started without --cors-origin
             chat(base, "word " * 2000, max_tokens=1)
             check_gpu_failures(host, port, base, Fault(gpu))
+            commands = check_each_gpu_command(base, gpu)
             check_thread_shortage(base, Fault(threads))
             check_second_signal(proc, host, port)
+            return commands
         finally:
             proc.kill()
             proc.wait()
@@ -870,7 +908,8 @@ def main():
 
         # 12. Failures inside a request
         print("[12/12] Testing GPU errors, a lack of threads and a second SIGTERM...", flush=True)
-        check_failures(cmd, args.host, port, base, args.ready_timeout)
+        commands = check_failures(cmd, args.host, port, base, args.ready_timeout)
+        print(f"      two turns gave an error or the right text without each of {commands} GPU commands", flush=True)
         print("      only the request at hand failed, and the second signal stopped the server at once", flush=True)
         print("ALL SERVER TESTS PASSED")
         return 0

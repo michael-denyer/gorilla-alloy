@@ -61,4 +61,7 @@ private:
   BufView partials_;
 };
 
+// Throws if the GPU reported an error for a command buffer that has completed.
+void throwIfFailed(id<MTLCommandBuffer> commands);
+
 } // namespace q4e

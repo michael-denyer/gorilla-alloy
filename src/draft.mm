@@ -712,6 +712,7 @@ void DraftModel::saveSnapshot(Snapshot &snap) const {
     [blit endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    throwIfFailed(cb);
   }
   snap.length = length_;
 }
@@ -740,6 +741,7 @@ void DraftModel::restoreSnapshot(const Snapshot &snap) {
     [blit endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    throwIfFailed(cb);
   }
   length_ = snap.length;
 }

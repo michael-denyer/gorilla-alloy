@@ -905,6 +905,8 @@ struct ServerState {
   int activeConns = 0;
 };
 
+// Waits for the draft-ahead commands that an abandoned reply leaves running. The next request resets or
+// restores the engine and the draft, so nothing else of the reply has to be undone.
 void drainGpuQueue(Engine &engine) {
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [engine.gpu().queue() commandBuffer];
@@ -1137,15 +1139,10 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
           stopIfClientGone);
     } catch (const StopEarly &) {
       threwEarly = true;
-      // Ensure any async draft-ahead command buffer finishes before resetting buffers.
       drainGpuQueue(*st.engine);
-      st.engine->reset();
-      st.draft->reset();
       st.liveValid = false; // promptSnap stays: nothing after it was saved changed what it relies on
     } catch (const std::exception &e) {
       drainGpuQueue(*st.engine);
-      st.engine->reset();
-      st.draft->reset();
       st.promptSnap.clear();
       st.liveValid = false;
       lock.unlock();
