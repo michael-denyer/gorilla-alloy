@@ -64,12 +64,9 @@ uint32_t sampleFromDistribution(const FilteredDistribution &dist, SamplingRng &r
 // Exact CPU sampling from raw logits (for tests and fallback).
 uint32_t sampleFromLogitsCpu(const float *logits, uint32_t vocab, const SamplingParams &params, SamplingRng &rng);
 
-// Exact deterministic-tree speculative step on a single precomputed distribution:
-// Given distinct child tokens C = {children[0..m-1]} at the current node,
-// accepts c_j with exact target probability p(c_j), or rejects all children and
-// returns a bonus token from the exact conditional p(. | V \ C).
-// Returns index in [0, m-1] if accepted (writing children[j] to *outToken),
-// or -1 if rejected (writing bonus token to *outToken).
+// One node of a verify tree: draws the next token into *outToken as plain sampling
+// does, and returns the index of the child that is that token, or -1 if none is.
+// The draw never looks at the children, so the tree cannot change what a seed gives.
 int sampleTreeNodeFromDistribution(const FilteredDistribution &dist, const uint32_t *children, uint32_t childCount,
                                    SamplingRng &rng, uint32_t *outToken);
 
@@ -84,20 +81,17 @@ public:
   // Sample one token from logits[row][0..vocab-1].
   uint32_t sampleRow(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params, SamplingRng &rng);
 
-  // Sample one node of a verify tree using GPU extract + exact double-precision acceptance.
-  // Returns accepted child index in [0, childCount-1], or -1 for rejection (bonus in *outToken).
+  // sampleTreeNodeFromDistribution() for the distribution of logits[row].
   int sampleTreeNode(BufView logits, uint32_t row, uint32_t vocab, const uint32_t *children, uint32_t childCount,
                      const SamplingParams &params, SamplingRng &rng, uint32_t *outToken);
 
-  // Full tree rejection sampling walk starting at row 0.
-  // Exact for any deterministic (or target-independent) verify tree with distinct children per parent.
+  // Walks a verify tree from row 0 for as long as it holds the sampled tokens.
   TreeSampleResult sampleTree(BufView logits, uint32_t vocab, const uint32_t *tokens, const int32_t *parents,
                               uint32_t rows, const SamplingParams &params, SamplingRng &rng);
 
 private:
   struct RowStats {
     float zMax;
-    float sumIn;
     float sumOut;
     uint32_t count;
     uint32_t overflow;
@@ -111,8 +105,7 @@ private:
   };
 
   void dispatchExtract(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
-                       float extractOffset, uint32_t maxExtract, const uint32_t *exclude, uint32_t excludeCount,
-                       float u, bool needSample);
+                       float extractOffset, uint32_t maxExtract, float u, bool needSample);
   bool tryBuildExactFromGpu(const RowStats &stats, const SamplingParams &params, FilteredDistribution &out) const;
 
   Gpu &gpu_;

@@ -1,4 +1,4 @@
-// sample_check: verifies speculative tree rejection sampling preserves the target
+// sample_check: verifies speculative tree sampling preserves the target
 // distribution, GPU sampler matches CPU FP64 reference, and --seed is deterministic.
 #include "../src/draft.hpp"
 #include "../src/encoder.hpp"
@@ -177,8 +177,8 @@ bool runSyntheticTests(Gpu &gpu, double bonferroniAlpha) {
     std::fflush(stdout);
   }
 
-  // Test multi-child tree rejection sampling (including partial coverage, duplicate defense,
-  // and full coverage where sumOut == 0) against plain sampling.
+  // Test tree sampling against plain sampling: children that cover part of the
+  // distribution, all of it, or repeat a token.
   const std::vector<std::tuple<const char *, SamplingParams, std::vector<uint32_t>>> treeCases = {
       {"tree(3) T=0.7 pure", {0.7f, 0, 1.0f, 0.0f, 11}, {10, 42, 1000}},
       {"tree(5) T=0.7 k=5 (full cover)", {0.7f, 5, 1.0f, 0.0f, 12}, {10, 42, 1000, 12345, 50000}},
@@ -315,7 +315,7 @@ struct PrefixSampler {
           nodeCont.push_back(picked);
           continue;
         }
-        break; // rejected: start next cycle from bonus token
+        break; // no child is that token: start next cycle from it
       }
     }
     return out;
@@ -417,33 +417,49 @@ int main(int argc, char **argv) {
     std::printf("  same seed identical: %s (%zu tokens)\n", detSame ? "PASS" : "FAIL", outA.size());
     std::printf("  diff seed distinct : %s\n", detDiff ? "PASS" : "FAIL");
 
-    // Greedy bit-exact check (T=0 spec == T=0 plain forward using the same prompt ingest path).
+    // Plain decoding, one token a step, after the same prompt ingest path.
+    Sampler plainSampler(engine.gpu());
+    auto runPlain = [&](const SamplingParams &ssp) {
+      engine.reset();
+      SamplingRng rng(ssp.seed);
+      uint32_t row = 0; // the logits row after the last token
+      if (detPrompt.size() >= 33 && Prefill::enabled(engine)) {
+        Prefill pf(engine);
+        pf.ingest(detPrompt.data(), uint32_t(detPrompt.size()));
+      } else {
+        for (size_t i = 0; i < detPrompt.size(); i += Engine::kMaxRows) {
+          const uint32_t rows = uint32_t(std::min<size_t>(Engine::kMaxRows, detPrompt.size() - i));
+          engine.forward(detPrompt.data() + i, rows);
+          engine.accept(rows);
+          row = rows - 1;
+        }
+      }
+      std::vector<uint32_t> ids;
+      while (true) {
+        const uint32_t nxt = plainSampler.sampleRow(engine.s.logits, row, Engine::kVocab, ssp, rng);
+        if (ids.size() == 32 || nxt == 248044 || nxt == 248046) return ids;
+        ids.push_back(nxt);
+        engine.forward(&nxt, 1);
+        engine.accept(1);
+        row = 0;
+      }
+    };
+
+    // Speculation must not change the text: greedy, and for each seed when sampling.
     SamplingParams gsp;
     gsp.temperature = 0.0f;
-    const auto specGreedy = runLive(gsp);
-    engine.reset();
-    std::vector<uint32_t> fwdOut;
-    uint32_t nxt = 0;
-    if (detPrompt.size() >= 33 && Prefill::enabled(engine)) {
-      Prefill pf(engine);
-      nxt = pf.ingest(detPrompt.data(), uint32_t(detPrompt.size()));
-    } else {
-      for (size_t i = 0; i < detPrompt.size(); i += Engine::kMaxRows) {
-        const uint32_t rows = uint32_t(std::min<size_t>(Engine::kMaxRows, detPrompt.size() - i));
-        fwdOut = engine.forward(detPrompt.data() + i, rows);
-        engine.accept(rows);
-      }
-      nxt = fwdOut.back();
-    }
-    std::vector<uint32_t> plainGreedy;
-    while (plainGreedy.size() < 32 && nxt != 248044 && nxt != 248046) {
-      plainGreedy.push_back(nxt);
-      nxt = engine.forward(&nxt, 1)[0];
-      engine.accept(1);
-    }
-    const bool gOk = (specGreedy == plainGreedy);
+    const auto plainGreedy = runPlain(gsp);
+    const bool gOk = (runLive(gsp) == plainGreedy);
     allOk &= gOk;
     std::printf("  T=0 spec == greedy : %s (%zu tokens)\n", gOk ? "PASS" : "FAIL", plainGreedy.size());
+    SamplingParams pure;
+    pure.temperature = 1.0f;
+    for (SamplingParams ssp : {sp, pure}) {
+      uint32_t same = 0;
+      for (ssp.seed = 1; ssp.seed <= 4; ++ssp.seed) same += runLive(ssp) == runPlain(ssp);
+      allOk &= same == 4;
+      std::printf("  T=%.1f spec == plain: %s (%u of 4 seeds)\n", ssp.temperature, same == 4 ? "PASS" : "FAIL", same);
+    }
 
     std::printf("\nOVERALL: %s\n", allOk ? "PASS" : "FAIL");
     return allOk ? 0 : 1;
