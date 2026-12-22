@@ -2,12 +2,7 @@
   <img src="assets/logo.png" width="560" alt="gorilla-alloy — bare-metal Metal 4 inference for Apple Silicon">
 </p>
 
-<p align="center">
-  <a href="https://github.com/michael-denyer/gorilla-alloy"><img src="https://img.shields.io/badge/GitHub-gorilla--alloy-0F172A?logo=github&logoColor=white" alt=""></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-16A34A" alt=""></a>
-  <img src="https://img.shields.io/badge/Apple_Silicon-Metal_4-C26B32?logo=apple&logoColor=white" alt="">
-  <img src="https://img.shields.io/badge/C%2B%2B20_%2F_Obj--C%2B%2B-0_runtime_deps-0F766E" alt="">
-</p>
+<p align="center"><a href="https://github.com/michael-denyer/gorilla-alloy/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0-C2591A" alt=""></a>&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0F766E" alt=""></a>&nbsp;<img src="https://img.shields.io/badge/Apple_Silicon-Metal_4-1C1917?logo=apple&logoColor=white" alt="">&nbsp;<img src="https://img.shields.io/badge/C%2B%2B20_%2F_Obj--C%2B%2B-0_runtime_deps-475569" alt=""></p>
 
 <p align="center">
   <a href="#what-is-gorilla-alloy"><strong>What it is</strong></a> &nbsp;·&nbsp;
