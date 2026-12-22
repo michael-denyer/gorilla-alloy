@@ -466,13 +466,38 @@ bool sendAll(int fd, const char *data, size_t len) {
 
 bool sendAll(int fd, const std::string &s) { return sendAll(fd, s.data(), s.size()); }
 
-// Sends what the socket takes now and leaves the rest in `unsent`. False once the client is
-// gone, or so far behind that the rest passes kMaxBodyBytes.
-bool sendReady(int fd, std::string &unsent) {
-  const ssize_t n = ::send(fd, unsent.data(), unsent.size(), 0);
-  if (n > 0) unsent.erase(0, size_t(n));
-  return (n >= 0 || errno == EAGAIN || errno == EINTR) && unsent.size() <= kMaxBodyBytes;
-}
+// Buffered stream output with a read offset, so a slow client does not cause O(N^2) shifts.
+struct SendQueue {
+  std::string buf;
+  size_t off = 0;
+
+  void append(const std::string &s) { buf += s; }
+  const char *data() const { return buf.data() + off; }
+  size_t size() const { return buf.size() - off; }
+
+  // Sends what the socket takes now and leaves the rest buffered. False once the client is
+  // gone, or so far behind that the rest passes kMaxBodyBytes.
+  bool sendReady(int fd) {
+    if (off < buf.size()) {
+      const ssize_t n = ::send(fd, data(), size(), 0);
+      if (n > 0) {
+        off += size_t(n);
+        if (off == buf.size()) {
+          buf.clear();
+          off = 0;
+        } else if (off >= buf.size() / 2) {
+          buf.erase(0, off);
+          off = 0;
+        }
+      } else if (n < 0 && errno != EAGAIN && errno != EINTR) {
+        return false;
+      }
+    }
+    return size() <= kMaxBodyBytes;
+  }
+
+  bool flush(int fd) const { return sendAll(fd, data(), size()); }
+};
 
 // Whether the client has closed the connection. One that only ends its sending side, as `nc`
 // does after piped input, looks the same.
@@ -1035,7 +1060,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
 
     std::string pending;
     std::string fullReasoning, fullContent;
-    std::string unsent;
+    SendQueue unsent;
     uint32_t emittedTokens = 0;
     bool stoppedByUserStop = false;
     bool clientDisconnected = false;
@@ -1049,13 +1074,13 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
         (thinking ? fullReasoning : fullContent) += text;
         return true;
       }
-      unsent +=
+      unsent.append(
           "data: {\"id\":" + jsonEscape(reqId) +
           ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
           ",\"model\":" + jsonEscape(req.model) +
           ",\"choices\":[{\"index\":0,\"delta\":{" + (thinking ? "\"reasoning_content\":" : "\"content\":") +
-          jsonEscape(text) + "},\"finish_reason\":null}]}\n\n";
-      return sendReady(fd, unsent);
+          jsonEscape(text) + "},\"finish_reason\":null}]}\n\n");
+      return unsent.sendReady(fd);
     };
 
     auto stopIfClientGone = [&] {
@@ -1132,8 +1157,12 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       st.promptSnap.clear();
       st.liveValid = false;
       lock.unlock();
-      if (req.stream) sendAll(fd, unsent + "data: " + errorBody("internal_error", e.what()) + "\n\n");
-      else sendError(fd, 500, "internal_error", e.what());
+      if (req.stream) {
+        unsent.append("data: " + errorBody("internal_error", e.what()) + "\n\n");
+        unsent.flush(fd);
+      } else {
+        sendError(fd, 500, "internal_error", e.what());
+      }
       return;
     }
 
@@ -1174,13 +1203,13 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
                                                        ttftSec, decodeSec, cycles, drafted, accepted);
 
     if (req.stream) {
-      const std::string finalChunk =
+      unsent.append(
           "data: {\"id\":" + jsonEscape(reqId) +
           ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
           ",\"model\":" + jsonEscape(req.model) +
           ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + jsonEscape(finishReason) + "}]," +
-          statsJson + "}\n\n" + "data: [DONE]\n\n";
-      sendAll(fd, unsent + finalChunk);
+          statsJson + "}\n\n" + "data: [DONE]\n\n");
+      unsent.flush(fd);
       return;
     }
 
@@ -1202,17 +1231,19 @@ void handleClient(ServerState &st, int fd) {
   tv.tv_sec = kIoTimeoutSec;
   tv.tv_usec = 0;
   ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
   int one = 1;
   ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 
   HttpRequest req;
   HttpError err{400, "invalid_request_error", "bad request"};
   if (!readHttpRequest(fd, req, err)) {
+    if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     sendError(fd, err.status, err.type, err.message);
     return;
   }
 
-  ::fcntl(fd, F_SETFL, O_NONBLOCK); // for sendReady()
+  if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK); // for sendReady()
 
   // Browsers name the web page that sends a request. Any page can reach this port, so only the
   // one the user allowed is served.

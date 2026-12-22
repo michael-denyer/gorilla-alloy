@@ -62,7 +62,7 @@ template <typename... Args> void ignore(Args...) {}
 
 // Fails the run when a parser hands out a range that is not inside its file.
 inline void checkInside(const uint8_t *base, uint64_t size, const uint8_t *data, uint64_t bytes) {
-  const uint64_t offset = uint64_t(data - base);
+  const uint64_t offset = uint64_t(reinterpret_cast<uintptr_t>(data) - reinterpret_cast<uintptr_t>(base));
   if (offset > size || bytes > size - offset) std::abort();
 }
 

@@ -166,14 +166,17 @@ $(FUZZ_DIR)/%: fuzz/%.cpp $(wildcard fuzz/*.hpp) $(FUZZ_SRC) $(HOST_HEADERS) src
 	mkdir -p $(FUZZ_DIR)
 	$(CXX) $(FUZZ_FLAGS) -o $@ $< $(FUZZ_SRC) $(LIB_FUZZING_ENGINE)
 
+$(FUZZ_DIR)/seeds: fuzz/make_seeds.py
+	python3 fuzz/make_seeds.py $@
+	touch $@
+
 # Replays the valid seeds only, so it gives the same result on every run.
-fuzz-seeds: $(FUZZ_TARGETS:%=$(FUZZ_DIR)/%)
-	python3 fuzz/make_seeds.py $(FUZZ_DIR)/seeds
+fuzz-seeds: $(FUZZ_TARGETS:%=$(FUZZ_DIR)/%) $(FUZZ_DIR)/seeds
 	for t in $(FUZZ_TARGETS); do \
 		$(FUZZ_DIR)/$$t -runs=0 -artifact_prefix=$(FUZZ_DIR)/failed-$$t- $(FUZZ_DIR)/seeds/$$t || exit 1; \
 	done
 
-$(FUZZ_TARGETS): %: fuzz-seeds
+$(FUZZ_TARGETS): %: $(FUZZ_DIR)/% $(FUZZ_DIR)/seeds
 	mkdir -p $(FUZZ_DIR)/corpus/$@
 	$(FUZZ_DIR)/$@ -max_total_time=$(FUZZ_SECONDS) -timeout=10 -artifact_prefix=$(FUZZ_DIR)/failed-$@- \
 		$(FUZZ_DIR)/corpus/$@ $(FUZZ_DIR)/seeds/$@
