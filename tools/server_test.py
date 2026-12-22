@@ -360,7 +360,9 @@ def check_failures(cmd, host, port, base, ready_timeout):
         library = os.path.join(os.path.dirname(cmd[0]), "fault_inject.dylib")
         env = {**os.environ, "DYLD_INSERT_LIBRARIES": library, "FAULT_GPU": gpu, "FAULT_THREADS": threads}
         env["Q4E_MAX_CONTEXT"] = "1024"  # must give way to the --max-context in cmd
-        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(
+            cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
         try:
             wait_until_ready(proc, base, ready_timeout)
             check_web_pages(base, None)  # started without --cors-origin
