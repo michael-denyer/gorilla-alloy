@@ -162,7 +162,8 @@ make dmg release-tarball
 # Fast regression suite (~25–35s)
 make test
 
-# Full verification suite (adds layer_check 0..39 + head, sample_check --n 10,
+# Full verification suite (adds layer_check bits:0..39, 0..39 and head, pinned_check
+# over 30 positions, prefill_check over a 2,351-token prompt, sample_check --n 10,
 # cache_test bit-identity + fallback, and server_test.py end-to-end)
 make test-full
 ```

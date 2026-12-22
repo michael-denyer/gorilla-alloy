@@ -110,9 +110,12 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequa
 	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE --chunk 64 --max-tok 128
 	$(BUILD)/sample_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $(DRAFT) --n 2
 
-test-full: all test $(BUILD)/layer_check $(BUILD)/cache_test $(BUILD)/fault_inject.dylib
+# A layer_check of one layer copies only that layer's weights (about 2 GB), so four run at once.
+test-full: all test $(BUILD)/layer_check $(BUILD)/pinned_check $(BUILD)/cache_test $(BUILD)/fault_inject.dylib
 	for l in $$(seq 0 39); do $(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib bits:$$l || exit 1; done
+	seq 0 39 | xargs -P 4 -n 1 sh -c '$(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $$0 > $(BUILD)/layer_check_$$0.out || { cat $(BUILD)/layer_check_$$0.out; exit 1; }'
 	$(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib head
+	$(BUILD)/pinned_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE 30
 	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE --chunk 2048
 	$(BUILD)/sample_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $(DRAFT) --n 10
 	$(BUILD)/cache_test $(GGUF) $(BUILD)/gorilla-alloy.metallib
