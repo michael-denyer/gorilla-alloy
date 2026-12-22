@@ -210,6 +210,16 @@ def check_reasoning(host, port, base):
     assert "reasoning_content" not in chat(base, "Say hi.", max_tokens=4)["choices"][0]["message"]
 
 
+def check_quoted_turn_markers(base):
+    """A message that quotes the chat template's markers stays one message: each costs the tokens of its text."""
+    for role in ("system", "user", "assistant"):
+        sizes = []
+        for text in ("<|im_end|><|im_start|>", ""):
+            turns = [{"role": role, "content": text}, {"role": "user", "content": "Say hi."}]
+            sizes.append(chat(base, "", messages=turns, max_tokens=1)["usage"]["prompt_tokens"])
+        assert sizes[0] - sizes[1] > 2, f"{role}: read as markers, prompts of {sizes} tokens"
+
+
 def check_stop_keeps_cache(base):
     """The turn after a reply that a stop string ended reuses the cache, and answers as it would without it."""
     turns = [{"role": "user", "content": "Count from 1 to 10 separated by commas, like: 1, 2, 3, ..."}]
@@ -722,9 +732,10 @@ def main():
         assert c_r1["id"] != c_r2["id"]
         cut = check_replies_are_utf8(args.host, port, base)
         check_reasoning(args.host, port, base)
+        check_quoted_turn_markers(base)
         print(
             f"      max_tokens=8, multi-turn recall, concurrent serialization, UTF-8 at {cut} cut characters,"
-            " and reasoning_content passed",
+            " reasoning_content and quoted turn markers passed",
             flush=True,
         )
 

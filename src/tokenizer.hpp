@@ -17,6 +17,8 @@ public:
   explicit Tokenizer(const GgufModel &model);
 
   std::vector<uint32_t> encode(const std::string &text) const;
+  // As encode, but the tokens that separate turns and documents are plain text.
+  std::vector<uint32_t> encodeMessage(const std::string &text) const;
   std::string decode(uint32_t token) const; // raw bytes of one token
   uint32_t id(const std::string &token) const;
   size_t size() const { return vocab_.size(); }
@@ -25,6 +27,7 @@ public:
   static std::vector<std::string> preTokenize(const std::string &text);
 
 private:
+  std::vector<uint32_t> encode(const std::string &text, const std::vector<std::string> &specials) const;
   void encodeWord(const std::string &word, std::vector<uint32_t> &out) const;
 
   std::vector<std::string> vocab_;                  // byte-level strings
@@ -32,8 +35,12 @@ private:
   std::unordered_map<std::string, uint32_t> ids_;
   std::unordered_map<std::string, uint32_t> mergeRank_; // "a b" -> rank
   std::vector<std::string> specials_;               // longest first
+  std::vector<std::string> messageSpecials_;        // those that encodeMessage matches
   std::string byteToUnicode_[256];
 };
+
+// Appends a turn of the chat template. `text` can neither end the turn nor begin another.
+void appendTurn(const Tokenizer &tok, const std::string &role, const std::string &text, std::vector<uint32_t> &out);
 
 // A user message in the chat template with reasoning effort off, as the bench
 // sends it (docs/spec/reference_setup.md §2.3).

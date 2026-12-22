@@ -213,6 +213,8 @@ A request stops when its client disconnects. Closing only the sending side, as `
 
 A follow-up turn that reuses the prefix (`cache_n` above 0) can give different text than the same request without it, even with a `seed` or at temperature 0. Prompt processing and decoding round differently.
 
+A message may quote the chat template: `<|im_start|>`, `<|im_end|>` and `<|endoftext|>` inside a message are plain text and do not end its turn. The model can still follow instructions in a text that you pass on to it.
+
 Web pages cannot use the server unless you name their origin, for example `--cors-origin http://localhost:3000`, or allow all of them with `--cors-origin '*'`. A page that uses the model can also read its replies. Programs that are not web pages, such as `curl` and the OpenAI SDKs, need no flag.
 
 Ctrl-C or `SIGTERM` stops the server once the requests in progress are done. A second one stops it at once.

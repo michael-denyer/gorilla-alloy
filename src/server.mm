@@ -829,34 +829,27 @@ ChatRequest parseChatRequest(const std::string &body, const std::string &default
   return req;
 }
 
-// Formats messages with the Qwen4 chat template (docs/spec/reference_setup.md §2.3).
-// For a single user message with reasoning_effort="off", this produces the exact
-// string of chatTokens(tok, text) in src/tokenizer.cpp.
-std::string formatChatPrompt(const ChatRequest &req) {
-  std::string out;
-  out += "<|im_start|>system\nReasoning effort is set to " + req.reasoningEffort + ".<|im_end|>\n";
+// The messages in the Qwen4 chat template (docs/spec/reference_setup.md §2.3).
+// For a single user message with reasoning_effort="off", these are the tokens
+// of chatTokens(tok, text) in src/tokenizer.cpp.
+std::vector<uint32_t> chatPrompt(const Tokenizer &tok, const ChatRequest &req) {
+  std::vector<uint32_t> out;
+  appendTurn(tok, "system", "Reasoning effort is set to " + req.reasoningEffort + ".", out);
   for (const ChatMessage &m : req.messages) {
     if (m.role == "system" || m.role == "developer") {
-      out += "<|im_start|>system\n" + m.content + "<|im_end|>\n";
+      appendTurn(tok, "system", m.content, out);
     } else if (m.role == "user") {
-      out += "<|im_start|>user\n" + m.content + "<|im_end|>\n";
+      appendTurn(tok, "user", m.content, out);
     } else if (m.role == "assistant") {
-      out += "<|im_start|>assistant\n";
-      if (!m.reasoningContent.empty()) {
-        out += "<think>" + m.reasoningContent + "</think>" + m.content;
-      } else if (m.content.rfind("<think>", 0) == 0) {
-        out += m.content;
-      } else {
-        out += "<think></think>" + m.content;
-      }
-      out += "<|im_end|>\n";
+      const bool hasThoughts = m.reasoningContent.empty() && m.content.rfind("<think>", 0) == 0;
+      appendTurn(tok, "assistant", (hasThoughts ? "" : "<think>" + m.reasoningContent + "</think>") + m.content, out);
     } else {
       throw std::runtime_error("unsupported message role: " + m.role);
     }
   }
-  out += "<|im_start|>assistant\n";
-  if (req.reasoningEffort == "off") out += "<think></think>";
-  else out += "<think>";
+  const std::string thoughts = req.reasoningEffort == "off" ? "<think></think>" : "<think>";
+  const auto reply = tok.encode("<|im_start|>assistant\n" + thoughts);
+  out.insert(out.end(), reply.begin(), reply.end());
   return out;
 }
 
@@ -986,9 +979,9 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     return;
   }
 
-  std::string promptText;
+  std::vector<uint32_t> promptIds;
   try {
-    promptText = formatChatPrompt(req);
+    promptIds = chatPrompt(*st.tokenizer, req);
   } catch (const std::exception &e) {
     sendError(fd, 400, "invalid_request_error", e.what());
     return;
@@ -1007,7 +1000,6 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
   for (const std::string &s : req.stop) maxStopLen = std::max(maxStopLen, s.size());
 
   @autoreleasepool {
-    const std::vector<uint32_t> promptIds = st.tokenizer->encode(promptText);
     if (promptIds.empty()) {
       sendError(fd, 400, "invalid_request_error", "encoded prompt is empty");
       return;
