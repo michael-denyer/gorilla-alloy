@@ -7,7 +7,7 @@ class GorillaAlloy < Formula
   head "https://github.com/michael-denyer/gorilla-alloy.git", branch: "main"
 
   depends_on arch: :arm64
-  depends_on :macos
+  depends_on macos: :golden_gate
 
   def install
     if build.head?

@@ -1,4 +1,7 @@
 VERSION := 0.1.0
+# The oldest macOS a build runs on. Never go below 26.2: the kernels rely on the cooperative
+# tensor layout Apple uses from there, and with a 26.0 library the model prints nonsense.
+export MACOSX_DEPLOYMENT_TARGET := 27.3
 PREFIX ?= /usr/local
 DIST := dist
 CXX := clang++
