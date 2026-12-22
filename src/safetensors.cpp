@@ -30,7 +30,10 @@ struct Json {
     expect('"');
     std::string s;
     while (p < end && *p != '"') {
-      if (*p == '\\' && ++p == end) break;
+      if (*p == '\\') {
+        ++p;
+        if (p == end) break;
+      }
       s += *p++;
     }
     expect('"');

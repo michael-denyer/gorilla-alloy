@@ -258,7 +258,12 @@ std::vector<uint32_t> Tokenizer::encode(const std::string &text, const std::vect
 }
 
 void appendTurn(const Tokenizer &tok, const std::string &role, const std::string &text, std::vector<uint32_t> &out) {
-  for (const auto &part : {tok.encode("<|im_start|>"), tok.encodeMessage(role + "\n" + text), tok.encode("<|im_end|>\n")})
+  std::string msg;
+  msg.reserve(role.size() + 1 + text.size());
+  msg.append(role);
+  msg.push_back('\n');
+  msg.append(text);
+  for (const auto &part : {tok.encode("<|im_start|>"), tok.encodeMessage(msg), tok.encode("<|im_end|>\n")})
     out.insert(out.end(), part.begin(), part.end());
 }
 
