@@ -116,6 +116,10 @@ void ggufCases() {
           if (t.bytes != 32 || t.data != m.files[0].base + good.size() - 32) throw std::runtime_error("wrong tensor");
         }),
         "loaded");
+  // The engine asks for the shapes its kernels are written for.
+  check("gguf: expected shape", outcome([] { GgufModel(path).tensor("t", {4, 2}); }), "loaded");
+  check("gguf: another shape", outcome([] { GgufModel(path).tensor("t", {2, 4}); }), "t has the shape 4 x 2, not 2 x 4");
+  check("gguf: fewer dimensions", outcome([] { GgufModel(path).tensor("t", {4, 2, 1}); }), "shape 4 x 2, not 4 x 2 x 1");
   refusesEveryPrefix<GgufModel>("gguf: cut short", good);
   refuses<GgufModel>("gguf: string longer than the file", Gguf(0, 1).put(~0ull - 7).bytes, "truncated string");
   refuses<GgufModel>("gguf: array longer than the file",

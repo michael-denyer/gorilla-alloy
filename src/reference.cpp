@@ -1,6 +1,7 @@
 #include "reference.hpp"
 
 #include "dequant.hpp"
+#include "model_shapes.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -71,6 +72,7 @@ void matmat(const Tensor &t, uint64_t first, uint64_t count, const float *X, uin
 }
 
 Model::Model(const GgufModel &m) : m_(m) {
+  requireModelShapes(m);
   const auto mult = m.metaUs("qwen4exp.ple.layer_multipliers");
   const auto offs = m.metaUs("qwen4exp.ple.head_offsets");
   const auto voc = m.metaUs("qwen4exp.ple.head_vocab_sizes");

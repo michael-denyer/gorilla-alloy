@@ -265,6 +265,17 @@ const Tensor &GgufModel::tensor(const std::string &name) const {
   return it->second;
 }
 
+const Tensor &GgufModel::tensor(const std::string &name, const std::vector<uint64_t> &dims) const {
+  const Tensor &t = tensor(name);
+  if (t.dims == dims) return t;
+  auto text = [](const std::vector<uint64_t> &shape) {
+    std::string out;
+    for (uint64_t d : shape) out += (out.empty() ? "" : " x ") + std::to_string(d);
+    return out;
+  };
+  throw std::runtime_error(name + " has the shape " + text(t.dims) + ", not " + text(dims));
+}
+
 const Tensor *GgufModel::find(const std::string &name) const {
   auto it = tensors.find(name);
   return it == tensors.end() ? nullptr : &it->second;

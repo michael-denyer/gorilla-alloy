@@ -1,6 +1,7 @@
 #include "draft_ref.hpp"
 
 #include "dequant.hpp"
+#include "model_shapes.hpp"
 #include "reference.hpp"
 
 #include <algorithm>
@@ -45,7 +46,9 @@ float silu(float x) { return x / (1.f + std::exp(-x)); }
 const uint32_t kStops[] = {248044, 248046};
 } // namespace
 
-Draft::Draft(const Safetensors &weights, const GgufModel &target) : w_(weights), target_(target) {}
+Draft::Draft(const Safetensors &weights, const GgufModel &target) : w_(weights), target_(target) {
+  requireModelShapes(target);
+}
 
 std::vector<float> Draft::vec(const std::string &name, const std::vector<uint64_t> &shape) const {
   const auto &e = w_.tensor(name, shape);
