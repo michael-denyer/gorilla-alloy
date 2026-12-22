@@ -240,7 +240,7 @@ Accepted by every command:
 | `--model PATH` | — | in the Hugging Face cache | The target's GGUF file, the first one if there are several |
 | `--draft PATH` | — | in the Hugging Face cache | The draft's safetensors file |
 | `--max-context N` | — | `32768` | Maximum KV cache / QSA context length (tested up to `131072`) |
-| `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache (13 GB). Caches there that no build has opened for 30 days are deleted |
+| `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache (13 GB). A cache there is deleted 30 days after it was last opened, or after it was written if only v0.1.0 opens it |
 | `--no-cache` | `GORILLA_ALLOY_NO_CACHE=1` | off | Disable the persistent repack cache and repack in memory |
 | `--cors-origin ORIGIN` | — | none | `serve` only: the web page origin that may use the server, or `*` for all |
 
