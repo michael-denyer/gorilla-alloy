@@ -193,7 +193,7 @@ fuzz-seeds: $(FUZZ_TARGETS:%=$(FUZZ_DIR)/%) $(FUZZ_DIR)/seeds
 		$(FUZZ_DIR)/$$t -runs=0 -artifact_prefix=$(FUZZ_DIR)/failed-$$t- $(FUZZ_DIR)/seeds/$$t || exit 1; \
 	done
 
-# Short deterministic pass per target for pull requests.
+# Short pass per target for pull requests. It repeats only without address randomization.
 fuzz-smoke: $(FUZZ_TARGETS:%=$(FUZZ_DIR)/%) $(FUZZ_DIR)/seeds
 	for t in $(FUZZ_TARGETS); do \
 		rm -rf $(FUZZ_DIR)/smoke-$$t && mkdir -p $(FUZZ_DIR)/smoke-$$t; \

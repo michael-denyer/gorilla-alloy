@@ -5,12 +5,13 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "17 5 * * 2"
+    # Twice a week, because GitHub deletes a cache that nothing reads for 7 days.
+    - cron: "17 5 * * 2,5"
   workflow_dispatch:
 
 permissions: {}
 
-# The event is part of the group, so a push to main does not cancel the weekly run.
+# The event is part of the group, so a push to main does not cancel the scheduled run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -28,13 +29,15 @@ jobs:
           persist-credentials: false
       - name: Build the targets and replay the seeds
         run: make -j4 fuzz-seeds
+      # libFuzzer reuses the addresses that a target compares, so its inputs repeat only when
+      # setarch turns off address randomization.
       - name: Run deterministic fuzz smoke pass
         if: github.event_name == 'pull_request'
-        run: make fuzz-smoke FUZZ_SMOKE_RUNS=5000
-      # Keep corpus caching off pull_request so PR runs cannot poison the weekly corpus.
-      - name: Restore and save fuzz corpus
+        run: setarch "$(uname -m)" --addr-no-randomize make fuzz-smoke FUZZ_SMOKE_RUNS=5000
+      # Keep corpus caching off pull_request so PR runs cannot poison the scheduled corpus.
+      - name: Restore the fuzz corpus
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/fuzz/corpus
           key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}
@@ -45,6 +48,12 @@ jobs:
       - name: Fuzz each target for 10 minutes
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: make -j4 --keep-going --output-sync fuzz FUZZ_SECONDS=600
+      - name: Save the fuzz corpus, also when a target failed
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/fuzz/corpus
+          key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}
       - name: Upload the inputs that failed
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
