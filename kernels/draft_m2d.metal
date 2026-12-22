@@ -574,14 +574,6 @@ kernel void draft_cap_to_bf16(device const float *src [[buffer(0)]], device bflo
   ((device bfloat4 *)dst)[e] = bfloat4(((device const float4 *)src)[e]);
 }
 
-kernel void draft_gather_bf16(device const float *src [[buffer(0)]], device bfloat *dst [[buffer(1)]],
-                              constant GatherArgs &a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
-  const uint w4 = a.width >> 2;
-  if (gid.x >= w4) return;
-  const float4 v = ((device const float4 *)(src + ulong(a.rows[gid.y]) * a.width))[gid.x];
-  ((device bfloat4 *)(dst + ulong(gid.y) * a.width))[gid.x] = bfloat4(v);
-}
-
 inline bool m2d_ranks_before(float va, uint ia, float vb, uint ib) { return va > vb || (va == vb && ia < ib); }
 
 // Faster parallel topk16 pass 1: grid (256, rows) of 96 threads (3 simdgroups).

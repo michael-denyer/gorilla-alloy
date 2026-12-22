@@ -92,56 +92,6 @@ kernel void qsa_proj_qk_r16(device const bfloat *Wq [[buffer(0)]], device const 
   qsa_proj_qk_impl<16>(Wq, Wk, x, qOut, kOut, rows, tg, sg, lane);
 }
 
-// Exact BF16->FP32 Q+K projection using Metal 4 matmul2d (zero half rounding).
-// Grid: (512/16 + 128/16, 1) = (40, 1) threadgroups (2 TGs/core on M5 Pro),
-// Threadgroup: 256 (8 simdgroups). No atomics, no partials buffer.
-template <ushort M>
-inline void qsa_proj_qk_m2d_impl(device bfloat *Wq, device bfloat *Wk, device bfloat *xBf,
-                                 device float *qOut, device float *kOut, uint rows, uint tg, uint tid,
-                                 threadgroup float *outTile) {
-  constexpr ushort kN = 16;
-  constexpr ushort kK = 2048;
-  const bool isQ = tg < (512u / kN);
-  device bfloat *W = isQ ? (Wq + ulong(tg * kN) * kK) : (Wk + ulong((tg - 512u / kN) * kN) * kK);
-  device float *Y = isQ ? qOut : kOut;
-  const uint yStride = isQ ? 512u : 128u;
-  const uint colBase = isQ ? (tg * kN) : ((tg - 512u / kN) * kN);
-
-  auto xt = tensor(xBf, dextents<int, 2>{int(kK), int(M)}, array<int, 2>{1, int(kK)});
-  auto wt = tensor(W, dextents<int, 2>{int(kK), int(kN)}, array<int, 2>{1, int(kK)});
-  constexpr auto desc = matmul2d_descriptor(M, kN, kK, false, true, false, matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroups<8>> op;
-  auto x0 = xt.template slice<kK, M>(0, 0);
-  auto w0 = wt.template slice<kK, kN>(0, 0);
-  auto acc = op.template get_destination_cooperative_tensor<decltype(x0), decltype(w0), float>();
-  op.run(x0, w0, acc);
-
-  auto ot = tensor(outTile, dextents<int, 2>{int(kN), int(M)}, array<int, 2>{1, int(kN)});
-  acc.store(ot.template slice<kN, M>(0, 0));
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint i = tid; i < uint(M) * uint(kN); i += 256) {
-    const uint r = i / kN;
-    const uint c = i % kN;
-    if (r < rows) Y[ulong(r) * yStride + colBase + c] = outTile[i];
-  }
-}
-
-kernel void qsa_proj_qk_m2d_r8(device bfloat *Wq [[buffer(0)]], device bfloat *Wk [[buffer(1)]],
-                               device bfloat *xBf [[buffer(2)]], device float *qOut [[buffer(3)]],
-                               device float *kOut [[buffer(4)]], constant uint &rows [[buffer(5)]],
-                               uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float outTile[8 * 16];
-  qsa_proj_qk_m2d_impl<8>(Wq, Wk, xBf, qOut, kOut, rows, tg, tid, outTile);
-}
-
-kernel void qsa_proj_qk_m2d_r16(device bfloat *Wq [[buffer(0)]], device bfloat *Wk [[buffer(1)]],
-                                device bfloat *xBf [[buffer(2)]], device float *qOut [[buffer(3)]],
-                                device float *kOut [[buffer(4)]], constant uint &rows [[buffer(5)]],
-                                uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float outTile[16 * 16];
-  qsa_proj_qk_m2d_impl<16>(Wq, Wk, xBf, qOut, kOut, rows, tg, tid, outTile);
-}
-
 // 4-way K-split exact BF16->FP32 Q+K projection using full N=32 matmul2d tiles.
 // Grid: (20, 4) = 80 TGs (4 TGs/core on M5 Pro); writes deterministic partials
 // part[split][row][640] (0..511 Q, 512..639 K), reduced directly in qsa_prep_commit_s4.
@@ -245,21 +195,6 @@ kernel void qsa_proj_qk_bf_r16(device const bfloat *Wq [[buffer(0)]], device con
     qsa_proj_bf16_vec_impl<16>(Wq, xBf, qOut, 512u, rows, tg, sg, lane);
   else
     qsa_proj_bf16_vec_impl<16>(Wk, xBf, kOut, 128u, rows, tg - 64, sg, lane);
-}
-
-// Fast exact BF16->FP32 K-only projection using bfloat4 W and bfloat4 xBf (16 TGs).
-kernel void qsa_proj_k_bf_r8(device const bfloat *Wk [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
-                             device float *kOut [[buffer(2)]], constant uint &rows [[buffer(3)]],
-                             uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                             uint lane [[thread_index_in_simdgroup]]) {
-  qsa_proj_bf16_vec_impl<8>(Wk, xBf, kOut, 128u, rows, tg, sg, lane);
-}
-
-kernel void qsa_proj_k_bf_r16(device const bfloat *Wk [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
-                              device float *kOut [[buffer(2)]], constant uint &rows [[buffer(3)]],
-                              uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                              uint lane [[thread_index_in_simdgroup]]) {
-  qsa_proj_bf16_vec_impl<16>(Wk, xBf, kOut, 128u, rows, tg, sg, lane);
 }
 
 // RMSNorm (128 dims, unrounded before RoPE), NeoX half-split RoPE on first 64 dims,

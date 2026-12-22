@@ -26,7 +26,7 @@ struct MatmulArgs {
   u64 partStride;  // mma, mma_reduce: floats between splits' partial sums
 };
 
-// moe_group's output: expert e's slots are groups[257 + groups[e] .. 257 + groups[e + 1]);
+// The MoE router's groups: expert e's slots are groups[257 + groups[e] .. 257 + groups[e + 1]);
 // groups[kGroupActive] experts have slots, listed in order from groups[kGroupActive + 1].
 #define kGroupActive (257 + 16 * 9)
 
@@ -37,8 +37,8 @@ struct MatmulArgs {
 #define kGdnTapeBeta (kGdnTapeDecay + 32)
 #define kGdnTapeStride (kGdnTapeBeta + 32)
 
-// attn_decode takes a row's tokens kAttnSplit at a time, one simdgroup each,
-// and attn_combine merges them. For dense context (p <= 2050) up to 33 splits
+// attn_decode_gqa8 takes a row's tokens kAttnSplit at a time, a threadgroup for
+// each KV head, and attn_combine_f4 merges them. For dense context (p <= 2050) up to 33 splits
 // cover 2112 tokens; sparse QSA attends <= 513 blocks (2052 tokens), also
 // <= 33 splits at 16 blocks/split. kAttnMaxSplits sizes s.attnPart with headroom
 // for smaller split sizes on long contexts / low row counts.

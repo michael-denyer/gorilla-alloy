@@ -160,7 +160,7 @@ EngineOptions layerOptions(uint32_t L) {
 // Three steps: a chain keeping 2 of 3 rows, a tree of 5 rows keeping the
 // path 0, 2, 3 (off its first rows, so the folds and the KV move are
 // exercised), then a chain of 3. LAYER_CHECK_LONG=N commits about N tokens
-// first, in chains of 16, so attention spans several of attn_decode's splits.
+// first, in chains of 16, so attention spans several of attn_decode_gqa8's splits.
 std::vector<Step> testSteps(const Tokenizer &tok) {
   std::vector<Step> steps;
   if (const char *v = getenv("LAYER_CHECK_LONG")) {

@@ -81,7 +81,7 @@ struct Scratch {
   BufView m2dPartials, m2dCounters; // single-pass K-split scratch for dense_m2d
   BufView P, BA, u, q, o, hOut, hOutBf16;     // GDN
   BufView Q, K, V, qOut, gOut, gOutBf16;      // attention
-  BufView attnPart;                 // [kMaxRows][16][kAttnMaxSplits][kAttnPart]: attn_decode's splits
+  BufView attnPart;                 // [kMaxRows][16][kAttnMaxSplits][kAttnPart]: attn_decode_gqa8's splits
   // QSA indexer scratch (attention layers, shared across layers).
   BufView qsaQ, qsaK;               // float[kMaxRows][512], float[kMaxRows][128]
   BufView qsaQBf;                   // bfloat[kMaxRows][4][128]

@@ -8,6 +8,13 @@
 // 4-lanes-per-row quad_sum recurrence. Because every row advances fp32 state S
 // through the exact same gdn_advance_f4 arithmetic as pending fold, multi-row
 // verify trees are 100% bit-identical to 1-row greedy (spec == greedy).
+//
+// Rollback: the state and the conv history are stored as of the last committed
+// row. A step first folds the rows the previous step accepted (from that step's
+// tape), stores the result, and then runs its own rows into a new tape without
+// storing them.
+//
+// P rows: [rows][12288] bf16 projection (qkv 8192 | z 4096); BA rows: [rows][64] (beta 32 | alpha 32).
 #include <metal_stdlib>
 #include "../src/kernel_args.h"
 using namespace metal;

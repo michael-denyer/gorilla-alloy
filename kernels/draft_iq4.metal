@@ -2,7 +2,6 @@
 // - Scale-split uint4-aligned codes [N][K/2] + separate half scales [N][K/32].
 // - LUT lookup via simd_shuffle on a register copy of kIQ4NLValues (no constant-mem gather).
 // - Single-pass K-split reduction in threadgroup memory (eliminates all mma_reduce dispatches).
-// - Fused gate + up + silu_mul (eliminates silu_mul and reads c_ once).
 // - Fused draft_conv(stage=1) + rms_rows (eliminates 10 dispatches and intermediate h1_/h_ reads).
 #include <metal_stdlib>
 #include "../src/quant_tables.h"
@@ -128,58 +127,6 @@ DEF_IQ4_MMA(draft_iq4_s4, 4, 4)
 DEF_IQ4_MMA(draft_iq4_s8, 8, 8)
 DEF_IQ4_MMA(draft_iq4_s16, 16, 16)
 
-// Fused gate + up + silu_mul in ONE pass: reads X once, writes act_ once, skips silu_mul dispatch.
-kernel void draft_iq4_gate_up_silu(device const uchar *gc [[buffer(0)]], device const half *gs [[buffer(1)]],
-                                   device const uchar *uc [[buffer(2)]], device const half *us [[buffer(3)]],
-                                   device const float *X [[buffer(4)]], device float *Y [[buffer(5)]],
-                                   constant DraftIq4Args &a [[buffer(6)]], uint tgX [[threadgroup_position_in_grid]],
-                                   uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  const uint2 f = iq4_mma_lane(lane);
-  const uint fm = f.x, fn = f.y;
-  const uint row0 = (tgX * 4 + simd) * 8;
-  if (row0 >= a.N) return;
-  const uint row = min(row0 + fm, a.N - 1);
-  const uint c = fn >> 1;
-  const uint nSb = a.K >> 5;
-
-  device const uint4 *gcr = (device const uint4 *)(gc + ulong(row) * nSb * 16);
-  device const half *gsr = gs + ulong(row) * nSb;
-  device const uint4 *ucr = (device const uint4 *)(uc + ulong(row) * nSb * 16);
-  device const half *usr = us + ulong(row) * nSb;
-  device const float *x0p = X + ulong(min(fn, a.batch - 1)) * a.xStride + 32 * (fm >> 1) + 16 * (fm & 1);
-  device const float *x1p = X + ulong(min(fn + 1, a.batch - 1)) * a.xStride + 32 * (fm >> 1) + 16 * (fm & 1);
-
-  simdgroup_float8x8 dg, du;
-  dg.thread_elements()[0] = 0.f; dg.thread_elements()[1] = 0.f;
-  du.thread_elements()[0] = 0.f; du.thread_elements()[1] = 0.f;
-
-  for (uint k0 = 0; k0 < a.K; k0 += 128) {
-    const uint sb = (k0 >> 5) + c;
-    float wg[32], wu[32];
-    decode_iq4_lut(gcr[sb], float(gsr[sb]), wg);
-    decode_iq4_lut(ucr[sb], float(usr[sb]), wu);
-    for (uint j4 = 0; j4 < 16; j4 += 4) {
-      const float4 x0 = *(device const float4 *)(x0p + k0 + j4);
-      const float4 x1 = *(device const float4 *)(x1p + k0 + j4);
-      for (uint jj = 0; jj < 4; ++jj) {
-        simdgroup_float8x8 mg, mu, xv;
-        mg.thread_elements()[0] = wg[j4 + jj]; mg.thread_elements()[1] = wg[j4 + jj + 16];
-        mu.thread_elements()[0] = wu[j4 + jj]; mu.thread_elements()[1] = wu[j4 + jj + 16];
-        xv.thread_elements()[0] = x0[jj]; xv.thread_elements()[1] = x1[jj];
-        simdgroup_multiply_accumulate(dg, mg, xv, dg);
-        simdgroup_multiply_accumulate(du, mu, xv, du);
-      }
-    }
-  }
-  if (row0 + fm >= a.N) return;
-  for (uint e = 0; e < 2; ++e) {
-    const uint b = fn + e;
-    if (b >= a.batch) continue;
-    const float g = dg.thread_elements()[e];
-    Y[ulong(b) * a.yStride + row0 + fm] = (g / (1.0f + exp(-g))) * du.thread_elements()[e];
-  }
-}
-
 // Fused draft_conv(stage=1) + rms_rows:
 // Computes hOut[r] = conv1(in, dyn, base, res)[r], then normed[r] = rms(hOut[r], eps) * w.
 // One threadgroup of 256 threads per row (handles width == 2048 = 256 * 2 float4s).
@@ -248,7 +195,9 @@ kernel void draft_rms_rows_f4(device const float *x [[buffer(0)]], device const 
   for (uint i = t; i < n4; i += 256) orow[i] = xr[i] * inv * wr[i];
 }
 
-// Fast barrier-free-per-simdgroup topk16_split:
+// Pass 1 of the top 16: the 16 largest of a 32nd of the row's values, best first (ties to the smaller
+// token), and their tokens. Grid: (32, rows) of 256 threads, at most 12 values each, so a.n is at most
+// 98,304, and a multiple of 4.
 // Each of 8 simdgroups finds its own top-16 in registers with 0 TG barriers inside the loop,
 // then 1 TG barrier publishes gv/gi and lane 0 of sg 0 merges the 8 sorted lists.
 inline bool r2_ranks_before(float va, uint ia, float vb, uint ib) { return va > vb || (va == vb && ia < ib); }
@@ -324,7 +273,9 @@ kernel void draft_topk16_split_fast(device const float *x [[buffer(0)]], device 
   }
 }
 
-// Fast exp2 draft_attention (same 4-Q-head online softmax, faster hardware exp2).
+// Block row r, KV head kh = g.y / 2, query heads 4 * g.y .. 4 * g.y + 3: online softmax over the context
+// positions in the window and block rows 0..r. Each of 8 simdgroups takes every eighth key, and each lane
+// one float4 of the 128-dim head. Grid: (rows, 4) of 256 threads.
 kernel void draft_attention_exp2(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
                                  device const float *v [[buffer(2)]], device const float *ringK [[buffer(3)]],
                                  device const float *ringV [[buffer(4)]], device float *out [[buffer(5)]],
