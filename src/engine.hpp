@@ -133,6 +133,8 @@ public:
   // that of decoding its path one token at a time. Nothing is committed until
   // accept().
   std::vector<uint32_t> forward(const uint32_t *tokens, uint32_t rows, const int32_t *parents = nullptr);
+  // Encodes the same step for the caller to commit. The next tokens are then in s.argmax.
+  void encode(Encoder &enc, const uint32_t *tokens, uint32_t rows, const int32_t *parents = nullptr);
   // Commits the first `count` rows of the last forward, which must be a chain.
   void accept(uint32_t count);
   // Commits a path of the last forward's rows: row 0, then each row's child.

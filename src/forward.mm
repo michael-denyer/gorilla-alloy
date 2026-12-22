@@ -359,15 +359,19 @@ void Engine::begin(const uint32_t *tokens, uint32_t rows, const int32_t *parents
   open_ = true;
 }
 
-std::vector<uint32_t> Engine::forward(const uint32_t *tokens, uint32_t rows, const int32_t *parents) {
+void Engine::encode(Encoder &enc, const uint32_t *tokens, uint32_t rows, const int32_t *parents) {
   begin(tokens, rows, parents);
-  Encoder enc(*this);
   embed(enc, rows);
   for (uint32_t L = 0; L < kLayers; ++L) {
     layer(enc, L, rows);
     if (L == 1) enc.flush(); // the GPU runs two layers (about 1.4 ms) while the CPU encodes the other 38 (about 0.35 ms)
   }
   head(enc, rows);
+}
+
+std::vector<uint32_t> Engine::forward(const uint32_t *tokens, uint32_t rows, const int32_t *parents) {
+  Encoder enc(*this);
+  encode(enc, tokens, rows, parents);
   gpuSeconds_ = enc.finish();
   encodeSeconds_ = enc.encodeSeconds();
   const auto *am = reinterpret_cast<const uint32_t *>(s.argmax.host);
