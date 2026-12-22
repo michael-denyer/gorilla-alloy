@@ -29,7 +29,7 @@ make fuzz LIB_FUZZING_ENGINE="$($(brew --prefix llvm)/bin/clang --print-runtime-
 
 Each target runs for 60 seconds. `FUZZ_SECONDS=600` changes that, `make -j5 fuzz` runs them at once, and `make fuzz_gguf` runs one. New inputs that reach more code collect in `build/fuzz/corpus`, so a later run continues from there.
 
-`make fuzz-seeds` builds the targets and only replays the valid files from `make_seeds.py`. CI does this on every pull request, then gives each target 5,000 inputs, and fuzzes each target for 10 minutes every week.
+`make fuzz-seeds` builds the targets and only replays the valid files from `make_seeds.py`. CI does this on every pull request, then gives each target 5,000 inputs, and fuzzes each target for 10 minutes twice a week.
 
 ## When a target fails
 
@@ -39,4 +39,4 @@ The input is saved as `build/fuzz/failed-<target>-<kind>-<hash>`. Run the target
 build/fuzz/fuzz_gguf build/fuzz/failed-fuzz_gguf-crash-<hash>
 ```
 
-The weekly job uploads these files as an artifact of the run.
+The scheduled job uploads these files as an artifact of the run.

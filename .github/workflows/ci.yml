@@ -95,8 +95,7 @@ jobs:
       - name: Run clang-tidy on pure C++ sources
         run: |
           clang-tidy --config-file=.clang-tidy \
-            src/*.cpp tools/lookup_test.cpp tools/parser_test.cpp tools/server_proto_test.cpp \
-            tools/sampling_prop_test.cpp tools/dequant_prop_test.cpp tools/dequant_test.cpp tools/tok_test.cpp \
+            src/*.cpp tools/*.cpp \
             -- -std=c++20 -Wall -Wextra -Wno-unused-parameter -DGORILLA_ALLOY_VERSION='"0.1.0"'
 
   # Runs only what needs neither the 15 GB model nor a Metal 4 GPU. Run
@@ -148,9 +147,8 @@ jobs:
           make WERROR=-Werror dmg
           dmg_mount="$RUNNER_TEMP/dmg-mount"
           mkdir -p "$dmg_mount"
-          cleanup() { hdiutil detach "$dmg_mount" -quiet 2>/dev/null || true; }
-          trap cleanup EXIT
-          hdiutil attach dist/*.dmg -nobrowse -readonly -mountpoint "$dmg_mount" -quiet
+          hdiutil attach dist/*.dmg -nobrowse -readonly -mountpoint "$dmg_mount"
+          trap 'hdiutil detach "$dmg_mount" || true' EXIT
           plist="$dmg_mount/Gorilla Alloy.app/Contents/Info.plist"
           plutil -lint "$plist"
           plutil -extract LSMinimumSystemVersion raw "$plist"
