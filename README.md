@@ -42,7 +42,7 @@ Why use it:
 Qwen4-35B-A3B has 35 billion parameters in total, but it only wakes up about **3 billion** of them for each token it writes:
 
 - **Mixture of Experts (MoE):** Every layer contains 256 small "specialist" neural networks (experts). For each token, a router picks the **8 best specialists** plus **1 always-on shared expert**. You get the knowledge of a large model at the memory cost of a small one.
-- **Mostly linear memory (GDN) instead of full attention:** 30 of the 40 layers are **Gated Delta Net (GDN)** layers that keep a compact, fixed-size `fp32` running summary instead of re-reading every past token. The other 10 layers use full attention up to 2,048 tokens and switch to **QSA sparse attention** past that point — picking only the top 512 most relevant 64-token blocks so 32K+ context stays fast.
+- **Mostly linear memory (GDN) instead of full attention:** 30 of the 40 layers are **Gated Delta Net (GDN)** layers that keep a compact, fixed-size `fp32` running summary instead of re-reading every past token. The other 10 layers use full attention up to 2,048 tokens and switch to **QSA sparse attention** past that point — reading only the 512 most relevant blocks of 4 tokens, so 32K+ context stays fast.
 - **Losslessly repacked 3.5-bit weights:** The original `~15.5 GB` GGUF download is rearranged once (with zero loss of precision) into GPU-friendly tile-of-64 planes (`12.95 GB`) stored at `~/.cache/gorilla-alloy/`.
 
 ---
@@ -117,7 +117,8 @@ Measured on an **Apple M5 Pro (20 GPU cores, 64 GB unified memory, macOS SDK 27.
 ### Requirements
 
 - An Apple Silicon Mac with **Metal 4** support (tested on M5 Pro, 64 GB unified memory)
-- macOS 27.3 or later (tested on 27.3) with Xcode Command Line Tools (`clang++` with C++20, `xcrun metal -std=metal4.0`, `xcrun metallib`)
+- macOS 27.3 or later (tested on 27.3)
+- To build from source, Xcode 27 with its Metal toolchain. If `xcrun metal --version` fails, run `xcodebuild -downloadComponent MetalToolchain`. The Command Line Tools alone have no `metal` compiler
 - The model files, 28 GB in total: the target [`oracomputing/Qwen4-35B-A3B-Ora-GGUF`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) and the draft [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
 
 These commands put them in your Hugging Face cache, where `gorilla-alloy` looks for exactly these revisions. It follows `HF_HUB_CACHE` and `HF_HOME`. For files anywhere else, use `--model` and `--draft`.
@@ -236,6 +237,7 @@ Accepted by every command:
 | `--max-context N` | — | `32768` | Maximum KV cache / QSA context length (tested up to `131072`) |
 | `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache (13 GB). Caches there that no build has opened for 30 days are deleted |
 | `--no-cache` | `GORILLA_ALLOY_NO_CACHE=1` | off | Disable the persistent repack cache and repack in memory |
+| `--cors-origin ORIGIN` | — | none | `serve` only: the web page origin that may use the server, or `*` for all |
 
 *(Legacy `MAC_ALLOY_*` and `Q4E_*` environment variables are still accepted as fallbacks.)*
 
@@ -253,7 +255,7 @@ Every optimization is gated against automated tests:
 - **`prefill_check`** — reads a prompt in chunks and in steps of 16 rows, with the same experts at every layer, and fails if the logits, the GDN state, the cached keys and values or the attention index differ by more than rounding explains. `make test` reads 128 tokens in two chunks; `make test-full` reads this repository's license in chunks of 2,048 tokens, which includes sparse attention.
 - **`sample_check`** — chi-square + TV distance tests of the GPU sampler against the CPU reference, and speculation against plain decoding token for token, greedy and seeded, on three prompts.
 - **`cache_test`** — verifies 655/655 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus a clean fallback when a cache is cut short or its index is damaged. The weights in a cache are not checked when it is opened, so delete the file if you suspect it.
-- **`tools/server_test.py`** — 11/11 end-to-end checks including exact `T=0` match, SSE streaming, sampling determinism, stop sequences, multi-turn live prefix reuse (including `max_tokens` cutoffs), clients that stop reading or leave, and clean SIGTERM shutdown.
+- **`tools/server_test.py`** — end-to-end checks of the server: exact `T=0` match, SSE streaming, sampling determinism, stop sequences, reasoning apart from the answer, multi-turn live prefix reuse (including `max_tokens` cutoffs and stop sequences), web pages refused unless allowed, clients that stop reading or leave, GPU errors, a lack of threads, and shutdown on SIGTERM.
 - **CI** — builds the engine, the kernels and every check on each pull request, and runs the tests of prompt lookup, malformed model files, the command line, cache files and the DMG's installer. The other checks need the model and a Metal 4 GPU, so run `make test` locally.
 
 See [docs/design.md](docs/design.md) for the deep-dive architecture and [docs/results.md](docs/results.md) for the full benchmark and kernel history.
