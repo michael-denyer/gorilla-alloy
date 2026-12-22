@@ -1,0 +1,14 @@
+{
+  "config": {
+    // Prose is one paragraph per line.
+    "MD013": false,
+    // Keep a Changelog repeats Added, Changed and Fixed under each release.
+    "MD024": { "siblings_only": true },
+    // READMEs open with a centred HTML logo and badge row, not a heading.
+    "MD033": false,
+    "MD041": false,
+    // Tables use compact pipes; aligning columns rewrites the table on each edit.
+    "MD060": false
+  },
+  "ignores": [".venv/**", "node_modules/**", "target/**"]
+}
