@@ -17,7 +17,7 @@ Verifies:
   7. Sampling determinism: temperature=0.7 + seed=42 produces identical output
      across two requests (and differs from a different seed).
   8. Stop sequences (string and array, non-streaming and streaming) truncate
-     before the stop string with finish_reason="stop".
+     before the stop string with finish_reason="stop", and the next turn reuses the cache.
   9. max_tokens enforcement with finish_reason="length", replies that stay valid
      UTF-8 when the limit cuts a character, and reasoning apart from the answer.
  10. A client that stops reading its stream, or leaves, does not hold up the others.
@@ -207,6 +207,22 @@ def check_reasoning(host, port, base):
     stopped = chat(base, "", **params, stop="</think>")["choices"][0]
     assert stopped["finish_reason"] == "stop" and stopped["message"] == {**message, "content": ""}, f"got {stopped}"
     assert "reasoning_content" not in chat(base, "Say hi.", max_tokens=4)["choices"][0]["message"]
+
+
+def check_stop_keeps_cache(base):
+    """The turn after a reply that a stop string ended reuses the cache, and answers as it would without it."""
+    turns = [{"role": "user", "content": "Count from 1 to 10 separated by commas, like: 1, 2, 3, ..."}]
+    first = chat(base, "", messages=turns, max_tokens=64, stop="5")
+    assert first["choices"][0]["finish_reason"] == "stop", f"expected a stop: {first}"
+    turns += [
+        {"role": "assistant", "content": content(first)},
+        {"role": "user", "content": "Which number comes next? Answer with the number only."},
+    ]
+    warm = chat(base, "", messages=turns, max_tokens=8)
+    assert warm["timings"]["cache_n"] == first["usage"]["prompt_tokens"], f"not reused: {warm['timings']}"
+    chat(base, "Say hi.", max_tokens=1)
+    cold = chat(base, "", messages=turns, max_tokens=8)
+    assert cold["timings"]["cache_n"] == 0 and content(warm) == content(cold), f"{warm} != {cold}"
 
 
 def start_chat(host, port, prompt, **params):
@@ -620,7 +636,8 @@ def main():
         assert "5" not in sse_stop_text and sse_stop_text == text_s, (
             f"SSE stop mismatch: {sse_stop_text!r} vs {text_s!r}"
         )
-        print(f"      stop='5' truncated cleanly to {text_s!r}", flush=True)
+        check_stop_keeps_cache(base)
+        print(f"      stop='5' truncated cleanly to {text_s!r}, and the next turn reused the cache", flush=True)
 
         # 8. max_tokens limit, multi-turn + chat_template_kwargs, and serialized concurrency
         print("[8/12] Testing max_tokens, multi-turn, and concurrent request serialization...", flush=True)

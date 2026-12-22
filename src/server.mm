@@ -1109,8 +1109,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       drainGpuQueue(*st.engine);
       st.engine->reset();
       st.draft->reset();
-      st.promptSnap.clear();
-      st.liveValid = false;
+      st.liveValid = false; // promptSnap stays: nothing after it was saved changed what it relies on
     } catch (const std::exception &e) {
       drainGpuQueue(*st.engine);
       st.engine->reset();
