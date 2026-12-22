@@ -1,6 +1,5 @@
 #pragma once
 
-#include "experts_repack.hpp"
 #include "moe_pack.hpp"
 #include "gguf.hpp"
 #include "gpu.hpp"
@@ -25,7 +24,6 @@ struct DenseM2d {
 struct Weight {
   const Tensor *t = nullptr;
   BufView view;
-  BufView tileView;           // optional lossless tile-major repack (dense Q8_0/IQ4_XS/Q5_K)
   DenseM2d m2d;               // optional lossless plane-of-64 repack for matmul2d(16, 32, 16)
   uint32_t K = 0, N = 0;      // inputs per row, rows (per expert for 3-D tensors)
   uint64_t rowBytes = 0, expertBytes = 0;
@@ -53,10 +51,9 @@ struct LayerWeights {
   BufView qsaQNorm, qsaKNorm; // F32 [128]
   // MoE
   Weight router;      // F32 [256][2048]
-  BufView routerBf16; // BF16 [256][2048] when every router value is bf16-exact
+  BufView routerBf16; // BF16 [256][2048]: the router, whose values must all be bf16-exact
   BufView sharedGate; // F32 [2048]
   Weight gateExps, upExps, downExps;
-  ExpertQ4 gateQ4, upQ4, downQ4;
   MoeNativePlanes gateM2d, upM2d, downM2d;
   Weight gateShared, upShared, downShared;
   MoeNativePlanes gateSharedM2d, upSharedM2d, downSharedM2d;
@@ -111,7 +108,6 @@ struct EngineOptions {
   bool allLayers = true;
   std::vector<uint32_t> layers; // bound when allLayers is false
   bool globals = true;          // final mix and head, and the tables when not copying
-  bool groupExperts = true;     // one read of each routed expert a step (matmul_grouped), else one a slot
   uint32_t maxContext = 0;      // KV and QSA capacity; 0: $Q4E_MAX_CONTEXT, else kDefaultMaxContext
   bool useCache = true;         // persistent on-disk repack cache (--no-cache / GORILLA_ALLOY_NO_CACHE=1 disables)
   std::string cacheDir;         // override cache directory (--cache-dir PATH / GORILLA_ALLOY_CACHE_DIR)

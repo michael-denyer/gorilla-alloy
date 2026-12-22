@@ -1012,7 +1012,7 @@ kernel void moe_m2d_chained(device const uchar *gp0 [[buffer(0)]], device const 
                                   expOutBf16, groups, y, dx, simd, lane);
 }
 
-// Vectorized bfloat4 MoE combine (exact same bits as moe_combine_f4, 2x less read traffic). Grid: (512, rows).
+// Vectorized bfloat4 MoE combine. Grid: (512, rows).
 kernel void moe_combine_bf16(device const bfloat *out [[buffer(0)]], device const float *weights [[buffer(1)]],
                              device float *branch [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
   const uint d4 = gid.x, row = gid.y;

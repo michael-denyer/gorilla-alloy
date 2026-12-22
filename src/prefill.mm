@@ -118,12 +118,9 @@ bool envIs1(const char *name) {
 } // namespace
 
 bool Prefill::enabled(const Engine &eng) {
-  if (envIs1("Q4E_NO_PREFILL") || envIs1("Q4E_VECTOR_MATMUL") || envIs1("Q4E_NO_M2D") ||
-      envIs1("Q4E_NO_M2D_MOE") || envIs1("Q4E_NO_Q4_EXPERTS") || envIs1("Q4E_ROUTER_F32"))
-    return false;
+  if (envIs1("Q4E_NO_PREFILL")) return false;
   if (eng.layers.size() != Engine::kLayers) return false;
-  const LayerWeights &w0 = eng.layers[0];
-  return w0.mixerHyper.down.m2d && w0.mixerHyper.up.m2d && w0.gateM2d && w0.gateSharedM2d && w0.routerBf16.buffer;
+  return eng.layers[0].routerBf16.buffer != nil;
 }
 
 uint32_t Prefill::defaultChunkSize() {

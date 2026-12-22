@@ -22,7 +22,6 @@ struct MatmulArgs {
   u32 xPerSlot;    // matmul_experts: X row per slot, else slot / slotsPerX
   u32 slotsPerX;
   u32 round;       // round outputs to bf16
-  u32 experts;     // matmul_experts: slots whose id is >= experts are skipped
   u32 kSlices;     // mma: 128-value K slices per split, writing partial sums (0: no split)
   u32 splits;      // mma_reduce: partial sums to add
   u64 partStride;  // mma, mma_reduce: floats between splits' partial sums
@@ -151,18 +150,6 @@ struct TopkArgs {
   u32 n;        // columns a row
   u32 split;    // columns from `split` on are tokens `split + offset` on
   u32 offset;
-};
-
-// Fused multi-output dense matmuls sharing X and K (kernels/dense.metal).
-struct MultiMatmulArgs {
-  u32 K;
-  u32 batch;
-  u32 xStride;
-  u32 kSlices; // 0 for no K split, else 128-value slices per split
-  u32 N[3];
-  u64 rowBytes[3];
-  u32 yStride[3];
-  u32 round[3];
 };
 
 // Metal 4 matmul2d(16, 32, 16) dense matmul args (kernels/dense_m2d.metal).

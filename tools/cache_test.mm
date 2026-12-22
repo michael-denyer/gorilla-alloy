@@ -7,7 +7,6 @@
 //    cleanly without crashing. The weights themselves are not checked when a cache is opened.
 // Without arguments it checks only how cache files are made, found and removed, on small files.
 #include "../src/dense_m2d_pack.hpp"
-#include "../src/dense_repack.hpp"
 #include "../src/engine.hpp"
 #include "../src/repack_cache.hpp"
 
@@ -210,7 +209,7 @@ void checkFiles() {
   const std::array<uint8_t, 32> fp{1, 2, 3};
   const std::vector<uint8_t> data(20000, 7);
   const std::string cache = RepackCache::cacheFilePath("./a/b", fp), name = cache.substr(cache.rfind('/') + 1);
-  if (!RepackCache::saveAtomic(cache, fp, 0, {{"key", data.data(), data.size()}}))
+  if (!RepackCache::saveAtomic(cache, fp, {{"key", data.data(), data.size()}}))
     throw std::runtime_error("a cache in ./a/b was not written");
   if (filesIn(".") != std::set<std::string>{"a"} || filesIn("a/b") != std::set<std::string>{name})
     throw std::runtime_error("a cache in ./a/b made other files");
@@ -233,7 +232,7 @@ void checkFiles() {
   setAge(cache, 31);
   {
     RepackCache rc; // opening a cache makes it recent
-    if (!rc.openAndValidate(cache, fp, 0)) throw std::runtime_error("the cache in ./a/b does not open");
+    if (!rc.openAndValidate(cache, fp)) throw std::runtime_error("the cache in ./a/b does not open");
   }
   RepackCache::removeStale("./a/b");
   if (filesIn("a/b") != kept) throw std::runtime_error("removeStale() removed or kept the wrong files");
@@ -348,8 +347,7 @@ int main(int argc, char **argv) {
     std::fflush(stdout);
     {
       GgufModel model(gguf);
-      RepackCache::ModeFlags mf{};
-      const auto fp = RepackCache::computeFingerprint(model, mf);
+      const auto fp = RepackCache::computeFingerprint(model);
 
       // Read first 64 KB of valid cache file to synthesize corrupt variants.
       std::vector<uint8_t> head(65536);
@@ -370,7 +368,7 @@ int main(int argc, char **argv) {
       writeFileBytes(truncPath, head.data(), 20000);
       {
         RepackCache rc;
-        if (rc.openAndValidate(truncPath, fp, mf.pack()))
+        if (rc.openAndValidate(truncPath, fp))
           throw std::runtime_error("truncated cache unexpectedly validated");
       }
 
@@ -381,7 +379,7 @@ int main(int argc, char **argv) {
       writeFileBytes(verPath, badVer.data(), badVer.size());
       {
         RepackCache rc;
-        if (rc.openAndValidate(verPath, fp, mf.pack()))
+        if (rc.openAndValidate(verPath, fp))
           throw std::runtime_error("wrong-version cache unexpectedly validated");
       }
 
@@ -392,7 +390,7 @@ int main(int argc, char **argv) {
       writeFileBytes(manPath, badMan.data(), badMan.size());
       {
         RepackCache rc;
-        if (rc.openAndValidate(manPath, fp, mf.pack()))
+        if (rc.openAndValidate(manPath, fp))
           throw std::runtime_error("corrupt-manifest cache unexpectedly validated");
       }
 

@@ -12,7 +12,7 @@
 namespace q4e {
 
 // Persistent, 16 KB page-aligned on-disk cache for lossless target weight repacks
-// (DenseM2d, MoeNativePlanes, ExpertQ4, routerBf16, hc_inject, and dense tileView).
+// (DenseM2d, MoeNativePlanes, routerBf16 and hc_inject).
 // On a cache hit, the file is mmapped (PROT_READ, MAP_SHARED) and wrapped via
 // Gpu::wrap() / newBufferWithBytesNoCopy with zero copy and zero anonymous RAM.
 class RepackCache {
@@ -21,20 +21,6 @@ public:
   // Of the file's format, and of what computeFingerprint() does not cover: the router's and the F32
   // injection rows' layout.
   static constexpr uint32_t kVersion = 1;
-
-  struct ModeFlags {
-    bool useM2d = true;
-    bool useQ4 = true;
-    bool useM2dMoe = true;
-    bool fuseSharedM2d = true;
-    bool useTile = true;
-    bool groupExperts = true;
-
-    uint32_t pack() const {
-      return (uint32_t(useM2d) << 0) | (uint32_t(useQ4) << 1) | (uint32_t(useM2dMoe) << 2) |
-             (uint32_t(fuseSharedM2d) << 3) | (uint32_t(useTile) << 4) | (uint32_t(groupExperts) << 5);
-    }
-  };
 
   struct EntryMeta {
     uint64_t byteOffset = 0;
@@ -65,15 +51,15 @@ public:
   static std::string resolveCacheDir(bool useCacheOpt, const std::string &cacheDirOpt);
 
   // Computes the deterministic 256-bit fingerprint over schema version, what this build's packers
-  // make of a fixed tile, mode flags, GGUF shard sizes+mtimes, and all GGUF tensor metadata.
-  static std::array<uint8_t, 32> computeFingerprint(const GgufModel &model, const ModeFlags &flags);
+  // make of a fixed tile, GGUF shard sizes+mtimes, and all GGUF tensor metadata.
+  static std::array<uint8_t, 32> computeFingerprint(const GgufModel &model);
 
   // Returns `<cacheDir>/repack-v1-<16hex>.bin`.
   static std::string cacheFilePath(const std::string &cacheDir, const std::array<uint8_t, 32> &fingerprint);
 
   // Step 1: Opens, validates header/manifest/SHA-256, and mmaps an existing cache file (no Metal buffers yet).
   // Safe to call close() if entry-level validation fails before wrapIntoGpu().
-  bool openAndValidate(const std::string &path, const std::array<uint8_t, 32> &fingerprint, uint32_t modeFlags);
+  bool openAndValidate(const std::string &path, const std::array<uint8_t, 32> &fingerprint);
 
   // Removes what earlier runs left in `cacheDir`: files whose writer died before it finished, and
   // caches that no build has opened for 30 days (openAndValidate() renews a file's time).
@@ -92,7 +78,7 @@ public:
 
   // Atomically writes all items to `path` via `<path>.tmp.<pid>` + fsync + rename.
   // Gracefully returns false (and cleans up temp file) on any I/O, permission, or disk-space error.
-  static bool saveAtomic(const std::string &path, const std::array<uint8_t, 32> &fingerprint, uint32_t modeFlags,
+  static bool saveAtomic(const std::string &path, const std::array<uint8_t, 32> &fingerprint,
                          const std::vector<WriteItem> &items, uint64_t *outBytesWritten = nullptr);
 
   // Releases the mmap and fd. Must only be called after any MTLBuffers wrapping it are destroyed,

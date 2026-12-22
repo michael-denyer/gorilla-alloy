@@ -154,7 +154,6 @@ EngineOptions layerOptions(uint32_t L) {
   opt.allLayers = false;
   opt.layers = {L};
   opt.globals = false;
-  opt.groupExperts = getenv("LAYER_CHECK_PER_SLOT") == nullptr; // compare the two expert paths' output
   return opt;
 }
 

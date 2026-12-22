@@ -1,7 +1,6 @@
 #include "repack_cache.hpp"
 
 #include "dense_m2d_pack.hpp"
-#include "dense_repack.hpp"
 #include "hc_inject_pack.hpp"
 #include "moe_pack.hpp"
 
@@ -37,7 +36,7 @@ struct DiskHeader {
   uint32_t headerSize;
   uint32_t entrySize;
   uint32_t entryCount;
-  uint32_t modeFlags;
+  uint32_t reserved1;
   uint32_t reserved0;
   uint8_t fingerprint[32];
   uint64_t totalFileSize;
@@ -100,20 +99,6 @@ void shaUpdatePackers(CC_SHA256_CTX &ctx) {
     repackMoeNativeRange(t, out, 0, E);
     update();
   }
-  for (GgmlType ty : {GgmlType::IQ2_XS, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ3_S}) {
-    t.type = ty;
-    ExpertQ4 out{planes[0], planes[1], planes[2]};
-    repackExpertQ4Range(t, out, 0, E);
-    update();
-  }
-  denseRepackQ8_0(src.data(), dst.data(), K, N, K / 32 * 34);
-  update();
-  denseRepackIQ4_XS(src.data(), dst.data(), K, N, K / 256 * 136);
-  update();
-  denseRepackQ5_K(src.data(), dst.data(), K, N, K / 256 * 176);
-  update();
-  denseRepackQ6_K(src.data(), dst.data(), K, N, K / 256 * 210);
-  update();
   packHcInjectQ8(src.data(), 256 * 34, dst.data());
   update();
 }
@@ -216,14 +201,13 @@ std::string RepackCache::resolveCacheDir(bool useCacheOpt, const std::string &ca
   return {};
 }
 
-std::array<uint8_t, 32> RepackCache::computeFingerprint(const GgufModel &model, const ModeFlags &flags) {
+std::array<uint8_t, 32> RepackCache::computeFingerprint(const GgufModel &model) {
   CC_SHA256_CTX ctx;
   CC_SHA256_Init(&ctx);
   static const char kDomain[] = "q4e-repack-cache-v1";
   CC_SHA256_Update(&ctx, kDomain, CC_LONG(sizeof(kDomain)));
   shaUpdateU32(ctx, kVersion);
   shaUpdateU64(ctx, kPageSize);
-  shaUpdateU32(ctx, flags.pack());
 
   shaUpdatePackers(ctx);
 
@@ -266,8 +250,7 @@ std::string RepackCache::cacheFilePath(const std::string &cacheDir, const std::a
   return cacheDir + "/repack-v1-" + hex + ".bin";
 }
 
-bool RepackCache::openAndValidate(const std::string &path, const std::array<uint8_t, 32> &fingerprint,
-                                  uint32_t modeFlags) {
+bool RepackCache::openAndValidate(const std::string &path, const std::array<uint8_t, 32> &fingerprint) {
   close();
   int fd = ::open(path.c_str(), O_RDONLY);
   if (fd < 0) return false;
@@ -294,7 +277,7 @@ bool RepackCache::openAndValidate(const std::string &path, const std::array<uint
   std::memcpy(&hdr, base_, sizeof(hdr));
   if (std::memcmp(hdr.magic, kMagic, sizeof(kMagic)) != 0 || hdr.version != kVersion ||
       hdr.headerSize != sizeof(DiskHeader) || hdr.entrySize != sizeof(DiskEntry) || hdr.entryCount > kMaxEntries ||
-      hdr.modeFlags != modeFlags || std::memcmp(hdr.fingerprint, fingerprint.data(), 32) != 0 ||
+      std::memcmp(hdr.fingerprint, fingerprint.data(), 32) != 0 ||
       hdr.totalFileSize != fsize || hdr.manifestOffset != sizeof(DiskHeader)) {
     close();
     return false;
@@ -431,7 +414,7 @@ bool RepackCache::lookup(const std::string &key, BufView &outView, EntryMeta &ou
   return false;
 }
 
-bool RepackCache::saveAtomic(const std::string &path, const std::array<uint8_t, 32> &fingerprint, uint32_t modeFlags,
+bool RepackCache::saveAtomic(const std::string &path, const std::array<uint8_t, 32> &fingerprint,
                              const std::vector<WriteItem> &items, uint64_t *outBytesWritten) {
   if (path.empty() || items.size() > kMaxEntries) return false;
   const std::string dir = parentDir(path);
@@ -484,7 +467,7 @@ bool RepackCache::saveAtomic(const std::string &path, const std::array<uint8_t, 
   hdr.headerSize = sizeof(DiskHeader);
   hdr.entrySize = sizeof(DiskEntry);
   hdr.entryCount = uint32_t(entries.size());
-  hdr.modeFlags = modeFlags;
+  hdr.reserved1 = 0;
   hdr.reserved0 = 0;
   std::memcpy(hdr.fingerprint, fingerprint.data(), 32);
   hdr.totalFileSize = totalFileSize;

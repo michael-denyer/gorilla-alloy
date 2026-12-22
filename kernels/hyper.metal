@@ -217,12 +217,6 @@ kernel void moe_group(device const uint *ids [[buffer(0)]], device uint *groups 
     if (ids[s] == e) groups[at++] = s;
 }
 
-// act = bf16(bf16(up) * silu(bf16(gate))). Grid: count.
-kernel void swiglu(device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
-                   device float *act [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-  act[i] = bf16r(bf16r(up[i]) * silu(bf16r(gate[i])));
-}
-
 // branch[row][d] = bf16(sum over 9 slots in order of w * bf16(out)). Grid: (2048, rows).
 kernel void moe_combine(device const float *out [[buffer(0)]], device const float *weights [[buffer(1)]],
                         device float *branch [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {

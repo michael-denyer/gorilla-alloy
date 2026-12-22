@@ -49,8 +49,9 @@ $(BUILD)/tok_test: tools/tok_test.cpp $(CPP_SRC) | $(BUILD)
 $(BUILD)/dequant_test: tools/dequant_test.cpp src/gguf.cpp src/dequant.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
-$(BUILD)/matmul_test: tools/matmul_test.mm src/gpu.mm src/gguf.cpp src/dequant.cpp | $(BUILD)
-	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $^
+MATMUL_TEST_SRC := tools/matmul_test.mm src/gpu.mm src/gguf.cpp src/dequant.cpp
+$(BUILD)/matmul_test: $(MATMUL_TEST_SRC) $(HOST_HEADERS) | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(MATMUL_TEST_SRC)
 
 LAYOUT_TEST_SRC := tools/layout_test.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm
 $(BUILD)/layout_test: $(LAYOUT_TEST_SRC) $(HOST_HEADERS) | $(BUILD)
