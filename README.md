@@ -130,6 +130,8 @@ hf download incoai/Qwen4-35B-A3B-DFlash2 model.safetensors \
   --revision c5a9152602aa9af9165e518f1df3aa09688217fe
 ```
 
+The Metal kernels assume how the GPU lays out the elements of a cooperative tensor, which Metal leaves to each implementation, and they have been tested only on an Apple M5 Pro with macOS 27.3. At start-up, `gorilla-alloy` runs its matrix kernels on small test inputs and compares the results with answers computed on the CPU. On a Mac whose GPU lays the tensors out differently, the command line and the server stop with an error that says so, instead of printing nonsense.
+
 ### Install
 
 **Homebrew (Apple Silicon):**

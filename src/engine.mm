@@ -4,6 +4,7 @@
 #include "dense_m2d_pack.hpp"
 #include "dense_repack.hpp"
 #include "hc_inject_pack.hpp"
+#include "layout_check.hpp"
 #include "repack_cache.hpp"
 
 #include <cmath>
@@ -140,6 +141,7 @@ Engine::~Engine() = default;
 Engine::Engine(const std::string &gguf, const std::string &metallib, const EngineOptions &options)
     : model_(std::make_unique<GgufModel>(gguf)), repackCache_(std::make_unique<RepackCache>()),
       gpu_(std::make_unique<Gpu>(metallib)), options_(options) {
+  checkDecodeKernels(*gpu_);
   if (!options_.copyWeights)
     for (auto &f : model_->files) files_.push_back(gpu_->wrap(f.base, f.size));
 

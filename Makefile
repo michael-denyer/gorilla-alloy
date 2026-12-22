@@ -1,6 +1,6 @@
 VERSION := 0.1.0
 # The minimum macOS a build declares. Never go below 26.2: the kernels rely on the cooperative
-# tensor layout Apple uses from there, and with a 26.0 library the model prints nonsense.
+# tensor layout Apple uses from there, and a 26.0 library fails the start-up check in src/layout_check.mm.
 export MACOSX_DEPLOYMENT_TARGET := 27.3
 PREFIX ?= /usr/local
 DIST := dist
@@ -10,7 +10,7 @@ OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 FRAMEWORKS := -framework Metal -framework Foundation -framework IOSurface
 BUILD := build
 CPP_SRC := src/gguf.cpp src/tokenizer.cpp src/dequant.cpp src/safetensors.cpp src/reference.cpp src/draft_ref.cpp src/lookup.cpp
-MM_SRC := src/gpu.mm src/ane.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/bench.mm src/prefill.mm src/server.mm
+MM_SRC := src/gpu.mm src/ane.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/bench.mm src/prefill.mm src/server.mm
 KERNELS := $(wildcard kernels/*.metal)
 KERNEL_HEADERS := $(wildcard kernels/*.h) src/quant_tables.h src/types.h src/kernel_args.h
 # src/*.h are shared with the kernels (kernel_args.h's structs), so host binaries depend on them too.
@@ -43,7 +43,7 @@ $(BUILD)/dequant_test: tools/dequant_test.cpp src/gguf.cpp src/dequant.cpp | $(B
 $(BUILD)/matmul_test: tools/matmul_test.mm src/gpu.mm src/gguf.cpp src/dequant.cpp | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $^
 
-DRAFT_CHECK_SRC := tools/draft_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm src/draft.mm
+DRAFT_CHECK_SRC := tools/draft_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm
 $(BUILD)/draft_check: $(DRAFT_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(DRAFT_CHECK_SRC)
 
@@ -51,27 +51,27 @@ MATMUL_BENCH_SRC := tools/matmul_bench.mm src/gguf.cpp src/gpu.mm
 $(BUILD)/matmul_bench: $(MATMUL_BENCH_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(MATMUL_BENCH_SRC)
 
-PINNED_CHECK_SRC :=tools/pinned_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm
+PINNED_CHECK_SRC :=tools/pinned_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm
 $(BUILD)/pinned_check: $(PINNED_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(PINNED_CHECK_SRC)
 
-STEP_PROFILE_SRC :=tools/step_profile.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm
+STEP_PROFILE_SRC :=tools/step_profile.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm
 $(BUILD)/step_profile: $(STEP_PROFILE_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(STEP_PROFILE_SRC)
 
-GREEDY_TRACE_SRC := tools/greedy_trace.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm
+GREEDY_TRACE_SRC := tools/greedy_trace.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm
 $(BUILD)/greedy_trace: $(GREEDY_TRACE_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(GREEDY_TRACE_SRC)
 
-LAYER_CHECK_SRC := tools/layer_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm
+LAYER_CHECK_SRC := tools/layer_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm
 $(BUILD)/layer_check: $(LAYER_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(LAYER_CHECK_SRC)
 
-PREFILL_CHECK_SRC := tools/prefill_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm src/prefill.mm
+PREFILL_CHECK_SRC := tools/prefill_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/prefill.mm
 $(BUILD)/prefill_check: $(PREFILL_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(PREFILL_CHECK_SRC)
 
-CACHE_TEST_SRC := tools/cache_test.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm
+CACHE_TEST_SRC := tools/cache_test.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm
 $(BUILD)/cache_test: $(CACHE_TEST_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(CACHE_TEST_SRC)
 
@@ -114,7 +114,7 @@ $(BUILD)/lookup_test: tools/lookup_test.cpp src/lookup.cpp src/lookup.hpp | $(BU
 $(BUILD)/parser_test: tools/parser_test.cpp src/gguf.cpp src/safetensors.cpp src/tokenizer.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
-SAMPLE_CHECK_SRC := tools/sample_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/prefill.mm
+SAMPLE_CHECK_SRC := tools/sample_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/prefill.mm
 $(BUILD)/sample_check: $(SAMPLE_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(SAMPLE_CHECK_SRC)
 

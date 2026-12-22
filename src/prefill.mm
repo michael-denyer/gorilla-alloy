@@ -1,6 +1,7 @@
 #include "prefill.hpp"
 
 #include "encoder.hpp"
+#include "layout_check.hpp"
 #include "../kernels/prefill_args.h"
 #include "types.h"
 
@@ -135,6 +136,7 @@ uint32_t Prefill::defaultChunkSize() {
 
 Prefill::Prefill(Engine &eng) : eng_(eng) {
   Gpu &g = eng_.gpu();
+  checkPrefillKernels(g);
   const uint64_t R = kMaxChunk;
   const uint64_t B = kMaxBlocks;
   auto bf = [&](uint64_t n, const char *label) { return g.allocScratch(n * 2ull, label); };

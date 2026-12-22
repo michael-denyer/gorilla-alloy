@@ -2,6 +2,7 @@
 
 #include "dequant.hpp"
 #include "encoder.hpp"
+#include "layout_check.hpp"
 #include "quant_tables.h"
 
 #include <dispatch/dispatch.h>
@@ -166,6 +167,36 @@ void prepare(Encoder &enc, BufView x, BufView w, BufView invFreq, uint32_t rows,
 }
 } // namespace
 
+// draft_m2d for 8 and 16 rows. Every 64-weight group holds the codes 0 and 15, so the
+// packing's step is 1/16 and each weight, (code - 8) / 16, is exact.
+void checkDraftKernels(Gpu &gpu) {
+  constexpr uint32_t K = 512, N = 64;
+  ProbeRng rng;
+  std::vector<float> w(N * K);
+  for (uint32_t i = 0; i < N * K; ++i) w[i] = float(i % 64 < 2 ? (i % 64) * 15 : rng.in(0, 15)) / 16.0f - 0.5f;
+  const BufView tile = probeBuffer(gpu, uint64_t(N / 32) * (K / 64) * 1152);
+  for (uint32_t n = 0; n < N; ++n) packAf4TileRowF32(&w[n * K], K, n & 31u, tile.host, n >> 5);
+  Encoder enc(gpu);
+  std::vector<KernelProbe> probes;
+  for (const uint32_t rows : {8u, 16u}) {
+    std::vector<float> x(rows * K);
+    for (float &v : x) v = rng.eighth();
+    KernelProbe p{rows <= 8 ? "draft_m2d_af4_sg8_r8" : "draft_m2d_af4_sg8_r16", probeBuffer(gpu, rows * N * 2), true,
+                  std::vector<float>(rows * N), 1e-3};
+    for (uint32_t r = 0; r < rows; ++r)
+      for (uint32_t n = 0; n < N; ++n) {
+        double s = 0;
+        for (uint32_t k = 0; k < K; ++k) s += double(x[r * K + k]) * w[n * K + k];
+        p.expected[r * N + n] = roundBf16(float(s));
+      }
+    const DraftM2dArgsHost a{K, N, rows, K, N};
+    enc.dispatch(p.kernel, {tile, bf16ProbeBuffer(gpu, x), p.out}, MTLSizeMake(N / 32, 1, 1), MTLSizeMake(256, 1, 1),
+                 &a, sizeof a);
+    probes.push_back(std::move(p));
+  }
+  requireProbes(enc, probes);
+}
+
 Weight DraftModel::bf16(const std::string &name, uint32_t N, uint32_t K) {
   const auto &e = weights_.tensor(name, {N, K});
   auto t = std::make_unique<Tensor>();
@@ -205,6 +236,7 @@ BufView DraftModel::f32(const std::string &name, const std::vector<uint64_t> &sh
 DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &target, bool fourBit)
     : gpu_(gpu), weights_(weights), fourBit_(fourBit), embedding_(target.tensor("token_embd.weight")),
       file_(gpu.wrap(weights.base(), weights.size())) {
+  checkDraftKernels(gpu);
   const auto loadAf4 = [&](const std::string &name, uint32_t N, uint32_t K) -> Af4Mat {
     const auto &e = weights.tensor(name, {N, K});
     Af4Mat w;
