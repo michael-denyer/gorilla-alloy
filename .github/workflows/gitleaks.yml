@@ -42,13 +42,15 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP/bin" gitleaks
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # Scans only the commits this event adds; falls back to full history when
-      # the base commit is absent (first push of a branch, force push).
+      # the base commit is absent (first push of a branch, force push). git log
+      # hides merge diffs by default, so ask for them: a secret can be added
+      # while resolving a merge.
       - name: Scan new commits
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            gitleaks git --redact --no-banner --verbose --log-opts="$BASE_SHA..HEAD"
+            gitleaks git --redact --no-banner --verbose --log-opts="--diff-merges=first-parent $BASE_SHA..HEAD"
           else
-            gitleaks git --redact --no-banner --verbose
+            gitleaks git --redact --no-banner --verbose --log-opts="--diff-merges=first-parent --full-history --all"
           fi
