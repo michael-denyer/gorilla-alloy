@@ -242,6 +242,8 @@ Accepted by every command:
 | `--no-cache` | `GORILLA_ALLOY_NO_CACHE=1` | off | Disable the persistent repack cache and repack in memory |
 | `--cors-origin ORIGIN` | — | none | `serve` only: the web page origin that may use the server, or `*` for all |
 
+`--` ends these flags, so `gorilla-alloy greedy -- --model` takes `--model` as its prompt.
+
 *(Legacy `MAC_ALLOY_*` and `Q4E_*` environment variables are still accepted as fallbacks.)*
 
 ---

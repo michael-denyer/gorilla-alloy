@@ -143,6 +143,7 @@ int usage() {
                "    --max-context N          KV/QSA context length (default 32768)\n"
                "    --cache-dir PATH         repack cache directory (default $HOME/.cache/gorilla-alloy; env GORILLA_ALLOY_CACHE_DIR)\n"
                "    --no-cache               disable persistent repack cache (env GORILLA_ALLOY_NO_CACHE=1)\n"
+               "    --                       ends these flags, so that TEXT can be one of them\n"
                "  gorilla-alloy --version            print version\n"
                "  gorilla-alloy --help               print this help\n"
                "  gorilla-alloy replay TD DL [ROWS] [LOOKUP_ROWS]\n"
