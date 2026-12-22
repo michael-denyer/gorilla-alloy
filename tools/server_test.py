@@ -19,7 +19,7 @@ Verifies:
      before the stop string with finish_reason="stop".
   9. max_tokens enforcement with finish_reason="length", and replies that stay valid
      UTF-8 when the limit cuts a character.
- 10. A client that stops reading its stream does not hold up the others.
+ 10. A client that stops reading its stream, or leaves, does not hold up the others.
  11. Clean SIGTERM shutdown (exit code 0).
 
 Standard library only (Python 3.9+).
@@ -180,6 +180,28 @@ def check_stalled_reader(host, port, base):
     return waited
 
 
+def check_abandoned_requests(host, port, base):
+    """A client that leaves frees the model early, and nothing of its request reaches the next reply."""
+    question = "Name the three primary colours."
+    expected = content(chat(base, question, max_tokens=32))
+    ledger = " ".join(f"Entry {i}: crate {i * 7919 % 1000} moved to bay {i * 104729 % 97}." for i in range(450))
+    waits = {}
+    for stage, prompt, limit in (("prompt", ledger, 1), ("reply", "Write a long essay about the ocean.", 400)):
+        t0 = time.monotonic()
+        chat(base, prompt, max_tokens=limit)
+        full = time.monotonic() - t0
+        abandoned = start_chat(host, port, prompt, max_tokens=limit)
+        time.sleep(0.2)
+        abandoned.close()
+        t0 = time.monotonic()
+        reply = content(chat(base, question, max_tokens=32))
+        waited = time.monotonic() - t0
+        assert reply == expected, f"abandoned during the {stage}, then answered {reply!r} instead of {expected!r}"
+        assert waited < full / 2, f"abandoned during the {stage}: waited {waited:.2f}s of its {full:.2f}s"
+        waits[stage] = f"{waited:.2f}s of {full:.2f}s"
+    return waits
+
+
 def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, four_bit):
     cmd = [
         q4e_bin,
@@ -207,7 +229,7 @@ def main():
     ap.add_argument("--port", type=int, default=0, help="port (0 = auto free port)")
     ap.add_argument("--model", default=None, help="optional --model PATH")
     ap.add_argument("--draft", default=None, help="optional --draft PATH")
-    ap.add_argument("--max-context", type=int, default=4096)
+    ap.add_argument("--max-context", type=int, default=16384)
     ap.add_argument("--rows", type=int, default=7)
     ap.add_argument("--lookup-rows", type=int, default=15)
     ap.add_argument("--four-bit-draft", type=int, default=1)
@@ -665,9 +687,11 @@ def main():
         )
 
         # 10. One client cannot hold up the others
-        print("[10/11] Testing a client that stops reading...", flush=True)
+        print("[10/11] Testing clients that stop reading or leave...", flush=True)
         waited = check_stalled_reader(args.host, port, base)
         print(f"      stalled stream: next client answered in {waited:.2f}s, stream complete afterwards", flush=True)
+        waits = check_abandoned_requests(args.host, port, base)
+        print(f"      abandoned prompt: next client answered in {waits['prompt']}; reply: {waits['reply']}", flush=True)
 
         # 11. Clean SIGTERM shutdown
         print("[11/11] Testing clean SIGTERM shutdown...", flush=True)
