@@ -2,6 +2,7 @@
 
 #include "dequant.hpp"
 #include "encoder.hpp"
+#include "layout_check.hpp"
 #include "quant_tables.h"
 
 #include <dispatch/dispatch.h>
@@ -166,19 +167,48 @@ void prepare(Encoder &enc, BufView x, BufView w, BufView invFreq, uint32_t rows,
 }
 } // namespace
 
-Weight DraftModel::bf16(const std::string &name, bool) {
-  const auto &e = weights_.tensor(name);
-  if (e.dtype != "BF16" || e.shape.size() != 2) throw std::runtime_error("draft weight " + name + " is not 2-D BF16");
+// draft_m2d for 8 and 16 rows. Every 64-weight group holds the codes 0 and 15, so the
+// packing's step is 1/16 and each weight, (code - 8) / 16, is exact.
+void checkDraftKernels(Gpu &gpu) {
+  constexpr uint32_t K = 512, N = 64;
+  ProbeRng rng;
+  std::vector<float> w(N * K);
+  for (uint32_t i = 0; i < N * K; ++i) w[i] = float(i % 64 < 2 ? (i % 64) * 15 : rng.in(0, 15)) / 16.0f - 0.5f;
+  const BufView tile = probeBuffer(gpu, uint64_t(N / 32) * (K / 64) * 1152);
+  for (uint32_t n = 0; n < N; ++n) packAf4TileRowF32(&w[n * K], K, n & 31u, tile.host, n >> 5);
+  Encoder enc(gpu);
+  std::vector<KernelProbe> probes;
+  for (const uint32_t rows : {8u, 16u}) {
+    std::vector<float> x(rows * K);
+    for (float &v : x) v = rng.eighth();
+    KernelProbe p{rows <= 8 ? "draft_m2d_af4_sg8_r8" : "draft_m2d_af4_sg8_r16", probeBuffer(gpu, rows * N * 2), true,
+                  std::vector<float>(rows * N), 1e-3};
+    for (uint32_t r = 0; r < rows; ++r)
+      for (uint32_t n = 0; n < N; ++n) {
+        double s = 0;
+        for (uint32_t k = 0; k < K; ++k) s += double(x[r * K + k]) * w[n * K + k];
+        p.expected[r * N + n] = roundBf16(float(s));
+      }
+    const DraftM2dArgsHost a{K, N, rows, K, N};
+    enc.dispatch(p.kernel, {tile, bf16ProbeBuffer(gpu, x), p.out}, MTLSizeMake(N / 32, 1, 1), MTLSizeMake(256, 1, 1),
+                 &a, sizeof a);
+    probes.push_back(std::move(p));
+  }
+  requireProbes(enc, probes);
+}
+
+Weight DraftModel::bf16(const std::string &name, uint32_t N, uint32_t K) {
+  const auto &e = weights_.tensor(name, {N, K});
   auto t = std::make_unique<Tensor>();
   t->name = name;
-  t->dims = {e.shape[1], e.shape[0]};
+  t->dims = {K, N};
   t->type = GgmlType::BF16;
   t->bytes = e.bytes;
   t->data = e.data;
   Weight w;
   w.t = t.get();
-  w.K = uint32_t(e.shape[1]);
-  w.N = uint32_t(e.shape[0]);
+  w.K = K;
+  w.N = N;
   w.rowBytes = uint64_t(w.K) * 2;
   w.expertBytes = w.rowBytes * w.N;
   if (e.offset % 4 == 0) {
@@ -191,9 +221,8 @@ Weight DraftModel::bf16(const std::string &name, bool) {
   return w;
 }
 
-BufView DraftModel::f32(const std::string &name) {
-  const auto &e = weights_.tensor(name);
-  if (e.dtype != "BF16") throw std::runtime_error("draft vector " + name + " is not BF16");
+BufView DraftModel::f32(const std::string &name, const std::vector<uint64_t> &shape) {
+  const auto &e = weights_.tensor(name, shape);
   BufView out = gpu_.alloc(e.bytes * 2, name.c_str());
   auto *dst = reinterpret_cast<float *>(out.host);
   for (uint64_t i = 0; i < e.bytes / 2; ++i) {
@@ -207,11 +236,9 @@ BufView DraftModel::f32(const std::string &name) {
 DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &target, bool fourBit)
     : gpu_(gpu), weights_(weights), fourBit_(fourBit), embedding_(target.tensor("token_embd.weight")),
       file_(gpu.wrap(weights.base(), weights.size())) {
-  const auto loadAf4 = [&](const std::string &name) -> Af4Mat {
-    const auto &e = weights.tensor(name);
-    if (e.dtype != "BF16" || e.shape.size() != 2) throw std::runtime_error("draft weight " + name + " is not 2-D BF16");
-    const uint32_t K = uint32_t(e.shape[1]), N = uint32_t(e.shape[0]);
-    if (K % 64 || N % 32) throw std::runtime_error(name + ": shape not AF4G64 tile aligned");
+  checkDraftKernels(gpu);
+  const auto loadAf4 = [&](const std::string &name, uint32_t N, uint32_t K) -> Af4Mat {
+    const auto &e = weights.tensor(name, {N, K});
     Af4Mat w;
     w.K = K;
     w.N = N;
@@ -224,13 +251,10 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
     return w;
   };
   const auto loadAf4Fused3 = [&](const std::string &n0, const std::string &n1, const std::string &n2) -> Af4Mat {
-    const auto &e0 = weights.tensor(n0);
-    const auto &e1 = weights.tensor(n1);
-    const auto &e2 = weights.tensor(n2);
-    const uint32_t K = uint32_t(e0.shape[1]);
-    const uint32_t N0 = uint32_t(e0.shape[0]), N1 = uint32_t(e1.shape[0]), N2 = uint32_t(e2.shape[0]);
-    const uint32_t N = N0 + N1 + N2;
-    if (K % 64 || N % 32) throw std::runtime_error("fused draft QKV shape not aligned");
+    constexpr uint32_t K = H, N0 = H, N1 = kKv, N = N0 + 2 * kKv;
+    const auto &e0 = weights.tensor(n0, {N0, K});
+    const auto &e1 = weights.tensor(n1, {N1, K});
+    const auto &e2 = weights.tensor(n2, {kKv, K});
     Af4Mat w;
     w.K = K;
     w.N = N;
@@ -259,16 +283,16 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
     Layer l;
     if (fourBit_) {
       Af4Layer ql;
-      ql.attnDyn = loadAf4(b + "attention_conv.kernel_projection.weight");
+      ql.attnDyn = loadAf4(b + "attention_conv.kernel_projection.weight", kDyn, H);
       ql.qkv = loadAf4Fused3(b + "self_attn.q_proj.weight", b + "self_attn.k_proj.weight", b + "self_attn.v_proj.weight");
       const uint64_t kvByteOff = uint64_t(H / 32u) * (H / 64u) * 1152u;
       const uint64_t kvBytes = uint64_t((2 * kKv) / 32u) * (H / 64u) * 1152u;
       std::memcpy(af4CtxKvAll_.tile.host + uint64_t(L) * kvBytes, ql.qkv.tile.host + kvByteOff, kvBytes);
-      ql.o = loadAf4(b + "self_attn.o_proj.weight");
-      ql.mlpDyn = loadAf4(b + "mlp_conv.kernel_projection.weight");
-      ql.gate = loadAf4(b + "mlp.gate_proj.weight");
-      ql.up = loadAf4(b + "mlp.up_proj.weight");
-      ql.down = loadAf4(b + "mlp.down_proj.weight");
+      ql.o = loadAf4(b + "self_attn.o_proj.weight", H, H);
+      ql.mlpDyn = loadAf4(b + "mlp_conv.kernel_projection.weight", kDyn, H);
+      ql.gate = loadAf4(b + "mlp.gate_proj.weight", kInter, H);
+      ql.up = loadAf4(b + "mlp.up_proj.weight", kInter, H);
+      ql.down = loadAf4(b + "mlp.down_proj.weight", H, kInter);
       const uint64_t ringLayerBytes = uint64_t(kWindow) * kKv * 2;
       ql.ringKBf16 = {ringKAllBf16_.buffer, ringKAllBf16_.offset + uint64_t(L) * ringLayerBytes,
                       ringKAllBf16_.host + uint64_t(L) * ringLayerBytes};
@@ -276,38 +300,38 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
                       ringVAllBf16_.host + uint64_t(L) * ringLayerBytes};
       af4Layers_.push_back(ql);
     } else {
-      l.attnDyn = bf16(b + "attention_conv.kernel_projection.weight", false);
-      l.q = bf16(b + "self_attn.q_proj.weight", false);
-      l.k = bf16(b + "self_attn.k_proj.weight", false);
-      l.v = bf16(b + "self_attn.v_proj.weight", false);
-      l.o = bf16(b + "self_attn.o_proj.weight", false);
-      l.mlpDyn = bf16(b + "mlp_conv.kernel_projection.weight", false);
-      l.gate = bf16(b + "mlp.gate_proj.weight", false);
-      l.up = bf16(b + "mlp.up_proj.weight", false);
-      l.down = bf16(b + "mlp.down_proj.weight", false);
+      l.attnDyn = bf16(b + "attention_conv.kernel_projection.weight", kDyn, H);
+      l.q = bf16(b + "self_attn.q_proj.weight", H, H);
+      l.k = bf16(b + "self_attn.k_proj.weight", kKv, H);
+      l.v = bf16(b + "self_attn.v_proj.weight", kKv, H);
+      l.o = bf16(b + "self_attn.o_proj.weight", H, H);
+      l.mlpDyn = bf16(b + "mlp_conv.kernel_projection.weight", kDyn, H);
+      l.gate = bf16(b + "mlp.gate_proj.weight", kInter, H);
+      l.up = bf16(b + "mlp.up_proj.weight", kInter, H);
+      l.down = bf16(b + "mlp.down_proj.weight", H, kInter);
       l.ringK = gpu.alloc(uint64_t(kWindow) * kKv * 4, "draft ring K");
       l.ringV = gpu.alloc(uint64_t(kWindow) * kKv * 4, "draft ring V");
     }
-    l.inNorm = f32(b + "input_layernorm.weight");
-    l.postNorm = f32(b + "post_attention_layernorm.weight");
-    l.qNorm = f32(b + "self_attn.q_norm.weight");
-    l.kNorm = f32(b + "self_attn.k_norm.weight");
+    l.inNorm = f32(b + "input_layernorm.weight", {H});
+    l.postNorm = f32(b + "post_attention_layernorm.weight", {H});
+    l.qNorm = f32(b + "self_attn.q_norm.weight", {128});
+    l.kNorm = f32(b + "self_attn.k_norm.weight", {128});
     if (fourBit_) std::memcpy(kNormAll_.host + uint64_t(L) * 128u * 4, l.kNorm.host, 128u * 4);
-    l.attnBase = f32(b + "attention_conv.base_kernel");
-    l.mlpBase = f32(b + "mlp_conv.base_kernel");
+    l.attnBase = f32(b + "attention_conv.base_kernel", {2, 2, H});
+    l.mlpBase = f32(b + "mlp_conv.base_kernel", {2, 2, H});
     layers_.push_back(l);
   }
   if (fourBit_) {
-    af4Fc_ = loadAf4("fc.weight");
-    af4Sel_ = loadAf4("candidate_selector.hidden_projection.weight");
+    af4Fc_ = loadAf4("fc.weight", H, kCaptureWidth);
+    af4Sel_ = loadAf4("candidate_selector.hidden_projection.weight", kSel, H);
   } else {
-    fc_ = bf16("fc.weight", false);
-    selector_ = bf16("candidate_selector.hidden_projection.weight", false);
+    fc_ = bf16("fc.weight", H, kCaptureWidth);
+    selector_ = bf16("candidate_selector.hidden_projection.weight", kSel, H);
   }
-  hiddenNorm_ = f32("hidden_norm.weight");
-  finalNorm_ = f32("norm.weight");
+  hiddenNorm_ = f32("hidden_norm.weight", {H});
+  finalNorm_ = f32("norm.weight", {H});
   const auto codebook = [&](const std::string &name) -> BufView {
-    const auto &e = weights.tensor(name);
+    const auto &e = weights.tensor(name, {target.tensor("output.weight").dims[1], kSel});
     if (e.offset % 4) throw std::runtime_error(name + " is not 4-byte aligned");
     return {file_.buffer, e.offset, file_.host + e.offset};
   };
@@ -688,6 +712,7 @@ void DraftModel::saveSnapshot(Snapshot &snap) const {
     [blit endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    throwIfFailed(cb);
   }
   snap.length = length_;
 }
@@ -716,6 +741,7 @@ void DraftModel::restoreSnapshot(const Snapshot &snap) {
     [blit endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    throwIfFailed(cb);
   }
   length_ = snap.length;
 }

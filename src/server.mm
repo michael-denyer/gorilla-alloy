@@ -39,6 +39,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -49,11 +50,18 @@ constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
 constexpr int kIoTimeoutSec = 30; // without progress by the client; not applied while generating
 constexpr int kMaxJsonDepth = 64;
+constexpr size_t kMaxModelBytes = 1024; // every chunk of a stream repeats the name
 constexpr uint32_t kDefaultMaxTokens = 512;
 
 volatile sig_atomic_t gStopRequested = 0;
 
-void handleSignal(int) { gStopRequested = 1; }
+// The first signal lets the requests in progress finish, the second one does not.
+void handleSignal(int signal) {
+  if (gStopRequested) ::_exit(128 + signal);
+  gStopRequested = 1;
+}
+
+std::string gCorsHeader; // of every reply; set before the first connection
 
 // ------------------------------------------------------------------ JSON
 
@@ -425,6 +433,7 @@ const char *statusText(int code) {
   case 200: return "OK";
   case 204: return "No Content";
   case 400: return "Bad Request";
+  case 403: return "Forbidden";
   case 404: return "Not Found";
   case 405: return "Method Not Allowed";
   case 413: return "Payload Too Large";
@@ -502,16 +511,18 @@ void sendJson(int fd, int status, const std::string &body) {
   oss << "HTTP/1.1 " << status << " " << statusText(status) << "\r\n"
       << "Content-Type: application/json\r\n"
       << "Content-Length: " << body.size() << "\r\n"
-      << "Access-Control-Allow-Origin: *\r\n"
+      << gCorsHeader
       << "Connection: close\r\n\r\n"
       << body;
   sendAll(fd, oss.str());
 }
 
+std::string errorBody(const std::string &type, const std::string &message) {
+  return "{\"error\":{\"message\":" + jsonEscape(message) + ",\"type\":" + jsonEscape(type) + "}}";
+}
+
 void sendError(int fd, int status, const std::string &type, const std::string &message) {
-  const std::string body =
-      "{\"error\":{\"message\":" + jsonEscape(message) + ",\"type\":" + jsonEscape(type) + "}}";
-  sendJson(fd, status, body);
+  sendJson(fd, status, errorBody(type, message));
 }
 
 std::string toLowerAscii(std::string s) {
@@ -727,6 +738,7 @@ ChatRequest parseChatRequest(const std::string &body, const std::string &default
   req.model = defaultModel;
   if (const JsonValue *m = root.get("model"); m && !m->isNull()) {
     if (!m->isString()) throw std::runtime_error("model must be a string");
+    if (m->str.size() > kMaxModelBytes) throw std::runtime_error("model is too long");
     req.model = m->str;
   }
 
@@ -817,34 +829,27 @@ ChatRequest parseChatRequest(const std::string &body, const std::string &default
   return req;
 }
 
-// Formats messages with the Qwen4 chat template (docs/spec/reference_setup.md §2.3).
-// For a single user message with reasoning_effort="off", this produces the exact
-// string of chatTokens(tok, text) in src/tokenizer.cpp.
-std::string formatChatPrompt(const ChatRequest &req) {
-  std::string out;
-  out += "<|im_start|>system\nReasoning effort is set to " + req.reasoningEffort + ".<|im_end|>\n";
+// The messages in the Qwen4 chat template (docs/spec/reference_setup.md §2.3).
+// For a single user message with reasoning_effort="off", these are the tokens
+// of chatTokens(tok, text) in src/tokenizer.cpp.
+std::vector<uint32_t> chatPrompt(const Tokenizer &tok, const ChatRequest &req) {
+  std::vector<uint32_t> out;
+  appendTurn(tok, "system", "Reasoning effort is set to " + req.reasoningEffort + ".", out);
   for (const ChatMessage &m : req.messages) {
     if (m.role == "system" || m.role == "developer") {
-      out += "<|im_start|>system\n" + m.content + "<|im_end|>\n";
+      appendTurn(tok, "system", m.content, out);
     } else if (m.role == "user") {
-      out += "<|im_start|>user\n" + m.content + "<|im_end|>\n";
+      appendTurn(tok, "user", m.content, out);
     } else if (m.role == "assistant") {
-      out += "<|im_start|>assistant\n";
-      if (!m.reasoningContent.empty()) {
-        out += "<think>" + m.reasoningContent + "</think>" + m.content;
-      } else if (m.content.rfind("<think>", 0) == 0) {
-        out += m.content;
-      } else {
-        out += "<think></think>" + m.content;
-      }
-      out += "<|im_end|>\n";
+      const bool hasThoughts = m.reasoningContent.empty() && m.content.rfind("<think>", 0) == 0;
+      appendTurn(tok, "assistant", (hasThoughts ? "" : "<think>" + m.reasoningContent + "</think>") + m.content, out);
     } else {
       throw std::runtime_error("unsupported message role: " + m.role);
     }
   }
-  out += "<|im_start|>assistant\n";
-  if (req.reasoningEffort == "off") out += "<think></think>";
-  else out += "<think>";
+  const std::string thoughts = req.reasoningEffort == "off" ? "<think></think>" : "<think>";
+  const auto reply = tok.encode("<|im_start|>assistant\n" + thoughts);
+  out.insert(out.end(), reply.begin(), reply.end());
   return out;
 }
 
@@ -872,6 +877,8 @@ std::string deriveModelId(const std::string &path) {
 
 struct StopEarly {};
 
+const std::string kThinkEnd = "</think>"; // the model's token between its reasoning and its answer
+
 struct ServerState {
   ServerOptions opts;
   std::string modelId;
@@ -898,6 +905,8 @@ struct ServerState {
   int activeConns = 0;
 };
 
+// Waits for the draft-ahead commands that an abandoned reply leaves running. The next request resets or
+// restores the engine and the draft, so nothing else of the reply has to be undone.
 void drainGpuQueue(Engine &engine) {
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [engine.gpu().queue() commandBuffer];
@@ -972,9 +981,9 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     return;
   }
 
-  std::string promptText;
+  std::vector<uint32_t> promptIds;
   try {
-    promptText = formatChatPrompt(req);
+    promptIds = chatPrompt(*st.tokenizer, req);
   } catch (const std::exception &e) {
     sendError(fd, 400, "invalid_request_error", e.what());
     return;
@@ -993,7 +1002,6 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
   for (const std::string &s : req.stop) maxStopLen = std::max(maxStopLen, s.size());
 
   @autoreleasepool {
-    const std::vector<uint32_t> promptIds = st.tokenizer->encode(promptText);
     if (promptIds.empty()) {
       sendError(fd, 400, "invalid_request_error", "encoded prompt is empty");
       return;
@@ -1007,13 +1015,23 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     const uint32_t maxAvail = st.engine->maxContext() - uint32_t(promptIds.size()) - Engine::kMaxRows;
     const uint32_t effectiveMax = std::min(req.maxTokens, maxAvail);
 
+    bool thinking = req.reasoningEffort != "off"; // until the model closes its reasoning
+    uint32_t thinkEnd = 0;
+    if (thinking) {
+      try {
+        thinkEnd = st.tokenizer->id(kThinkEnd);
+      } catch (const std::exception &e) {
+        sendError(fd, 500, "internal_error", e.what());
+        return;
+      }
+    }
+
     if (req.stream) {
       const std::string hdr =
           "HTTP/1.1 200 OK\r\n"
           "Content-Type: text/event-stream\r\n"
-          "Cache-Control: no-cache\r\n"
-          "Access-Control-Allow-Origin: *\r\n"
-          "Connection: close\r\n\r\n";
+          "Cache-Control: no-cache\r\n" +
+          gCorsHeader + "Connection: close\r\n\r\n";
       if (!sendAll(fd, hdr)) return;
 
       const std::string roleChunk =
@@ -1035,20 +1053,27 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     bool gotFirst = false;
 
     std::string pending;
-    std::string fullContent;
+    std::string fullReasoning, fullContent;
     SendQueue unsent;
     uint32_t emittedTokens = 0;
     bool stoppedByUserStop = false;
     bool clientDisconnected = false;
 
-    auto sendSseDelta = [&](const std::string &text) -> bool {
-      if (text.empty()) return true;
+    // Moves the first n bytes of `pending` into the reply. False once the client is gone.
+    auto emitText = [&](size_t n) -> bool {
+      if (!n) return true;
+      const std::string text = pending.substr(0, n);
+      pending.erase(0, n);
+      if (!req.stream) {
+        (thinking ? fullReasoning : fullContent) += text;
+        return true;
+      }
       unsent.append(
           "data: {\"id\":" + jsonEscape(reqId) +
           ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
           ",\"model\":" + jsonEscape(req.model) +
-          ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + jsonEscape(text) +
-          "},\"finish_reason\":null}]}\n\n");
+          ",\"choices\":[{\"index\":0,\"delta\":{" + (thinking ? "\"reasoning_content\":" : "\"content\":") +
+          jsonEscape(text) + "},\"finish_reason\":null}]}\n\n");
       return unsent.sendReady(fd);
     };
 
@@ -1067,50 +1092,23 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       ++emittedTokens;
       pending += st.tokenizer->decode(token);
 
-      if (!req.stop.empty()) {
-        const size_t matchPos = findStopMatch(pending, req.stop);
-        if (matchPos != std::string::npos) {
-          const std::string before = pending.substr(0, matchPos);
-          pending.clear();
-          if (req.stream) {
-            if (!sendSseDelta(before)) clientDisconnected = true;
-          } else {
-            fullContent += before;
-          }
-          stoppedByUserStop = true;
-          throw StopEarly{};
-        }
+      if (const size_t matchPos = findStopMatch(pending, req.stop); matchPos != std::string::npos) {
+        clientDisconnected = !emitText(matchPos);
+        pending.clear();
+        stoppedByUserStop = true;
+        throw StopEarly{};
+      }
+      if (thinking && token == thinkEnd) {
+        pending.resize(pending.size() - kThinkEnd.size());
+        clientDisconnected = !emitText(pending.size());
+        thinking = false;
+      } else {
         // Hold back at most (maxStopLen - 1) bytes so a split stop sequence is never flushed.
         const size_t keep = maxStopLen > 1 ? (maxStopLen - 1) : 0;
-        if (pending.size() > keep) {
-          const size_t safeBytes = completeUtf8Prefix(pending.substr(0, pending.size() - keep));
-          if (safeBytes > 0) {
-            const std::string chunk = pending.substr(0, safeBytes);
-            pending.erase(0, safeBytes);
-            if (req.stream) {
-              if (!sendSseDelta(chunk)) {
-                clientDisconnected = true;
-                throw StopEarly{};
-              }
-            } else {
-              fullContent += chunk;
-            }
-          }
-        }
-      } else if (req.stream) {
-        const size_t safeBytes = completeUtf8Prefix(pending);
-        if (safeBytes > 0) {
-          const std::string chunk = pending.substr(0, safeBytes);
-          pending.erase(0, safeBytes);
-          if (!sendSseDelta(chunk)) {
-            clientDisconnected = true;
-            throw StopEarly{};
-          }
-        }
-      } else {
-        fullContent += pending;
-        pending.clear();
+        if (pending.size() > keep)
+          clientDisconnected = !emitText(completeUtf8Prefix(pending.substr(0, pending.size() - keep)));
       }
+      if (clientDisconnected) throw StopEarly{};
     };
 
     auto prefixMatches = [](const std::vector<uint32_t> &cached, const std::vector<uint32_t> &prompt) -> bool {
@@ -1118,23 +1116,21 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
              std::memcmp(cached.data(), prompt.data(), cached.size() * sizeof(uint32_t)) == 0;
     };
     uint32_t reuseTokens = 0;
-    if (st.liveValid && st.engine->position() == st.draft->contextLength() &&
-        prefixMatches(st.engine->history(), promptIds)) {
-      st.engine->flushPending();
-      reuseTokens = st.engine->position();
-    } else if (st.promptSnap.valid() && prefixMatches(st.promptSnap.tokens, promptIds)) {
-      st.engine->restoreSnapshot(st.promptSnap);
-      st.draft->restoreSnapshot(st.draftPromptSnap);
-      reuseTokens = uint32_t(st.promptSnap.tokens.size());
-    } else {
-      st.promptSnap.clear();
-      st.liveValid = false;
-      reuseTokens = 0;
-    }
-
     GenerationStats stats;
     bool threwEarly = false;
     try {
+      if (st.liveValid && st.engine->position() == st.draft->contextLength() &&
+          prefixMatches(st.engine->history(), promptIds)) {
+        st.engine->flushPending();
+        reuseTokens = st.engine->position();
+      } else if (st.promptSnap.valid() && prefixMatches(st.promptSnap.tokens, promptIds)) {
+        st.engine->restoreSnapshot(st.promptSnap);
+        st.draft->restoreSnapshot(st.draftPromptSnap);
+        reuseTokens = uint32_t(st.promptSnap.tokens.size());
+      } else {
+        st.promptSnap.clear();
+        st.liveValid = false;
+      }
       stats = st.speculator->generate(
           promptIds, effectiveMax, st.opts.policy, emitToken, req.sampling, reuseTokens, [&]() {
             st.engine->saveSnapshot(st.promptSnap);
@@ -1143,21 +1139,19 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
           stopIfClientGone);
     } catch (const StopEarly &) {
       threwEarly = true;
-      // Ensure any async draft-ahead command buffer finishes before resetting buffers.
       drainGpuQueue(*st.engine);
-      st.engine->reset();
-      st.draft->reset();
-      st.promptSnap.clear();
-      st.liveValid = false;
+      st.liveValid = false; // promptSnap stays: nothing after it was saved changed what it relies on
     } catch (const std::exception &e) {
       drainGpuQueue(*st.engine);
-      st.engine->reset();
-      st.draft->reset();
       st.promptSnap.clear();
       st.liveValid = false;
       lock.unlock();
-      if (req.stream) unsent.flush(fd);
-      else sendError(fd, 500, "internal_error", e.what());
+      if (req.stream) {
+        unsent.append("data: " + errorBody("internal_error", e.what()) + "\n\n");
+        unsent.flush(fd);
+      } else {
+        sendError(fd, 500, "internal_error", e.what());
+      }
       return;
     }
 
@@ -1169,14 +1163,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     if (clientDisconnected) return;
 
     // Flush any remaining buffered bytes (normal completion).
-    if (!pending.empty()) {
-      if (req.stream) {
-        if (!sendSseDelta(pending)) return;
-      } else {
-        fullContent += pending;
-      }
-      pending.clear();
-    }
+    if (!emitText(pending.size())) return;
 
     const auto tEnd = Clock::now();
     const uint32_t promptTokens = uint32_t(promptIds.size());
@@ -1215,12 +1202,14 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       return;
     }
 
+    const std::string reasoning =
+        fullReasoning.empty() ? "" : ",\"reasoning_content\":" + jsonEscape(fullReasoning);
     const std::string resp =
         "{\"id\":" + jsonEscape(reqId) +
         ",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
         ",\"model\":" + jsonEscape(req.model) +
         ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" + jsonEscape(fullContent) +
-        "},\"finish_reason\":" + jsonEscape(finishReason) + "}]," +
+        reasoning + "},\"finish_reason\":" + jsonEscape(finishReason) + "}]," +
         statsJson + "}";
     sendJson(fd, 200, resp);
   }
@@ -1240,21 +1229,29 @@ void handleClient(ServerState &st, int fd) {
   if (!readHttpRequest(fd, req, err)) {
     if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     sendError(fd, err.status, err.type, err.message);
-    ::close(fd);
     return;
   }
 
   if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK); // for sendReady()
 
+  // Browsers name the web page that sends a request. Any page can reach this port, so only the
+  // one the user allowed is served.
+  if (const auto it = req.headers.find("origin"); it != req.headers.end()) {
+    const std::string &allowed = st.opts.corsOrigin;
+    if (allowed != "*" && allowed != it->second) {
+      sendError(fd, 403, "invalid_request_error",
+                "web pages from " + it->second + " may not use this server; start it with --cors-origin to allow them");
+      return;
+    }
+  }
+
   if (req.method == "OPTIONS") {
     const std::string cors =
-        "HTTP/1.1 204 No Content\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
+        "HTTP/1.1 204 No Content\r\n" + gCorsHeader +
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
         "Connection: close\r\n\r\n";
     sendAll(fd, cors);
-    ::close(fd);
     return;
   }
 
@@ -1264,7 +1261,6 @@ void handleClient(ServerState &st, int fd) {
     } else {
       sendJson(fd, 200, "{\"status\":\"ok\"}");
     }
-    ::close(fd);
     return;
   }
 
@@ -1276,7 +1272,6 @@ void handleClient(ServerState &st, int fd) {
     } else {
       sendJson(fd, 503, "{\"ready\":false}");
     }
-    ::close(fd);
     return;
   }
 
@@ -1292,7 +1287,6 @@ void handleClient(ServerState &st, int fd) {
           ",\"owned_by\":\"gorilla-alloy\"}]}";
       sendJson(fd, 200, body);
     }
-    ::close(fd);
     return;
   }
 
@@ -1302,12 +1296,10 @@ void handleClient(ServerState &st, int fd) {
     } else {
       handleChatCompletions(st, fd, req);
     }
-    ::close(fd);
     return;
   }
 
   sendError(fd, 404, "invalid_request_error", "not found: " + req.path);
-  ::close(fd);
 }
 
 int bindListenSocket(const std::string &host, uint16_t port) {
@@ -1357,6 +1349,11 @@ int runServer(const ServerOptions &options) {
 
   ServerState st;
   st.opts = options;
+  gCorsHeader.clear();
+  if (!options.corsOrigin.empty()) {
+    gCorsHeader = "Access-Control-Allow-Origin: " + options.corsOrigin + "\r\n";
+    if (options.corsOrigin != "*") gCorsHeader += "Vary: Origin\r\n";
+  }
   st.modelId = deriveModelId(options.modelPath);
   st.createdAt = int64_t(std::time(nullptr));
 
@@ -1389,7 +1386,7 @@ int runServer(const ServerOptions &options) {
         st.ready.store(true, std::memory_order_release);
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "gorilla-alloy serve: ready in %.2f s (model=%s, max_context=%u, rows=%u, lookup_rows=%u, four_bit_draft=%d)\n",
-                     sec, st.modelId.c_str(), options.maxContext, options.policy.rows, options.policy.lookupRows,
+                     sec, st.modelId.c_str(), st.engine->maxContext(), options.policy.rows, options.policy.lookupRows,
                      options.fourBitDraft ? 1 : 0);
         std::fflush(stderr);
       } catch (const std::exception &e) {
@@ -1418,14 +1415,28 @@ int runServer(const ServerOptions &options) {
       std::lock_guard<std::mutex> lock(st.connMutex);
       ++st.activeConns;
     }
-    std::thread([&st, clientFd]() {
-      handleClient(st, clientFd);
+    const auto finish = [&st, clientFd] {
+      ::close(clientFd);
       std::lock_guard<std::mutex> lock(st.connMutex);
       if (--st.activeConns == 0) st.connCv.notify_all();
-    }).detach();
+    };
+    try {
+      std::thread([&st, clientFd, finish] {
+        try {
+          handleClient(st, clientFd);
+        } catch (const std::exception &e) {
+          std::fprintf(stderr, "gorilla-alloy serve: a request failed: %s\n", e.what());
+        }
+        finish();
+      }).detach();
+    } catch (const std::system_error &) { // no thread to be had
+      finish();
+    }
   }
 
   ::close(listenFd);
+  if (gStopRequested)
+    std::fprintf(stderr, "gorilla-alloy serve: stopping after the requests in progress; signal again to stop now\n");
   if (loader.joinable()) loader.join();
 
   // Wait for any in-flight client handlers to finish cleanly before destroying Engine/DraftModel.

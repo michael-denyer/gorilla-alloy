@@ -93,6 +93,7 @@ void Encoder::dispatch(const std::string &kernel, std::initializer_list<BufView>
   bind(kernel, buffers, bytes, byteCount);
   [enc_ dispatchThreadgroups:grid threadsPerThreadgroup:group];
   profiled(kernel);
+  if (gpu_.profiling && gpu_.afterDispatch) gpu_.afterDispatch(kernel, buffers, grid);
 }
 
 void Encoder::dispatchThreads(const std::string &kernel, std::initializer_list<BufView> buffers, MTLSize threads,
@@ -323,8 +324,7 @@ void Encoder::flush() {
 double Encoder::AsyncTicket::wait() const {
   if (buffers.empty()) return 0;
   [buffers.back() waitUntilCompleted];
-  for (id<MTLCommandBuffer> cb : buffers)
-    if (cb.error) throw std::runtime_error(std::string("GPU command failed: ") + cb.error.localizedDescription.UTF8String);
+  for (id<MTLCommandBuffer> cb : buffers) throwIfFailed(cb);
   return buffers.back().GPUEndTime - buffers.front().GPUStartTime;
 }
 
@@ -347,8 +347,7 @@ double Encoder::finish() {
   [cb_ commit];
   [cb_ waitUntilCompleted];
   committed_.push_back(cb_);
-  for (id<MTLCommandBuffer> cb : committed_)
-    if (cb.error) throw std::runtime_error(std::string("GPU command failed: ") + cb.error.localizedDescription.UTF8String);
+  for (id<MTLCommandBuffer> cb : committed_) throwIfFailed(cb);
   return cb_.GPUEndTime - committed_.front().GPUStartTime;
 }
 

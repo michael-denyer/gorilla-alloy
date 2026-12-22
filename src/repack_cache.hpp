@@ -18,6 +18,8 @@ namespace q4e {
 class RepackCache {
 public:
   static constexpr uint64_t kPageSize = 16384; // Apple Silicon VM page size
+  // Of the file's format, and of what computeFingerprint() does not cover: the router's and the F32
+  // injection rows' layout.
   static constexpr uint32_t kVersion = 1;
 
   struct ModeFlags {
@@ -62,8 +64,8 @@ public:
   // Returns empty string if caching is disabled or no directory can be resolved.
   static std::string resolveCacheDir(bool useCacheOpt, const std::string &cacheDirOpt);
 
-  // Computes the deterministic 256-bit fingerprint over schema version, repack layout
-  // constants, mode flags, GGUF shard sizes+mtimes, and all GGUF tensor metadata.
+  // Computes the deterministic 256-bit fingerprint over schema version, what this build's packers
+  // make of a fixed tile, mode flags, GGUF shard sizes+mtimes, and all GGUF tensor metadata.
   static std::array<uint8_t, 32> computeFingerprint(const GgufModel &model, const ModeFlags &flags);
 
   // Returns `<cacheDir>/repack-v1-<16hex>.bin`.
@@ -72,6 +74,10 @@ public:
   // Step 1: Opens, validates header/manifest/SHA-256, and mmaps an existing cache file (no Metal buffers yet).
   // Safe to call close() if entry-level validation fails before wrapIntoGpu().
   bool openAndValidate(const std::string &path, const std::array<uint8_t, 32> &fingerprint, uint32_t modeFlags);
+
+  // Removes what earlier runs left in `cacheDir`: files whose writer died before it finished, and
+  // caches that no build has opened for 30 days (openAndValidate() renews a file's time).
+  static void removeStale(const std::string &cacheDir);
 
   // Checks if `key` exists in the validated manifest and returns its metadata (before wrapIntoGpu()).
   bool peek(const std::string &key, EntryMeta &outMeta) const;

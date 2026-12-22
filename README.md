@@ -42,7 +42,7 @@ Why use it:
 Qwen4-35B-A3B has 35 billion parameters in total, but it only wakes up about **3 billion** of them for each token it writes:
 
 - **Mixture of Experts (MoE):** Every layer contains 256 small "specialist" neural networks (experts). For each token, a router picks the **8 best specialists** plus **1 always-on shared expert**. You get the knowledge of a large model at the memory cost of a small one.
-- **Mostly linear memory (GDN) instead of full attention:** 30 of the 40 layers are **Gated Delta Net (GDN)** layers that keep a compact, fixed-size `fp32` running summary instead of re-reading every past token. The other 10 layers use full attention up to 2,048 tokens and switch to **QSA sparse attention** past that point — picking only the top 512 most relevant 64-token blocks so 32K+ context stays fast.
+- **Mostly linear memory (GDN) instead of full attention:** 30 of the 40 layers are **Gated Delta Net (GDN)** layers that keep a compact, fixed-size `fp32` running summary instead of re-reading every past token. The other 10 layers use full attention up to 2,048 tokens and switch to **QSA sparse attention** past that point — reading only the 512 most relevant blocks of 4 tokens, so 32K+ context stays fast.
 - **Losslessly repacked 3.5-bit weights:** The original `~15.5 GB` GGUF download is rearranged once (with zero loss of precision) into GPU-friendly tile-of-64 planes (`12.95 GB`) stored at `~/.cache/gorilla-alloy/`.
 
 ---
@@ -117,10 +117,20 @@ Measured on an **Apple M5 Pro (20 GPU cores, 64 GB unified memory, macOS SDK 27.
 ### Requirements
 
 - An Apple Silicon Mac with **Metal 4** support (tested on M5 Pro, 64 GB unified memory)
-- macOS 27.3 or later (tested on 27.3) with Xcode Command Line Tools (`clang++` with C++20, `xcrun metal -std=metal4.0`, `xcrun metallib`)
-- Model files in your Hugging Face cache (or passed via `--model` / `--draft` to `gorilla-alloy serve`):
-  - Target: [`oracomputing/Qwen4-35B-A3B-Ora-GGUF`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) (`Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf` + shard 2)
-  - Draft: [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) (`model.safetensors`)
+- macOS 27.3 or later (tested on 27.3)
+- To build from source, Xcode 27 with its Metal toolchain. If `xcrun metal --version` fails, run `xcodebuild -downloadComponent MetalToolchain`. The Command Line Tools alone have no `metal` compiler
+- The model files, 28 GB in total: the target [`oracomputing/Qwen4-35B-A3B-Ora-GGUF`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) and the draft [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
+
+These commands put them in your Hugging Face cache, where `gorilla-alloy` looks for exactly these revisions. It follows `HF_HUB_CACHE` and `HF_HOME`. For files anywhere else, use `--model` and `--draft`.
+
+```sh
+hf download oracomputing/Qwen4-35B-A3B-Ora-GGUF --include 'Qwen4-35B-A3B-Ora-3.5bpw-*' \
+  --revision 9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b
+hf download incoai/Qwen4-35B-A3B-DFlash2 model.safetensors \
+  --revision c5a9152602aa9af9165e518f1df3aa09688217fe
+```
+
+The Metal kernels assume how the GPU lays out the elements of a cooperative tensor, which Metal leaves to each implementation, and they have been tested only on an Apple M5 Pro with macOS 27.3. At start-up, `gorilla-alloy` runs its matrix kernels on small test inputs and compares the results with answers computed on the CPU. On a Mac whose GPU lays the tensors out differently, the command line and the server stop with an error that says so, instead of printing nonsense.
 
 ### Install
 
@@ -152,8 +162,9 @@ make dmg release-tarball
 # Fast regression suite (~25–35s)
 make test
 
-# Full verification suite (adds layer_check 0..39 + head, sample_check --n 10,
-# cache_test bit-identity + corrupt fallback, and server_test.py end-to-end)
+# Full verification suite (adds layer_check bits:0..39, 0..39 and head, pinned_check
+# over 30 positions, prefill_check over a 2,351-token prompt, sample_check --n 10,
+# cache_test bit-identity + fallback, and server_test.py end-to-end)
 make test-full
 ```
 
@@ -167,15 +178,15 @@ build/gorilla-alloy greedy "Explain why the sky is blue in two sentences." 128
 build/gorilla-alloy greedy "Write a haiku about Metal shaders." 64 \
   --temperature 0.7 --top-k 40 --top-p 0.9 --seed 42
 
-# Speculative decode: 256 tokens, tree of 7 draft rows, up to 15 lookup rows, 4-bit draft
-build/gorilla-alloy spec "Write a C++20 LRU cache." 256 7 15 1
+# Speculative decode of 256 tokens, with the defaults of the server: a tree of 7 draft rows, up to 15 lookup
+# rows and the 4-bit draft (`spec PROMPT 256 7 15 1` in full)
+build/gorilla-alloy spec "Write a C++20 LRU cache." 256
 
 # Sampled speculative decode (same text as the greedy command with the same flags)
-build/gorilla-alloy spec "Write a C++20 LRU cache." 256 7 15 1 \
-  --temperature 0.7 --top-p 0.9 --seed 42
+build/gorilla-alloy spec "Write a C++20 LRU cache." 256 --temperature 0.7 --top-p 0.9 --seed 42
 
-# 5-round short-prompt benchmark
-build/gorilla-alloy bench --rounds 5 --four-bit-draft 1 --lookup-rows 15 --out bench.jsonl
+# The short-prompt benchmark, 5 rounds of the prompts in tools/bench_prompts.json (`--prompts PATH` for others)
+build/gorilla-alloy bench --rounds 5 --out bench.jsonl
 ```
 
 Utility commands: `build/gorilla-alloy tokenize TEXT`, `build/gorilla-alloy bandwidth [GiB]`.
@@ -191,18 +202,22 @@ build/gorilla-alloy serve --host 127.0.0.1 --port 8123 \
   --max-context 32768 --rows 7 --lookup-rows 15 --four-bit-draft 1
 ```
 
-Optional overrides: `--model PATH`, `--draft PATH`.
-
 Endpoints:
 
 - `GET /health` — liveness (`200 {"status":"ok"}`)
 - `GET /ready` — readiness (`503` while loading/warming up, `200 {"ready":true}` when ready)
 - `GET /v1/models` — loaded model ID
-- `POST /v1/chat/completions` — OpenAI chat completions (non-streaming and SSE `stream: true`), supporting `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`, `max_tokens`, `reasoning_effort`, and `chat_template_kwargs.enable_thinking`, returning `usage`, `timings` (including real `cache_n` and `prompt_n`), and `metrics.speculation`.
+- `POST /v1/chat/completions` — OpenAI chat completions (non-streaming and SSE `stream: true`), supporting `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`, `max_tokens`, `reasoning_effort`, and `chat_template_kwargs.enable_thinking`, returning `usage`, `timings` (including real `cache_n` and `prompt_n`), and `metrics.speculation`. With `reasoning_effort` set to `low`, `high` or `xhigh` (default `off`), the model's reasoning comes as `reasoning_content` beside `content`, in the message and in the stream's deltas.
 
 A request stops when its client disconnects. Closing only the sending side, as `nc` does after piped input, counts as disconnecting.
 
 A follow-up turn that reuses the prefix (`cache_n` above 0) can give different text than the same request without it, even with a `seed` or at temperature 0. Prompt processing and decoding round differently.
+
+A message may quote the chat template: `<|im_start|>`, `<|im_end|>` and `<|endoftext|>` inside a message are plain text and do not end its turn. The model can still follow instructions in a text that you pass on to it.
+
+Web pages cannot use the server unless you name their origin, for example `--cors-origin http://localhost:3000`, or allow all of them with `--cors-origin '*'`. A page that uses the model can also read its replies. Programs that are not web pages, such as `curl` and the OpenAI SDKs, need no flag.
+
+Ctrl-C or `SIGTERM` stops the server once the requests in progress are done. A second one stops it at once.
 
 ```sh
 curl -s http://127.0.0.1:8123/v1/chat/completions \
@@ -218,13 +233,18 @@ curl -s http://127.0.0.1:8123/v1/chat/completions \
 
 ### Global Flags & Environment Variables
 
-Accepted by `greedy`, `spec`, `bench`, and `serve`:
+Accepted by every command:
 
 | Flag | Environment | Default | Description |
 | --- | --- | --- | --- |
+| `--model PATH` | — | in the Hugging Face cache | The target's GGUF file, the first one if there are several |
+| `--draft PATH` | — | in the Hugging Face cache | The draft's safetensors file |
 | `--max-context N` | — | `32768` | Maximum KV cache / QSA context length (tested up to `131072`) |
-| `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache |
+| `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache (13 GB). A cache there is deleted 30 days after it was last opened, or after it was written if only v0.1.0 opens it |
 | `--no-cache` | `GORILLA_ALLOY_NO_CACHE=1` | off | Disable the persistent repack cache and repack in memory |
+| `--cors-origin ORIGIN` | — | none | `serve` only: the web page origin that may use the server, or `*` for all |
+
+`--` ends these flags, so `gorilla-alloy greedy -- --model` takes `--model` as its prompt.
 
 *(Legacy `MAC_ALLOY_*` and `Q4E_*` environment variables are still accepted as fallbacks.)*
 
@@ -236,13 +256,15 @@ The original GGUF weights (Ora 3.5 bpw) are never re-quantized on disk and are d
 
 Every optimization is gated against automated tests:
 
-- **`make test`** — tokenizer, prompt lookup (6,000 cases), dequantization, GPU matmul, grouped MoE bit-identity, `Q5_K`/`Q6_K` decode diff, ANE, prefill smoke, exact sampling, and `spec == greedy`.
-- **`layer_check` (`bits:0..39` + `head`) & `LAYER_CHECK_LONG=3000/8000`** — confirms batch/tree invariance and sparse QSA parity.
-- **`pinned_check`** — 120 positions verified under GPU routing.
+- **`make test`** — tokenizer, prompt lookup (6,000 cases), malformed model files, the command line, each start-up check refusing a shader library built for macOS 26.0, dequantization, GPU matmul, grouped MoE bit-identity, `Q5_K`/`Q6_K` decode diff, ANE, chunked prefill, exact sampling, and `spec == greedy`.
+- **`layer_check bits:0..39` & `LAYER_CHECK_LONG=3000/8000`** — confirms batch/tree invariance and sparse QSA parity.
+- **`layer_check 0..39` and `layer_check head`** — compares every block of a layer, and the head, with the CPU reference. A row fails when one element is off by more than 2% of the row's largest value, or when the row's relative L2 error is over the limit for its kind of block: 1.9% for attention, 0.95% for GDN, 0.85% for MoE, 0.12% for the head's logits and 0.4% for the rest. The limits are 16% to 22% above the worst that correct kernels reach. They hold for the default steps, not with `LAYER_CHECK_LONG`.
+- **`pinned_check`** — steps the whole model on the GPU and on the CPU reference, which takes the GPU's experts, through a text file or a target dump. It fails when a capture's relative L2 error is over 6.5%, when the logits' is over 4.5%, or when the top token differs. On the first 30 positions of `LICENSE`, which `make test-full` reads, a correct build reaches 5.2% and 3.8%.
+- **`prefill_check`** — reads a prompt in chunks and in steps of 16 rows, with the same experts at every layer, and fails if the logits, the GDN state, the cached keys and values or the attention index differ by more than rounding explains. `make test` reads 128 tokens in two chunks; `make test-full` reads this repository's license in chunks of 2,048 tokens, which includes sparse attention.
 - **`sample_check`** — chi-square + TV distance tests of the GPU sampler against the CPU reference, and speculation against plain decoding token for token, greedy and seeded, on three prompts.
-- **`cache_test`** — verifies 655/655 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus clean fallback on corrupt/truncated caches.
-- **`tools/server_test.py`** — 11/11 end-to-end checks including exact `T=0` match, SSE streaming, sampling determinism, stop sequences, multi-turn live prefix reuse (including `max_tokens` cutoffs), clients that stop reading or leave, and clean SIGTERM shutdown.
-- **CI** — builds the engine, the kernels and every check on each pull request, and runs the prompt lookup test. The other checks need the model and a Metal 4 GPU, so run `make test` locally.
+- **`cache_test`** — verifies 655/655 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus a clean fallback when a cache is cut short or its index is damaged. The weights in a cache are not checked when it is opened, so delete the file if you suspect it.
+- **`tools/server_test.py`** — end-to-end checks of the server: exact `T=0` match, SSE streaming, sampling determinism, stop sequences, reasoning apart from the answer, multi-turn live prefix reuse (including `max_tokens` cutoffs and stop sequences), web pages refused unless allowed, clients that stop reading or leave, GPU errors, a lack of threads, and shutdown on SIGTERM.
+- **CI** — builds the engine, the kernels and every check on each pull request, and runs the tests of prompt lookup, malformed model files, the command line, cache files and the DMG's installer. The other checks need the model and a Metal 4 GPU, so run `make test` locally.
 
 See [docs/design.md](docs/design.md) for the deep-dive architecture and [docs/results.md](docs/results.md) for the full benchmark and kernel history.
 

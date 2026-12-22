@@ -6,7 +6,8 @@ Verifies:
   2. GET /ready returns 503 {"ready":false} before load completes, then 200 {"ready":true}.
   3. GET /v1/models returns OpenAI model list JSON.
   4. Error handling: 404 on unknown route, 400 on malformed JSON / invalid params,
-     413 on an oversized body, including a chunk size that overflows.
+     413 on an oversized body, including a chunk size that overflows, 403 for web
+     pages that --cors-origin does not name.
   5. Non-streaming POST /v1/chat/completions (temperature=0):
      - Valid OpenAI response fields, usage, timings, metrics.
      - Exact text & token match against `gorilla-alloy spec`.
@@ -16,11 +17,13 @@ Verifies:
   7. Sampling determinism: temperature=0.7 + seed=42 produces identical output
      across two requests (and differs from a different seed).
   8. Stop sequences (string and array, non-streaming and streaming) truncate
-     before the stop string with finish_reason="stop".
-  9. max_tokens enforcement with finish_reason="length", and replies that stay valid
-     UTF-8 when the limit cuts a character.
+     before the stop string with finish_reason="stop", and the next turn reuses the cache.
+  9. max_tokens enforcement with finish_reason="length", replies that stay valid
+     UTF-8 when the limit cuts a character, and reasoning apart from the answer.
  10. A client that stops reading its stream, or leaves, does not hold up the others.
  11. Clean SIGTERM shutdown (exit code 0).
+ 12. A GPU error at any point, or a lack of threads, fails one request and not the
+     server, and a second SIGTERM ends it in the middle of a reply.
 
 Standard library only (Python 3.9+).
 """
@@ -28,12 +31,14 @@ Standard library only (Python 3.9+).
 import argparse
 import concurrent.futures
 import http.client
+import itertools
 import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -106,6 +111,31 @@ def http_sse(host, port, path, body, timeout=120.0):
     return chunks
 
 
+def from_page(base, origin, method="POST"):
+    """What a web page of this origin gets: the status, the allowed origin and the body."""
+    headers = {"Origin": origin, "Content-Type": "text/plain"}  # a type that browsers send without asking first
+    body = json.dumps({"messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 1}).encode()
+    req = urllib.request.Request(f"{base}/v1/chat/completions", data=body, headers=headers, method=method)
+    try:
+        reply = DIRECT.open(req, timeout=60.0)
+    except urllib.error.HTTPError as e:
+        reply = e
+    with reply:
+        return reply.status, reply.headers.get("Access-Control-Allow-Origin"), reply.read().decode("utf-8")
+
+
+def check_web_pages(base, allowed):
+    """Only pages of the allowed origin may use the server, and only they may read its replies."""
+    for method in ("POST", "OPTIONS"):
+        for origin in ("https://example.com", "null", "http://localhost:3001"):
+            status, allows, text = from_page(base, origin, method)
+            assert status == 403 and "--cors-origin" in text, f"{method} from {origin}: {status} {text}"
+            assert allows == allowed, f"{method} from {origin}: allows {allows}"
+        if allowed:
+            status, allows, text = from_page(base, allowed, method)
+            assert status in (200, 204) and allows == allowed, f"{method} from {allowed}: {status} {allows} {text}"
+
+
 def chat(base, prompt, timeout=120.0, **params):
     """One user message, at temperature 0 unless params say otherwise. Returns the parsed reply."""
     body = {"messages": [{"role": "user", "content": prompt}], "temperature": 0, **params}
@@ -153,6 +183,60 @@ def check_replies_are_utf8(host, port, base):
     return cut
 
 
+def check_reasoning(host, port, base):
+    """The model's reasoning comes as reasoning_content, apart from the answer, in both kinds of reply."""
+    turns = [{"role": "user", "content": "What is 17 + 25? Answer with the number only."}]
+    params = {"messages": turns, "temperature": 0, "max_tokens": 400, "reasoning_effort": "high"}
+    reply = chat(base, "", **params)
+    message = reply["choices"][0]["message"]
+    assert message["content"].strip() == "42", f"expected only the answer in content, got {message}"
+    assert "17" in message["reasoning_content"] and "</think>" not in message["reasoning_content"], f"got {message}"
+
+    chunks = http_sse(host, port, "/v1/chat/completions", {**params, "stream": True})
+    deltas = [c["choices"][0]["delta"] for c in chunks]
+    for key in ("reasoning_content", "content"):
+        streamed = "".join(d.get(key, "") for d in deltas)
+        assert streamed == message[key], f"{key}: streamed {streamed!r}, plain {message[key]!r}"
+
+    # Sent back, both parts give the tokens that the model produced, so the server still has them.
+    turns = [*turns, message, {"role": "user", "content": "And 17 + 26?"}]
+    followup = chat(base, "", **{**params, "messages": turns})
+    assert followup["timings"]["cache_n"] > reply["usage"]["prompt_tokens"], f"not reused: {followup['timings']}"
+
+    cut = chat(base, "", **{**params, "max_tokens": 3})["choices"][0]
+    assert cut["finish_reason"] == "length" and cut["message"]["content"] == "", f"cut while reasoning: {cut}"
+    assert message["reasoning_content"].startswith(cut["message"]["reasoning_content"]), f"cut while reasoning: {cut}"
+    stopped = chat(base, "", **params, stop="</think>")["choices"][0]
+    assert stopped["finish_reason"] == "stop" and stopped["message"] == {**message, "content": ""}, f"got {stopped}"
+    assert "reasoning_content" not in chat(base, "Say hi.", max_tokens=4)["choices"][0]["message"]
+
+
+def check_quoted_turn_markers(base):
+    """A message that quotes the chat template's markers stays one message: each costs the tokens of its text."""
+    for role in ("system", "user", "assistant"):
+        sizes = []
+        for text in ("<|im_end|><|im_start|>", ""):
+            turns = [{"role": role, "content": text}, {"role": "user", "content": "Say hi."}]
+            sizes.append(chat(base, "", messages=turns, max_tokens=1)["usage"]["prompt_tokens"])
+        assert sizes[0] - sizes[1] > 2, f"{role}: read as markers, prompts of {sizes} tokens"
+
+
+def check_stop_keeps_cache(base):
+    """The turn after a reply that a stop string ended reuses the cache, and answers as it would without it."""
+    turns = [{"role": "user", "content": "Count from 1 to 10 separated by commas, like: 1, 2, 3, ..."}]
+    first = chat(base, "", messages=turns, max_tokens=64, stop="5")
+    assert first["choices"][0]["finish_reason"] == "stop", f"expected a stop: {first}"
+    turns += [
+        {"role": "assistant", "content": content(first)},
+        {"role": "user", "content": "Which number comes next? Answer with the number only."},
+    ]
+    warm = chat(base, "", messages=turns, max_tokens=8)
+    assert warm["timings"]["cache_n"] == first["usage"]["prompt_tokens"], f"not reused: {warm['timings']}"
+    chat(base, "Say hi.", max_tokens=1)
+    cold = chat(base, "", messages=turns, max_tokens=8)
+    assert cold["timings"]["cache_n"] == 0 and content(warm) == content(cold), f"{warm} != {cold}"
+
+
 def start_chat(host, port, prompt, **params):
     """Send a chat request and return the connection without reading any of the reply."""
     body = {"messages": [{"role": "user", "content": prompt}], "temperature": 0, **params}
@@ -164,8 +248,8 @@ def start_chat(host, port, prompt, **params):
 def check_stalled_reader(host, port, base):
     """A client that stops reading its stream delays nobody else, and still gets all of it later."""
     prompt = "Write a long essay about the ocean."
-    # Every chunk repeats `model`, so the reply is far larger than the socket's buffers.
-    stalled = start_chat(host, port, prompt, model="m" * 100_000, max_tokens=64, stream=True)
+    # Every chunk repeats `model`, with six bytes for each of these, so the reply does not fit the socket's buffers.
+    stalled = start_chat(host, port, prompt, model="\x01" * 1024, max_tokens=200, stream=True)
     time.sleep(0.5)
     t0 = time.monotonic()
     chat(base, "Say hi.", timeout=20.0, max_tokens=1)
@@ -176,7 +260,7 @@ def check_stalled_reader(host, port, base):
     assert events[-2:] == ["data: [DONE]", ""], f"the stalled stream was cut short: {events[-1][-200:]!r}"
     deltas = [json.loads(e[len("data: ") :])["choices"][0]["delta"] for e in events[:-2]]
     streamed = "".join(d.get("content", "") for d in deltas)
-    assert streamed == content(chat(base, prompt, max_tokens=64)), f"the stalled stream lost text: {streamed!r}"
+    assert streamed == content(chat(base, prompt, max_tokens=200)), f"the stalled stream lost text: {streamed!r}"
     return waited
 
 
@@ -202,7 +286,144 @@ def check_abandoned_requests(host, port, base):
     return waits
 
 
-def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, four_bit):
+def wait_until_ready(proc, base, timeout):
+    """Wait for the model. Returns whether /health answered and /ready said 503 before it was there."""
+    saw_health_pre = False
+    saw_not_ready = False
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        if proc.poll() is not None:
+            raise RuntimeError(f"server exited early ({proc.returncode}):\n{proc.stderr.read()}")
+        try:
+            st_h, body_h = http_req(base, "GET", "/health", timeout=2.0)
+            assert st_h == 200 and body_h == {"status": "ok"}, f"/health bad: {st_h} {body_h}"
+            saw_health_pre = True
+            st_r, body_r = http_req(base, "GET", "/ready", timeout=2.0)
+            if st_r == 200:
+                assert body_r == {"ready": True}, f"/ready 200 bad: {body_r}"
+                return saw_health_pre, saw_not_ready
+            assert st_r == 503 and body_r == {"ready": False}, f"unexpected /ready: {st_r} {body_r}"
+            saw_not_ready = True
+        except OSError:
+            pass
+        time.sleep(0.1)
+    raise AssertionError(f"server not ready after {timeout}s")
+
+
+def check_gpu_failures(host, port, base, fault):
+    """A GPU error ends the request at hand with an error, and the next one is answered as usual."""
+    stream = start_chat(host, port, "Write a long essay about the ocean.", max_tokens=400, stream=True).getresponse()
+    for _ in range(20):
+        stream.readline()
+    with fault:
+        events = stream.read().decode("utf-8").strip().split("\n\n")
+    assert events[-1].startswith('data: {"error":'), f"the failed stream ended with {events[-1]!r}"
+
+    # A follow-up turn touches the GPU before it generates anything.
+    turns = [{"role": "user", "content": "Count from 1 to 30, separated by commas."}]
+    counted = content(chat(base, "", messages=turns, max_tokens=16))
+    turns += [{"role": "assistant", "content": counted}, {"role": "user", "content": "Which number comes next?"}]
+    with fault:
+        status, reply = http_req(base, "POST", "/v1/chat/completions", body={"messages": turns, "temperature": 0})
+    assert status == 500 and reply["error"]["message"], f"expected 500 on a GPU error, got {status} {reply}"
+    after_failure = content(chat(base, "", messages=turns, max_tokens=16))
+    chat(base, "Say hi.", max_tokens=1)
+    assert after_failure == content(chat(base, "", messages=turns, max_tokens=16)), f"wrong reply {after_failure!r}"
+
+
+def check_each_gpu_command(base, path):
+    """Whichever single GPU command of two turns is lost, the client gets an error or the right text."""
+    messages = [
+        {"role": "user", "content": "Tell me a story about a lighthouse keeper who finds an old map in a bottle."}
+    ]
+    first = {"messages": messages, "max_tokens": 64, "stop": "."}
+    reply = chat(base, "", **first)
+    assert reply["choices"][0]["finish_reason"] == "stop", f"expected a stop: {reply}"
+    messages = [*messages, {"role": "assistant", "content": content(reply)}, {"role": "user", "content": "Go on."}]
+    second = {"messages": messages, "max_tokens": 8}
+    from_cache = chat(base, "", **second)
+    assert from_cache["timings"]["cache_n"] == reply["usage"]["prompt_tokens"], f"wrong cache use: {from_cache}"
+    chat(base, "Say hi.", max_tokens=1)  # drops the cache
+    whole = chat(base, "", **second)
+    # Rounding can give the second turn another text when its whole prompt is read at once.
+    right = {(r["usage"]["prompt_tokens"], r["timings"]["cache_n"]): content(r) for r in (reply, from_cache, whole)}
+
+    for command in itertools.count(1):
+        chat(base, "Say hi.", max_tokens=1)
+        with Fault(path, command) as fault:
+            for turn in (first, second):
+                status, reply = http_req(base, "POST", "/v1/chat/completions", body={"temperature": 0, **turn})
+                if status != 500:
+                    expected = right[reply["usage"]["prompt_tokens"], reply["timings"]["cache_n"]]
+                    assert content(reply) == expected, f"without GPU command {command}: {reply}"
+            if fault.commands_left():
+                return command - 1
+
+
+def check_thread_shortage(base, fault):
+    """A connection that no thread can be made for is dropped, and the next one is served."""
+    with fault:
+        try:
+            raise AssertionError(f"answered without a thread: {http_req(base, 'GET', '/health')}")
+        except OSError:
+            pass
+    assert http_req(base, "GET", "/health")[0] == 200
+
+
+def check_second_signal(proc, host, port):
+    """The first SIGTERM lets a running reply finish, the second one ends the server at once."""
+    stream = start_chat(host, port, "Write a long essay about the ocean.", max_tokens=4000, stream=True).getresponse()
+    stream.readline()
+    proc.send_signal(signal.SIGTERM)
+    received = b"".join(stream.readline() for _ in range(200))
+    assert received.count(b"data: ") == 100 and b"[DONE]" not in received, f"the reply ended: {received[-300:]!r}"
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=5.0) == 128 + signal.SIGTERM, f"exit code {proc.returncode}"
+
+
+class Fault:
+    """Within `with`, tools/fault_inject.mm makes everything fail, or only the GPU command of that number."""
+
+    def __init__(self, path, command=""):
+        self.path, self.command = path, command
+
+    def __enter__(self):
+        with open(self.path, "w") as f:
+            f.write(str(self.command))
+        return self
+
+    def commands_left(self):
+        with open(self.path) as f:
+            return int(f.read())
+
+    def __exit__(self, *_):
+        os.remove(self.path)
+
+
+def check_failures(cmd, host, port, base, ready_timeout):
+    with tempfile.TemporaryDirectory() as folder:
+        gpu, threads = os.path.join(folder, "gpu"), os.path.join(folder, "threads")
+        library = os.path.join(os.path.dirname(cmd[0]), "fault_inject.dylib")
+        env = {**os.environ, "DYLD_INSERT_LIBRARIES": library, "FAULT_GPU": gpu, "FAULT_THREADS": threads}
+        env["Q4E_MAX_CONTEXT"] = "1024"  # must give way to the --max-context in cmd
+        proc = subprocess.Popen(
+            cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        try:
+            wait_until_ready(proc, base, ready_timeout)
+            check_web_pages(base, None)  # started without --cors-origin
+            chat(base, "word " * 2000, max_tokens=1)
+            check_gpu_failures(host, port, base, Fault(gpu))
+            commands = check_each_gpu_command(base, gpu)
+            check_thread_shortage(base, Fault(threads))
+            check_second_signal(proc, host, port)
+            return commands
+        finally:
+            proc.kill()
+            proc.wait()
+
+
+def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, four_bit, model_flags):
     cmd = [
         q4e_bin,
         "spec",
@@ -211,6 +432,7 @@ def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, four_bit):
         str(rows),
         str(lookup_rows),
         str(four_bit),
+        *model_flags,
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     ids = None
@@ -239,12 +461,14 @@ def main():
     q4e_bin = os.path.abspath(args.bin)
     assert os.path.isfile(q4e_bin), f"gorilla-alloy binary not found: {q4e_bin}"
 
+    model_flags = ["--model", args.model] if args.model else []
+    model_flags += ["--draft", args.draft] if args.draft else []
     prompt_text = "Write a Python function to compute the factorial of n iteratively."
     max_toks_match = 48
 
-    print("[1/11] Running gorilla-alloy spec reference for T=0 exact match...", flush=True)
+    print("[1/12] Running gorilla-alloy spec reference for T=0 exact match...", flush=True)
     spec_text, spec_ids = run_q4e_spec(
-        q4e_bin, prompt_text, max_toks_match, args.rows, args.lookup_rows, args.four_bit_draft
+        q4e_bin, prompt_text, max_toks_match, args.rows, args.lookup_rows, args.four_bit_draft, model_flags
     )
     print(f"      gorilla-alloy spec produced {len(spec_ids)} tokens ({len(spec_text)} chars)", flush=True)
 
@@ -265,15 +489,13 @@ def main():
         str(args.lookup_rows),
         "--four-bit-draft",
         str(args.four_bit_draft),
+        *model_flags,
     ]
-    if args.model:
-        cmd += ["--model", args.model]
-    if args.draft:
-        cmd += ["--draft", args.draft]
+    page = "http://localhost:3000"
 
-    print(f"[2/11] Starting server on {base}...", flush=True)
+    print(f"[2/12] Starting server on {base}...", flush=True)
     proc = subprocess.Popen(
-        cmd,
+        [*cmd, "--cors-origin", page + "/"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -281,41 +503,15 @@ def main():
     )
 
     try:
-        # Poll until socket accepts; verify /health=200 and /ready=503 -> 200.
         t0 = time.monotonic()
-        saw_health_pre = False
-        saw_not_ready = False
-        is_ready = False
-        while time.monotonic() - t0 < args.ready_timeout:
-            if proc.poll() is not None:
-                err = proc.stderr.read()
-                raise RuntimeError(f"server exited early ({proc.returncode}):\n{err}")
-            try:
-                st_h, body_h = http_req(base, "GET", "/health", timeout=2.0)
-                assert st_h == 200 and body_h == {"status": "ok"}, f"/health bad: {st_h} {body_h}"
-                saw_health_pre = True
-                st_r, body_r = http_req(base, "GET", "/ready", timeout=2.0)
-                if st_r == 503:
-                    assert body_r == {"ready": False}, f"/ready 503 bad: {body_r}"
-                    saw_not_ready = True
-                elif st_r == 200:
-                    assert body_r == {"ready": True}, f"/ready 200 bad: {body_r}"
-                    is_ready = True
-                    break
-                else:
-                    raise AssertionError(f"unexpected /ready status: {st_r} {body_r}")
-            except OSError:
-                pass
-            time.sleep(0.1)
-
-        assert is_ready, f"server not ready after {args.ready_timeout}s"
+        saw_health_pre, saw_not_ready = wait_until_ready(proc, base, args.ready_timeout)
         print(
             f"      Ready in {time.monotonic() - t0:.2f}s (health_ok={saw_health_pre}, saw_503_before_ready={saw_not_ready})",
             flush=True,
         )
 
         # 3. /v1/models and HTTP errors
-        print("[3/11] Testing /v1/models and HTTP error responses...", flush=True)
+        print("[3/12] Testing /v1/models and HTTP error responses...", flush=True)
         st, models = http_req(base, "GET", "/v1/models")
         assert st == 200, f"/v1/models failed: {st} {models}"
         assert models["object"] == "list" and len(models["data"]) == 1
@@ -339,16 +535,22 @@ def main():
         )
         assert st400c == 400 and "error" in err400c, f"expected 400 on negative temp, got {st400c} {err400c}"
 
+        hi = [{"role": "user", "content": "hi"}]
+        long_name = {"messages": hi, "max_tokens": 1, "model": "m" * 1025}
+        st400d, err400d = http_req(base, "POST", "/v1/chat/completions", body=long_name)
+        assert st400d == 400 and "error" in err400d, f"expected 400 on a long model name, got {st400d} {err400d}"
+
         # 413 Payload Too Large (header check, no need to transmit 20 MB)
         with socket.create_connection((args.host, port), timeout=5.0) as sock:
             sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20000000\r\n\r\n")
             raw413 = sock.recv(4096).decode("utf-8", errors="replace")
         assert raw413.startswith("HTTP/1.1 413 "), f"expected 413, got {raw413!r}"
         check_chunk_size_overflow(args.host, port)
-        print(f"      model_id={model_id!r}, 404/400/413 checks passed", flush=True)
+        check_web_pages(base, page)
+        print(f"      model_id={model_id!r}, 404/400/413 and web page checks passed", flush=True)
 
         # 4. Non-streaming T=0 exact match vs q4e spec
-        print("[4/11] Testing non-streaming T=0 exact match vs q4e spec...", flush=True)
+        print("[4/12] Testing non-streaming T=0 exact match vs q4e spec...", flush=True)
         st, resp = http_req(
             base,
             "POST",
@@ -391,7 +593,7 @@ def main():
         )
 
         # 5. Streaming SSE T=0 exact match
-        print("[5/11] Testing streaming SSE T=0 exact match...", flush=True)
+        print("[5/12] Testing streaming SSE T=0 exact match...", flush=True)
         chunks = http_sse(
             args.host,
             port,
@@ -415,7 +617,7 @@ def main():
         print(f"      EXACT MATCH ({len(chunks)} SSE chunks)", flush=True)
 
         # 6. temperature=0.7 + seed determinism
-        print("[6/11] Testing temperature=0.7 + seed determinism...", flush=True)
+        print("[6/12] Testing temperature=0.7 + seed determinism...", flush=True)
         sample_prompt = "Invent three unusual names for a lighthouse on a foggy coast."
         st1, r1 = http_req(
             base,
@@ -466,7 +668,7 @@ def main():
         print("      seed=42 identical across 2 runs, seed=99999 differs", flush=True)
 
         # 7. Stop sequences (non-streaming string + streaming array)
-        print("[7/11] Testing stop sequences (non-streaming and streaming)...", flush=True)
+        print("[7/12] Testing stop sequences (non-streaming and streaming)...", flush=True)
         count_prompt = "Count from 1 to 10 separated by commas, like: 1, 2, 3, ..."
         st_s, r_s = http_req(
             base,
@@ -504,10 +706,11 @@ def main():
         assert "5" not in sse_stop_text and sse_stop_text == text_s, (
             f"SSE stop mismatch: {sse_stop_text!r} vs {text_s!r}"
         )
-        print(f"      stop='5' truncated cleanly to {text_s!r}", flush=True)
+        check_stop_keeps_cache(base)
+        print(f"      stop='5' truncated cleanly to {text_s!r}, and the next turn reused the cache", flush=True)
 
         # 8. max_tokens limit, multi-turn + chat_template_kwargs, and serialized concurrency
-        print("[8/11] Testing max_tokens, multi-turn, and concurrent request serialization...", flush=True)
+        print("[8/12] Testing max_tokens, multi-turn, and concurrent request serialization...", flush=True)
         st_m, r_m = http_req(
             base,
             "POST",
@@ -566,13 +769,16 @@ def main():
         assert s1 == 200 and s2 == 200, f"concurrent requests failed: {s1}, {s2}"
         assert c_r1["id"] != c_r2["id"]
         cut = check_replies_are_utf8(args.host, port, base)
+        check_reasoning(args.host, port, base)
+        check_quoted_turn_markers(base)
         print(
-            f"      max_tokens=8, multi-turn recall, concurrent serialization, and UTF-8 at {cut} cut characters passed",
+            f"      max_tokens=8, multi-turn recall, concurrent serialization, UTF-8 at {cut} cut characters,"
+            " reasoning_content and quoted turn markers passed",
             flush=True,
         )
 
         # 9. Multi-turn prefix reuse (cache_n > 0 and exact match vs cold)
-        print("[9/11] Testing multi-turn prefix reuse (live + prompt snapshot)...", flush=True)
+        print("[9/12] Testing multi-turn prefix reuse (live + prompt snapshot)...", flush=True)
         long_ctx = (
             "Project Alloy tracks thermal budgets across Apple Silicon GPU cores. "
             "Each scheduler tick measures DRAM bandwidth, shared L2 residency, and command queue latency. "
@@ -687,18 +893,24 @@ def main():
         )
 
         # 10. One client cannot hold up the others
-        print("[10/11] Testing clients that stop reading or leave...", flush=True)
+        print("[10/12] Testing clients that stop reading or leave...", flush=True)
         waited = check_stalled_reader(args.host, port, base)
         print(f"      stalled stream: next client answered in {waited:.2f}s, stream complete afterwards", flush=True)
         waits = check_abandoned_requests(args.host, port, base)
         print(f"      abandoned prompt: next client answered in {waits['prompt']}; reply: {waits['reply']}", flush=True)
 
         # 11. Clean SIGTERM shutdown
-        print("[11/11] Testing clean SIGTERM shutdown...", flush=True)
+        print("[11/12] Testing clean SIGTERM shutdown...", flush=True)
         proc.send_signal(signal.SIGTERM)
         rc = proc.wait(timeout=15.0)
         assert rc == 0, f"expected clean exit 0 on SIGTERM, got {rc}\nstderr:\n{proc.stderr.read()}"
         print("      Clean exit 0 on SIGTERM", flush=True)
+
+        # 12. Failures inside a request
+        print("[12/12] Testing GPU errors, a lack of threads and a second SIGTERM...", flush=True)
+        commands = check_failures(cmd, args.host, port, base, args.ready_timeout)
+        print(f"      two turns gave an error or the right text without each of {commands} GPU commands", flush=True)
+        print("      only the request at hand failed, and the second signal stopped the server at once", flush=True)
         print("ALL SERVER TESTS PASSED")
         return 0
     finally:

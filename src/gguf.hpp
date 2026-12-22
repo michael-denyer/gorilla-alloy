@@ -63,7 +63,9 @@ public:
   GgufModel(const GgufModel &) = delete;
   GgufModel &operator=(const GgufModel &) = delete;
 
+  // The tensor `name`; the second form also requires its shape.
   const Tensor &tensor(const std::string &name) const;
+  const Tensor &tensor(const std::string &name, const std::vector<uint64_t> &dims) const;
   const Tensor *find(const std::string &name) const;
   const MetaValue &meta(const std::string &key) const;
   bool hasMeta(const std::string &key) const { return metadata.count(key) != 0; }

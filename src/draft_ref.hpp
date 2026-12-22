@@ -33,8 +33,8 @@ public:
   double edge(uint32_t p, uint32_t a, uint32_t b) const;
 
 private:
-  std::vector<float> mv(const std::string &name, const float *X, uint32_t nx) const;
-  std::vector<float> vec(const std::string &name) const;
+  std::vector<float> mv(const std::string &name, uint64_t N, uint64_t K, const float *X, uint32_t nx) const;
+  std::vector<float> vec(const std::string &name, const std::vector<uint64_t> &shape) const;
   void kv(uint32_t layer, const float *hc, uint32_t pos, float *k, float *v) const;
   const Safetensors &w_;
   const GgufModel &target_;

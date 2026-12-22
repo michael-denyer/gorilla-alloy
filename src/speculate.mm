@@ -242,8 +242,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   if (prefixTokens >= prompt.size()) throw std::runtime_error("prefixTokens must be < prompt.size()");
   sampling.validate();
   const bool sampleMode = !sampling.isGreedy();
-  std::unique_ptr<Sampler> sampler;
-  if (sampleMode) sampler = std::make_unique<Sampler>(target_.gpu());
+  if (sampleMode && !sampler_) sampler_ = std::make_unique<Sampler>(target_.gpu());
   SamplingRng rng(sampling.seed);
 
   GenerationStats st;
@@ -277,7 +276,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
                               draftPos += rows;
                             },
                             prefixTokens, beforeChunk);
-    if (sampleMode) next = sampler->sampleRow(target_.s.logits, 0, Engine::kVocab, sampling, rng);
+    if (sampleMode) next = sampler_->sampleRow(target_.s.logits, 0, Engine::kVocab, sampling, rng);
   } else {
     for (size_t i = prefixTokens; i < prompt.size(); i += Engine::kMaxRows) {
       if (beforeChunk) beforeChunk();
@@ -293,7 +292,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
       draft_.addContext(enc, target_.s.captures, rows);
       enc.finish();
       if (sampleMode && i + rows == prompt.size()) {
-        next = sampler->sampleRow(target_.s.logits, rows - 1, Engine::kVocab, sampling, rng);
+        next = sampler_->sampleRow(target_.s.logits, rows - 1, Engine::kVocab, sampling, rng);
       } else {
         next = reinterpret_cast<const uint32_t *>(target_.s.argmax.host)[rows - 1];
       }
@@ -482,7 +481,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
       }
       bonusToken = greedy[path.back()];
     } else {
-      const TreeSampleResult sr = sampler->sampleTree(target_.s.logits, Engine::kVocab, tree.tokens.data(),
+      const TreeSampleResult sr = sampler_->sampleTree(target_.s.logits, Engine::kVocab, tree.tokens.data(),
                                                       tree.parents.data(), rows, sampling, rng);
       path = sr.path;
       bonusToken = sr.bonusToken;

@@ -63,4 +63,9 @@ id Gpu::pipeline(const std::string &name) {
   return ps;
 }
 
+void throwIfFailed(id<MTLCommandBuffer> commands) {
+  if (commands.error)
+    throw std::runtime_error(std::string("GPU command failed: ") + commands.error.localizedDescription.UTF8String);
+}
+
 } // namespace q4e

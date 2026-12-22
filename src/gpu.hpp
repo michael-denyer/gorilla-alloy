@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -45,6 +47,8 @@ public:
     double seconds = 0;
   };
   bool profiling = false;
+  // While profiling: called after each Encoder::dispatch has run, for tests that look at or change its buffers.
+  std::function<void(const std::string &kernel, std::initializer_list<BufView> buffers, MTLSize grid)> afterDispatch;
   std::map<std::string, KernelTime> kernelTimes;
 
 private:
@@ -56,5 +60,8 @@ private:
   uint64_t allocated_ = 0;
   BufView partials_;
 };
+
+// Throws if the GPU reported an error for a command buffer that has completed.
+void throwIfFailed(id<MTLCommandBuffer> commands);
 
 } // namespace q4e

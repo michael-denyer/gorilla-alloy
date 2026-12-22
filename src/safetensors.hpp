@@ -23,7 +23,9 @@ public:
   Safetensors(const Safetensors &) = delete;
   Safetensors &operator=(const Safetensors &) = delete;
 
+  // The BF16 tensor `name`; the second form also requires its shape.
   const Entry &tensor(const std::string &name) const;
+  const Entry &tensor(const std::string &name, const std::vector<uint64_t> &shape) const;
   const std::map<std::string, Entry> &tensors() const { return tensors_; }
   uint8_t *base() const { return base_; }
   uint64_t size() const { return size_; }

@@ -1,6 +1,6 @@
 VERSION := 0.1.0
 # The minimum macOS a build declares. Never go below 26.2: the kernels rely on the cooperative
-# tensor layout Apple uses from there, and with a 26.0 library the model prints nonsense.
+# tensor layout Apple uses from there, and a 26.0 library fails the start-up check in src/layout_check.mm.
 export MACOSX_DEPLOYMENT_TARGET := 27.3
 PREFIX ?= /usr/local
 DIST := dist
@@ -9,14 +9,15 @@ CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter -DGORILLA_ALLO
 OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 FRAMEWORKS := -framework Metal -framework Foundation -framework IOSurface
 BUILD := build
-CPP_SRC := src/gguf.cpp src/tokenizer.cpp src/dequant.cpp src/safetensors.cpp src/reference.cpp src/draft_ref.cpp src/lookup.cpp
-MM_SRC := src/gpu.mm src/ane.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/bench.mm src/prefill.mm src/server.mm
+CPP_SRC := src/gguf.cpp src/model_shapes.cpp src/tokenizer.cpp src/dequant.cpp src/safetensors.cpp src/reference.cpp src/draft_ref.cpp src/lookup.cpp
+MM_SRC := src/gpu.mm src/ane.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/bench.mm src/prefill.mm src/server.mm
 KERNELS := $(wildcard kernels/*.metal)
 KERNEL_HEADERS := $(wildcard kernels/*.h) src/quant_tables.h src/types.h src/kernel_args.h
 # src/*.h are shared with the kernels (kernel_args.h's structs), so host binaries depend on them too.
 HOST_HEADERS := $(wildcard src/*.hpp src/*.h)
 AIR := $(patsubst kernels/%.metal,$(BUILD)/%.air,$(KERNELS))
 GGUF := $(HOME)/.cache/huggingface/hub/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/snapshots/9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b/Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf
+DRAFT := $(HOME)/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe/model.safetensors
 
 .PHONY: all test test-full install dmg release-tarball clean
 all: $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib
@@ -30,6 +31,15 @@ $(BUILD)/%.air: kernels/%.metal $(KERNEL_HEADERS) | $(BUILD)
 $(BUILD)/gorilla-alloy.metallib: $(AIR)
 	xcrun metallib $^ -o $@
 
+# The kernels of the start-up checks built for macOS 26.0, whose tensor layout they do not match.
+$(BUILD)/macos26/%.air: kernels/%.metal $(KERNEL_HEADERS)
+	mkdir -p $(BUILD)/macos26
+	MACOSX_DEPLOYMENT_TARGET=26.0 xcrun metal -std=metal4.0 -O2 -c $< -o $@
+
+CHECKED_KERNELS := dense_m2d moe_m2d draft_m2d prefill_moe prefill_attn prefill_dense
+$(BUILD)/macos26/gorilla-alloy.metallib: $(CHECKED_KERNELS:%=$(BUILD)/macos26/%.air)
+	MACOSX_DEPLOYMENT_TARGET=26.0 xcrun metallib $^ -o $@
+
 $(BUILD)/gorilla-alloy: src/main.mm $(CPP_SRC) $(MM_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ src/main.mm $(CPP_SRC) $(MM_SRC)
 
@@ -42,7 +52,11 @@ $(BUILD)/dequant_test: tools/dequant_test.cpp src/gguf.cpp src/dequant.cpp | $(B
 $(BUILD)/matmul_test: tools/matmul_test.mm src/gpu.mm src/gguf.cpp src/dequant.cpp | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $^
 
-DRAFT_CHECK_SRC := tools/draft_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm src/draft.mm
+LAYOUT_TEST_SRC := tools/layout_test.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm
+$(BUILD)/layout_test: $(LAYOUT_TEST_SRC) $(HOST_HEADERS) | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(LAYOUT_TEST_SRC)
+
+DRAFT_CHECK_SRC := tools/draft_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm
 $(BUILD)/draft_check: $(DRAFT_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(DRAFT_CHECK_SRC)
 
@@ -50,27 +64,27 @@ MATMUL_BENCH_SRC := tools/matmul_bench.mm src/gguf.cpp src/gpu.mm
 $(BUILD)/matmul_bench: $(MATMUL_BENCH_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(MATMUL_BENCH_SRC)
 
-PINNED_CHECK_SRC :=tools/pinned_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm
+PINNED_CHECK_SRC :=tools/pinned_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm
 $(BUILD)/pinned_check: $(PINNED_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(PINNED_CHECK_SRC)
 
-STEP_PROFILE_SRC :=tools/step_profile.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm
+STEP_PROFILE_SRC :=tools/step_profile.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm
 $(BUILD)/step_profile: $(STEP_PROFILE_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(STEP_PROFILE_SRC)
 
-GREEDY_TRACE_SRC := tools/greedy_trace.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm
+GREEDY_TRACE_SRC := tools/greedy_trace.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm
 $(BUILD)/greedy_trace: $(GREEDY_TRACE_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(GREEDY_TRACE_SRC)
 
-LAYER_CHECK_SRC := tools/layer_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm
+LAYER_CHECK_SRC := tools/layer_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm
 $(BUILD)/layer_check: $(LAYER_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(LAYER_CHECK_SRC)
 
-PREFILL_CHECK_SRC := tools/prefill_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm src/prefill.mm
+PREFILL_CHECK_SRC := tools/prefill_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/prefill.mm
 $(BUILD)/prefill_check: $(PREFILL_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(PREFILL_CHECK_SRC)
 
-CACHE_TEST_SRC := tools/cache_test.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm
+CACHE_TEST_SRC := tools/cache_test.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm
 $(BUILD)/cache_test: $(CACHE_TEST_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(CACHE_TEST_SRC)
 
@@ -81,7 +95,7 @@ $(BUILD)/ane_test: tools/ane_test.mm src/ane.mm | $(BUILD)
 GROUPED_CHECKS := blk.0.ffn_gate_exps.weight blk.0.ffn_up_exps.weight blk.0.ffn_down_exps.weight \
                   blk.15.ffn_down_exps.weight blk.40.ffn_down_exps.weight
 
-test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy.metallib
+test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/layout_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
 	@printf 'Hello, world!\0<|im_start|>user\n2 + 2 = 4\n<|im_end|>\0日本語テスト 🚀' > $(BUILD)/tok_smoke.in
 	@printf '9419 11 1814 0\n248045 846 198 17 478 220 17 283 220 19 198 248046\n247359 181801 10838 248 222\n' > $(BUILD)/tok_smoke.exp
 	@(printf '\0'; printf 'banana%.0s' $$(seq 7000)) >> $(BUILD)/tok_smoke.in
@@ -89,27 +103,42 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/dequant_test $(BUILD)/matm
 	ulimit -t 5; $(BUILD)/tok_test $(GGUF) $(BUILD)/tok_smoke.in > $(BUILD)/tok_smoke.out
 	diff -u $(BUILD)/tok_smoke.exp $(BUILD)/tok_smoke.out
 	$(BUILD)/lookup_test
+	$(BUILD)/parser_test
+	python3 tools/cli_test.py $(BUILD)/gorilla-alloy
+	! GORILLA_ALLOY_METALLIB=$(BUILD)/macos26/gorilla-alloy.metallib $(BUILD)/gorilla-alloy --model $(GGUF) --no-cache greedy hi 1 2> $(BUILD)/macos26.err
+	grep 'wrong matrix products' $(BUILD)/macos26.err
+	$(BUILD)/layout_test $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
 	$(BUILD)/dequant_test $(GGUF)
 	$(BUILD)/matmul_test $(GGUF) $(BUILD)/gorilla-alloy.metallib
 	for t in $(GROUPED_CHECKS); do $(BUILD)/matmul_bench $(GGUF) $(BUILD)/gorilla-alloy.metallib grouped:$$t || exit 1; done
 	for t in 13 14; do $(BUILD)/matmul_bench $(GGUF) $(BUILD)/gorilla-alloy.metallib decodediff:$$t || exit 1; done
 	$(BUILD)/ane_test 8 2048 6144
-	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib docs/design.md --chunk 128 --max-tok 128
-	$(BUILD)/sample_check --n 2
+	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE --chunk 64 --max-tok 128
+	$(BUILD)/sample_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $(DRAFT) --n 2
 
-test-full: all test $(BUILD)/layer_check $(BUILD)/cache_test
+# A layer_check of one layer copies only that layer's weights (about 2 GB), so four run at once.
+test-full: all test $(BUILD)/layer_check $(BUILD)/pinned_check $(BUILD)/cache_test $(BUILD)/fault_inject.dylib
 	for l in $$(seq 0 39); do $(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib bits:$$l || exit 1; done
+	seq 0 39 | xargs -P 4 -n 1 sh -c '$(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $$0 > $(BUILD)/layer_check_$$0.out || { cat $(BUILD)/layer_check_$$0.out; exit 1; }'
 	$(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib head
-	$(BUILD)/sample_check --n 10
+	$(BUILD)/pinned_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE 30
+	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE --chunk 2048
+	$(BUILD)/sample_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $(DRAFT) --n 10
 	$(BUILD)/cache_test $(GGUF) $(BUILD)/gorilla-alloy.metallib
-	python3 tools/server_test.py --bin $(BUILD)/gorilla-alloy
+	python3 tools/server_test.py --bin $(BUILD)/gorilla-alloy --model $(GGUF) --draft $(DRAFT)
 
 $(BUILD)/lookup_test: tools/lookup_test.cpp src/lookup.cpp src/lookup.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ tools/lookup_test.cpp src/lookup.cpp
 
-SAMPLE_CHECK_SRC := tools/sample_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/prefill.mm
+$(BUILD)/parser_test: tools/parser_test.cpp src/gguf.cpp src/safetensors.cpp src/tokenizer.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ $^
+
+SAMPLE_CHECK_SRC := tools/sample_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/prefill.mm
 $(BUILD)/sample_check: $(SAMPLE_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(SAMPLE_CHECK_SRC)
+
+$(BUILD)/fault_inject.dylib: tools/fault_inject.mm | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) -framework Metal -framework Foundation -dynamiclib -o $@ $<
 
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/bin"

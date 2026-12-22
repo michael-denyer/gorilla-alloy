@@ -157,13 +157,14 @@ Tokenizer::Tokenizer(const GgufModel &model) {
 
   vocab_ = model.metaStrings("tokenizer.ggml.tokens");
   const std::vector<uint64_t> types = model.metaUs("tokenizer.ggml.token_type");
+  if (types.size() != vocab_.size()) throw std::runtime_error("tokenizer.ggml.tokens and token_type differ in length");
   bytes_.resize(vocab_.size());
   for (uint32_t t = 0; t < vocab_.size(); ++t) {
     ids_.emplace(vocab_[t], t);
     const bool special = types[t] == 3 || types[t] == 4;
     if (special) {
       bytes_[t] = vocab_[t];
-      specials_.push_back(vocab_[t]);
+      if (!vocab_[t].empty()) specials_.push_back(vocab_[t]); // encode() would match an empty one without end
       continue;
     }
     const Utf8 u = decodeUtf8(vocab_[t]);
@@ -174,6 +175,8 @@ Tokenizer::Tokenizer(const GgufModel &model) {
     }
   }
   std::sort(specials_.begin(), specials_.end(), [](auto &a, auto &b) { return a.size() > b.size(); });
+  for (auto &s : specials_)
+    if (s != "<|im_start|>" && s != "<|im_end|>" && s != "<|endoftext|>") messageSpecials_.push_back(s);
   const auto &merges = model.metaStrings("tokenizer.ggml.merges");
   for (uint32_t r = 0; r < merges.size(); ++r) mergeRank_.emplace(merges[r], r);
 }
@@ -228,7 +231,11 @@ void Tokenizer::encodeWord(const std::string &word, std::vector<uint32_t> &out) 
   for (uint32_t k = 0; k < size; k = end[k]) out.push_back(id(mapped.substr(k, end[k] - k)));
 }
 
-std::vector<uint32_t> Tokenizer::encode(const std::string &text) const {
+std::vector<uint32_t> Tokenizer::encode(const std::string &text) const { return encode(text, specials_); }
+
+std::vector<uint32_t> Tokenizer::encodeMessage(const std::string &text) const { return encode(text, messageSpecials_); }
+
+std::vector<uint32_t> Tokenizer::encode(const std::string &text, const std::vector<std::string> &specials) const {
   std::vector<uint32_t> out;
   size_t i = 0, segment = 0;
   auto flush = [&](size_t end) {
@@ -238,7 +245,7 @@ std::vector<uint32_t> Tokenizer::encode(const std::string &text) const {
   while (i < text.size()) {
     const std::string *hit = nullptr;
     if (text[i] == '<')
-      for (auto &s : specials_)
+      for (auto &s : specials)
         if (text.compare(i, s.size(), s) == 0) { hit = &s; break; }
     if (!hit) { ++i; continue; }
     flush(i);
@@ -250,9 +257,18 @@ std::vector<uint32_t> Tokenizer::encode(const std::string &text) const {
   return out;
 }
 
+void appendTurn(const Tokenizer &tok, const std::string &role, const std::string &text, std::vector<uint32_t> &out) {
+  for (const auto &part : {tok.encode("<|im_start|>"), tok.encodeMessage(role + "\n" + text), tok.encode("<|im_end|>\n")})
+    out.insert(out.end(), part.begin(), part.end());
+}
+
 std::vector<uint32_t> chatTokens(const Tokenizer &tok, const std::string &text) {
-  return tok.encode("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n" + text +
-                    "<|im_end|>\n<|im_start|>assistant\n<think></think>");
+  std::vector<uint32_t> out;
+  appendTurn(tok, "system", "Reasoning effort is set to off.", out);
+  appendTurn(tok, "user", text, out);
+  const auto reply = tok.encode("<|im_start|>assistant\n<think></think>");
+  out.insert(out.end(), reply.begin(), reply.end());
+  return out;
 }
 
 } // namespace q4e
