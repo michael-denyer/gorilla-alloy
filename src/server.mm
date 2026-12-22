@@ -493,7 +493,7 @@ bool decodeChunkedBody(int fd, std::string &raw, size_t pos, std::string &out, H
     }
     pos = crlf + 2;
     if (chunkSize == 0) return true;
-    if (out.size() + chunkSize > kMaxBodyBytes) {
+    if (chunkSize > kMaxBodyBytes - out.size()) {
       err = {413, "invalid_request_error", "request body exceeds maximum size"};
       return false;
     }

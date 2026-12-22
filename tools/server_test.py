@@ -5,7 +5,8 @@ Verifies:
   1. GET /health returns 200 {"status":"ok"} during startup and after ready.
   2. GET /ready returns 503 {"ready":false} before load completes, then 200 {"ready":true}.
   3. GET /v1/models returns OpenAI model list JSON.
-  4. Error handling: 404 on unknown route, 400 on malformed JSON / invalid params.
+  4. Error handling: 404 on unknown route, 400 on malformed JSON / invalid params,
+     413 on an oversized body, including a chunk size that overflows.
   5. Non-streaming POST /v1/chat/completions (temperature=0):
      - Valid OpenAI response fields, usage, timings, metrics.
      - Exact text & token match against `gorilla-alloy spec`.
@@ -101,6 +102,30 @@ def http_sse(host, port, path, body, timeout=120.0):
     conn.close()
     assert saw_done, "SSE stream did not end with data: [DONE]"
     return chunks
+
+
+def chat(base, prompt, **params):
+    """One user message, at temperature 0 unless params say otherwise. Returns the parsed reply."""
+    body = {"messages": [{"role": "user", "content": prompt}], "temperature": 0, **params}
+    status, reply = http_req(base, "POST", "/v1/chat/completions", body=body)
+    assert status == 200, f"expected 200, got {status} {reply}"
+    return reply
+
+
+def content(reply):
+    return reply["choices"][0]["message"]["content"]
+
+
+def check_chunk_size_overflow(host, port):
+    """A chunk size that wraps the running total is refused, not parsed forever."""
+    first = b"x" * 20
+    with socket.create_connection((host, port), timeout=5.0) as sock:
+        sock.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + b"%X\r\n%s\r\n%X\r\n" % (len(first), first, 2**64 - len(first))
+        )
+        reply = sock.recv(4096).decode("utf-8", errors="replace")
+    assert reply.startswith("HTTP/1.1 413 "), f"expected 413, got {reply!r}"
 
 
 def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, four_bit):
@@ -245,6 +270,7 @@ def main():
             sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20000000\r\n\r\n")
             raw413 = sock.recv(4096).decode("utf-8", errors="replace")
         assert raw413.startswith("HTTP/1.1 413 "), f"expected 413, got {raw413!r}"
+        check_chunk_size_overflow(args.host, port)
         print(f"      model_id={model_id!r}, 404/400/413 checks passed", flush=True)
 
         # 4. Non-streaming T=0 exact match vs q4e spec
