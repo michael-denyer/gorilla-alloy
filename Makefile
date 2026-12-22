@@ -130,6 +130,9 @@ $(BUILD)/lookup_test: tools/lookup_test.cpp src/lookup.cpp src/lookup.hpp | $(BU
 $(BUILD)/parser_test: tools/parser_test.cpp src/gguf.cpp src/safetensors.cpp src/tokenizer.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
+$(BUILD)/server_proto_test: tools/server_proto_test.cpp src/json.cpp src/http.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ $^
+
 SAMPLE_CHECK_SRC := tools/sample_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/prefill.mm
 $(BUILD)/sample_check: $(SAMPLE_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(SAMPLE_CHECK_SRC)
@@ -159,8 +162,8 @@ clean:
 LIB_FUZZING_ENGINE ?= -fsanitize=fuzzer
 FUZZ_SECONDS ?= 60
 FUZZ_DIR := $(BUILD)/fuzz
-FUZZ_TARGETS := fuzz_gguf fuzz_safetensors fuzz_tokenizer fuzz_vocabulary
-FUZZ_SRC := src/gguf.cpp src/safetensors.cpp src/tokenizer.cpp
+FUZZ_TARGETS := fuzz_gguf fuzz_safetensors fuzz_tokenizer fuzz_vocabulary fuzz_server
+FUZZ_SRC := src/gguf.cpp src/safetensors.cpp src/tokenizer.cpp src/json.cpp src/http.cpp
 FUZZ_FLAGS := $(CXXFLAGS) -O1 -fno-omit-frame-pointer -include fuzz/memory_file.hpp \
               -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all
 .PHONY: fuzz fuzz-seeds $(FUZZ_TARGETS)

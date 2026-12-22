@@ -103,6 +103,30 @@ SEEDS = {
         "merge": vocabulary(["a", "b", "ab", "Ġ"], ["a b"], [1, 1, 1, 1], "ab a"),
         "special": vocabulary(["a", "<x>", "<", ""], [], [1, 3, 1, 1], "a<x>a<a"),
     },
+    "fuzz_server": {
+        "chat": json.dumps(
+            {
+                "model": "qwen4",
+                "messages": [
+                    {"role": "system", "content": "Be brief."},
+                    {"role": "user", "content": [{"type": "text", "text": "2 + 2 = ?"}]},
+                    {"role": "assistant", "reasoning_content": "add", "content": "4"},
+                ],
+                "max_tokens": 16,
+                "temperature": 0.7,
+                "top_k": 20,
+                "top_p": 0.9,
+                "min_p": 0.05,
+                "seed": 42,
+                "stream": True,
+                "stop": ["\n", "<|im_end|>"],
+                "reasoning_effort": "medium",
+            }
+        ).encode(),
+        "chunked": b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        "http": b"POST /v1/chat/completions?foo=1 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked",
+        "utf8": "日本語テスト 🚀 ".encode() + b"\xff\xc0\xaf\xed\xa0\x80\xf0\x9f\x9a",
+    },
 }
 
 

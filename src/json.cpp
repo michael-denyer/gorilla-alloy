@@ -10,8 +10,6 @@
 namespace q4e {
 namespace {
 
-constexpr int kMaxJsonDepth = 64;
-
 class JsonParser {
 public:
   explicit JsonParser(const std::string &s) : s_(s) {}
@@ -242,6 +240,8 @@ private:
   size_t i_ = 0;
 };
 
+} // namespace
+
 // s with every byte sequence that is not UTF-8 replaced by U+FFFD. Tokens hold bytes, so
 // max_tokens can cut a character, and sampling can follow half of one with something else.
 std::string validUtf8(const std::string &s) {
@@ -270,8 +270,6 @@ std::string validUtf8(const std::string &s) {
   }
   return out;
 }
-
-} // namespace
 
 JsonValue parseJson(const std::string &text) { return JsonParser(text).parse(); }
 

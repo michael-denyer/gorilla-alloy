@@ -1,0 +1,425 @@
+// Deterministic randomized property tests for src/json.hpp and src/http.hpp (no model, no GPU, no sockets).
+#include "../src/http.hpp"
+#include "../src/json.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+int gFailures = 0;
+
+void fail(const char *area, const std::string &msg) {
+  if (++gFailures <= 20) std::fprintf(stderr, "FAIL [%s]: %s\n", area, msg.c_str());
+}
+
+void check(const char *area, bool cond, const std::string &msg) {
+  if (!cond) fail(area, msg);
+}
+
+bool isStrictUtf8(const std::string &s) {
+  size_t i = 0;
+  while (i < s.size()) {
+    const unsigned char b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80) {
+      ++i;
+      continue;
+    }
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+      if (i + 1 >= s.size()) return false;
+      const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      if ((b1 & 0xC0) != 0x80) return false;
+      i += 2;
+      continue;
+    }
+    if (b0 >= 0xE0 && b0 <= 0xEF) {
+      if (i + 2 >= s.size()) return false;
+      const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      const unsigned char lo = b0 == 0xE0 ? 0xA0 : 0x80;
+      const unsigned char hi = b0 == 0xED ? 0x9F : 0xBF;
+      if (b1 < lo || b1 > hi || (b2 & 0xC0) != 0x80) return false;
+      i += 3;
+      continue;
+    }
+    if (b0 >= 0xF0 && b0 <= 0xF4) {
+      if (i + 3 >= s.size()) return false;
+      const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+      const unsigned char lo = b0 == 0xF0 ? 0x90 : 0x80;
+      const unsigned char hi = b0 == 0xF4 ? 0x8F : 0xBF;
+      if (b1 < lo || b1 > hi || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+      i += 4;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+void appendCodepointUtf8(uint32_t cp, std::string &out) {
+  if (cp < 0x80) {
+    out += char(cp);
+  } else if (cp < 0x800) {
+    out += char(0xC0 | (cp >> 6));
+    out += char(0x80 | (cp & 0x3F));
+  } else if (cp < 0x10000) {
+    out += char(0xE0 | (cp >> 12));
+    out += char(0x80 | ((cp >> 6) & 0x3F));
+    out += char(0x80 | (cp & 0x3F));
+  } else {
+    out += char(0xF0 | (cp >> 18));
+    out += char(0x80 | ((cp >> 12) & 0x3F));
+    out += char(0x80 | ((cp >> 6) & 0x3F));
+    out += char(0x80 | (cp & 0x3F));
+  }
+}
+
+std::string randomAdversarialBytes(std::mt19937_64 &rng, size_t maxLen) {
+  static constexpr unsigned char kInteresting[] = {
+      0x00, 0x08, 0x09, 0x0A, 0x0C, 0x0D, 0x1F, 0x20, '"', '\\', '/', 'a', 0x7F,
+      0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xC3, 0xDF,
+      0xE0, 0xE6, 0xED, 0xEE, 0xEF, 0xF0, 0xF4, 0xF5, 0xF8, 0xFE, 0xFF,
+  };
+  const size_t n = size_t(rng() % (maxLen + 1));
+  std::string s;
+  s.reserve(n);
+  const bool biased = (rng() & 1) != 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (biased) s += char(kInteresting[rng() % sizeof(kInteresting)]);
+    else s += char(rng() & 0xFF);
+  }
+  return s;
+}
+
+std::string randomValidUtf8(std::mt19937_64 &rng, size_t maxCodepoints) {
+  const size_t n = size_t(rng() % (maxCodepoints + 1));
+  std::string s;
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t bucket = rng() % 5;
+    uint32_t cp = 0;
+    if (bucket == 0) cp = uint32_t(rng() % 0x80);
+    else if (bucket == 1) cp = uint32_t(0x80 + rng() % (0x800 - 0x80));
+    else if (bucket == 2) cp = uint32_t(0x800 + rng() % (0xD800 - 0x800));
+    else if (bucket == 3) cp = uint32_t(0xE000 + rng() % (0x10000 - 0xE000));
+    else cp = uint32_t(0x10000 + rng() % (0x110000 - 0x10000));
+    appendCodepointUtf8(cp, s);
+  }
+  return s;
+}
+
+void testUtf8AndJsonEscape(std::mt19937_64 &rng) {
+  const std::vector<std::string> fixed = {
+      "",
+      "hello",
+      std::string("\x7f\x80\xdf\xbf\xe0\xa0\x80\xed\x9f\xbf\xee\x80\x80\xef\xbf\xbf", 16),
+      std::string("\xf0\x90\x80\x80\xf4\x8f\xbf\xbf", 8),
+      std::string("\x00\x01\x08\x09\x0a\x0c\x0d\x1f\"\\/", 11),
+      std::string("\xc0\xaf", 2),
+      std::string("\xc1\xbf", 2),
+      std::string("\xc3", 1),
+      std::string("\xe0\x80\x80", 3),
+      std::string("\xe6\x97", 2),
+      std::string("\xed\xa0\x80", 3),
+      std::string("\xed\xbf\xbf", 3),
+      std::string("\xf0\x80\x80\x80", 4),
+      std::string("\xf0\x9f\x9a", 3),
+      std::string("\xf4\x90\x80\x80", 4),
+      std::string("\xf5\x80\x80\x80", 4),
+      std::string("\x80", 1),
+      std::string("\xbf", 1),
+      std::string("\xf8\x88\x80\x80\x80", 5),
+      std::string("\xff", 1),
+  };
+
+  auto verify = [](const std::string &s) {
+    const std::string clean = q4e::validUtf8(s);
+    if (!isStrictUtf8(clean)) {
+      fail("validUtf8", "output is not valid UTF-8");
+      return;
+    }
+    if (q4e::validUtf8(clean) != clean) {
+      fail("validUtf8", "not idempotent");
+      return;
+    }
+    const std::string escaped = q4e::jsonEscape(s);
+    try {
+      const q4e::JsonValue parsed = q4e::parseJson(escaped);
+      if (!parsed.isString() || parsed.str != clean) {
+        fail("jsonEscape", "round-trip mismatch");
+      }
+    } catch (const std::exception &e) {
+      fail("jsonEscape", std::string("parseJson threw: ") + e.what());
+    }
+  };
+
+  for (const auto &s : fixed) verify(s);
+  for (int b = 0; b < 256; ++b) verify(std::string(1, char(b)));
+  for (int i = 0; i < 10000; ++i) verify(randomAdversarialBytes(rng, 48));
+
+  // Verify parseJson nesting limit and surrogate pair decoding.
+  {
+    const std::string okNest = std::string(q4e::kMaxJsonDepth, '[') + "0" + std::string(q4e::kMaxJsonDepth, ']');
+    try {
+      (void)q4e::parseJson(okNest);
+    } catch (const std::exception &e) {
+      fail("parseJson", std::string("kMaxJsonDepth rejected: ") + e.what());
+    }
+    const std::string tooDeep = std::string(q4e::kMaxJsonDepth + 1, '[') + "0" + std::string(q4e::kMaxJsonDepth + 1, ']');
+    bool threw = false;
+    try {
+      (void)q4e::parseJson(tooDeep);
+    } catch (const std::exception &) {
+      threw = true;
+    }
+    check("parseJson", threw, "kMaxJsonDepth + 1 must be rejected");
+  }
+  {
+    const q4e::JsonValue v = q4e::parseJson("\"\\uD83D\\uDE80\"");
+    check("parseJson", v.isString() && v.str == "\xF0\x9F\x9A\x80", "surrogate pair decode");
+  }
+  {
+    bool threw = false;
+    try {
+      (void)q4e::parseJson("\"\\uD83D\"");
+    } catch (const std::exception &) {
+      threw = true;
+    }
+    check("parseJson", threw, "unpaired high surrogate must throw");
+  }
+}
+
+void testCompleteUtf8Prefix(std::mt19937_64 &rng) {
+  check("completeUtf8Prefix", q4e::completeUtf8Prefix("") == 0, "empty string");
+  check("completeUtf8Prefix", q4e::completeUtf8Prefix(std::string("\xF8", 1)) == 1, "invalid lead does not stall");
+  check("completeUtf8Prefix", q4e::completeUtf8Prefix(std::string(5, char(0x80))) == 5, "continuation run does not stall");
+
+  for (int trial = 0; trial < 1000; ++trial) {
+    const std::string s = randomValidUtf8(rng, 24);
+    for (size_t cut = 0; cut <= s.size(); ++cut) {
+      const std::string pref = s.substr(0, cut);
+      const size_t p = q4e::completeUtf8Prefix(pref);
+      if (p > cut) {
+        fail("completeUtf8Prefix", "prefix exceeds cut");
+        return;
+      }
+      if (!isStrictUtf8(s.substr(0, p)) || !isStrictUtf8(s.substr(p))) {
+        fail("completeUtf8Prefix", "split broke a valid UTF-8 codepoint");
+        return;
+      }
+    }
+    // Streaming invariant: emit completeUtf8Prefix after random chunks, reassemble exact string.
+    std::string pending, emitted;
+    size_t pos = 0;
+    while (pos < s.size()) {
+      const size_t step = 1 + size_t(rng() % 5);
+      const size_t take = std::min(step, s.size() - pos);
+      pending.append(s, pos, take);
+      pos += take;
+      const size_t emitLen = q4e::completeUtf8Prefix(pending);
+      if (emitLen > pending.size()) {
+        fail("completeUtf8Prefix", "emitLen > pending.size()");
+        return;
+      }
+      const std::string chunk = pending.substr(0, emitLen);
+      if (!isStrictUtf8(chunk)) {
+        fail("completeUtf8Prefix", "emitted chunk is not valid UTF-8");
+        return;
+      }
+      emitted += chunk;
+      pending.erase(0, emitLen);
+    }
+    if (!pending.empty() || emitted != s) {
+      fail("completeUtf8Prefix", "streaming reassembly mismatch");
+      return;
+    }
+  }
+
+  for (int i = 0; i < 2000; ++i) {
+    const std::string s = randomAdversarialBytes(rng, 32);
+    if (q4e::completeUtf8Prefix(s) > s.size()) {
+      fail("completeUtf8Prefix", "exceeded size on adversarial bytes");
+      return;
+    }
+  }
+}
+
+void testChunkedDecoder(std::mt19937_64 &rng) {
+  auto expectOk = [](const char *label, const std::string &wire, const std::string &want) {
+    std::string raw = wire;
+    std::string out;
+    q4e::HttpError err{};
+    const bool ok = q4e::decodeChunkedBody(raw, 0, out, err);
+    check(label, ok && out == want, ok ? "decoded mismatch" : err.message);
+  };
+  auto expectErr = [](const char *label, const std::string &wire, int wantStatus) {
+    std::string raw = wire;
+    std::string out;
+    q4e::HttpError err{};
+    const bool ok = q4e::decodeChunkedBody(raw, 0, out, err);
+    check(label, !ok && err.status == wantStatus, ok ? "unexpected success" : ("status " + std::to_string(err.status)));
+  };
+
+  expectOk("chunked:empty", "0\r\n\r\n", "");
+  expectOk("chunked:empty-short", "0\r\n", "");
+  expectOk("chunked:single", "5\r\nhello\r\n0\r\n\r\n", "hello");
+  expectOk("chunked:ext", "5;ext=1;foo=bar\r\nhello\r\n6 ; x\r\n world\r\n0;last\r\n\r\n", "hello world");
+  expectOk("chunked:hex-case", "a\r\n0123456789\r\nA\r\nabcdefghij\r\n0\r\n\r\n", "0123456789abcdefghij");
+  expectErr("chunked:overflow", "14\r\n" + std::string(20, 'x') + "\r\nFFFFFFFFFFFFFFEC\r\n", 413);
+  expectErr("chunked:too-large", "1000001\r\n", 413);
+  expectErr("chunked:header-too-long", std::string(130, 'a'), 400);
+  expectErr("chunked:empty-size", "\r\n", 400);
+  expectErr("chunked:non-hex", "xyz\r\n", 400);
+  expectErr("chunked:neg-size", "-1\r\n", 400);
+  expectErr("chunked:neg-zero", "-0\r\n", 400);
+  expectErr("chunked:plus-size", "+5\r\nhello\r\n0\r\n\r\n", 400);
+  expectErr("chunked:0x-prefix", "0x5\r\nhello\r\n0\r\n\r\n", 400);
+  expectErr("chunked:missing-crlf", "5\r\nhelloXX0\r\n\r\n", 400);
+  expectErr("chunked:eof-header", "5", 400);
+  expectErr("chunked:eof-payload", "5\r\nhel", 400);
+
+  // pos past end must be rejected cleanly.
+  {
+    std::string raw = "0\r\n\r\n";
+    std::string out;
+    q4e::HttpError err{};
+    check("chunked:pos-oob", !q4e::decodeChunkedBody(raw, raw.size() + 1, out, err) && err.status == 400,
+          "pos > raw.size() must return 400");
+  }
+
+  // Randomized multi-chunk round-trips fed incrementally (including 1 byte at a time).
+  for (int trial = 0; trial < 200; ++trial) {
+    std::string expected;
+    std::string wire;
+    const size_t chunks = size_t(rng() % 12);
+    for (size_t c = 0; c < chunks; ++c) {
+      const size_t len = 1 + size_t(rng() % 64);
+      std::string payload;
+      payload.reserve(len);
+      for (size_t i = 0; i < len; ++i) payload += char(rng() & 0xFF);
+      char hdr[32];
+      std::snprintf(hdr, sizeof hdr, (rng() & 1) ? "%zx\r\n" : "%zX;e=%llu\r\n", len,
+                    static_cast<unsigned long long>(rng() % 100));
+      wire += hdr;
+      wire += payload;
+      wire += "\r\n";
+      expected += payload;
+    }
+    wire += "0\r\n\r\n";
+
+    std::string raw;
+    size_t feedPos = 0;
+    const size_t feedStep = (trial % 4 == 0) ? 1 : 1 + size_t(rng() % 17);
+    auto readMore = [&](std::string &buf) -> bool {
+      if (feedPos >= wire.size()) return false;
+      const size_t take = std::min(feedStep, wire.size() - feedPos);
+      buf.append(wire, feedPos, take);
+      feedPos += take;
+      return true;
+    };
+    std::string out;
+    q4e::HttpError err{};
+    const bool ok = q4e::decodeChunkedBody(raw, 0, out, err, readMore);
+    if (!ok || out != expected) {
+      fail("chunked:random", ok ? "decoded mismatch" : err.message);
+      return;
+    }
+  }
+}
+
+void testSendQueue(std::mt19937_64 &rng) {
+  // Differential test against a naive std::string queue under random append and partial send sizes.
+  q4e::SendQueue q;
+  std::string ref;
+  std::string drainedQ;
+  std::string drainedRef;
+
+  for (int step = 0; step < 5000; ++step) {
+    if ((rng() % 3) != 0) {
+      const size_t n = size_t(rng() % 256);
+      std::string chunk(n, '\0');
+      for (char &c : chunk) c = char(rng() & 0xFF);
+      if (rng() & 1) q.append(chunk);
+      else q.append(chunk.data(), chunk.size());
+      ref += chunk;
+    } else {
+      const size_t maxSend = size_t(rng() % 300);
+      const bool ok = q.drainOnce([&](const char *data, size_t avail) -> std::ptrdiff_t {
+        const size_t n = std::min(maxSend, avail);
+        drainedQ.append(data, n);
+        return std::ptrdiff_t(n);
+      });
+      check("SendQueue", ok, "drainOnce returned false below cap");
+      const size_t n = std::min(maxSend, ref.size());
+      drainedRef.append(ref, 0, n);
+      ref.erase(0, n);
+    }
+
+    if (q.size() != ref.size() || q.empty() != ref.empty() || std::string(q.data(), q.size()) != ref) {
+      fail("SendQueue", "queue state diverged from reference");
+      return;
+    }
+  }
+
+  // Drain remainder and compare total byte stream.
+  while (!q.empty()) {
+    const bool ok = q.drainOnce([&](const char *data, size_t avail) -> std::ptrdiff_t {
+      drainedQ.append(data, avail);
+      return std::ptrdiff_t(avail);
+    });
+    check("SendQueue", ok, "final drain returned false");
+  }
+  drainedRef += ref;
+  check("SendQueue", drainedQ == drainedRef, "drained byte stream mismatch");
+
+  // Writer error propagation.
+  q.append("abc");
+  check("SendQueue", !q.drainOnce([](const char *, size_t) -> std::ptrdiff_t { return -1; }), "error returns false");
+  check("SendQueue", q.size() == 3, "error preserves buffered bytes");
+
+  // Custom maxBytes cap and kMaxBodyBytes cap.
+  q4e::SendQueue capped;
+  capped.append(std::string(100, 'a'));
+  check("SendQueue", !capped.drainOnce([](const char *, size_t) -> std::ptrdiff_t { return 0; }, 99), "over custom cap");
+  check("SendQueue", capped.drainOnce([](const char *, size_t) -> std::ptrdiff_t { return 0; }, 100), "at custom cap");
+
+  q4e::SendQueue big;
+  big.append(std::string(q4e::kMaxBodyBytes, 'z'));
+  check("SendQueue", big.drainOnce([](const char *, size_t) -> std::ptrdiff_t { return 0; }), "at kMaxBodyBytes");
+  big.append("!");
+  check("SendQueue", !big.drainOnce([](const char *, size_t) -> std::ptrdiff_t { return 0; }), "over kMaxBodyBytes");
+}
+
+void testMiscHelpers() {
+  check("toLowerAscii", q4e::toLowerAscii("AbC-123") == "abc-123", "lowercase");
+  check("errorBody", q4e::parseJson(q4e::errorBody("t", "m")).isObject(), "valid json error body");
+
+  q4e::HttpRequest req;
+  q4e::HttpError err{};
+  check("parseHttpRequestHeader",
+        q4e::parseHttpRequestHeader("POST /v1/chat/completions?foo=bar HTTP/1.1\r\nContent-Type: application/json\r\nX-A: 1",
+                                    req, err) &&
+            req.method == "POST" && req.path == "/v1/chat/completions" && req.query == "foo=bar" &&
+            req.headers.at("content-type") == "application/json" && req.headers.at("x-a") == "1",
+        "header parse");
+}
+
+} // namespace
+
+int main() {
+  std::mt19937_64 rng(0x5EED123456789ABCull);
+  testUtf8AndJsonEscape(rng);
+  testCompleteUtf8Prefix(rng);
+  testChunkedDecoder(rng);
+  testSendQueue(rng);
+  testMiscHelpers();
+  std::printf("server_proto_test: %d failed\n", gFailures);
+  return gFailures != 0;
+}

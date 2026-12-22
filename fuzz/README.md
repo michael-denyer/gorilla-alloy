@@ -8,8 +8,9 @@ These [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets feed generated b
 | `fuzz_safetensors` | a `.safetensors` file | a tensor lies outside the file, or a BF16 shape does not match its bytes |
 | `fuzz_tokenizer` | prompt text, with a well-formed vocabulary | the text does not come back the same after encoding and decoding |
 | `fuzz_vocabulary` | a vocabulary and a prompt | only on the errors below |
+| `fuzz_server` | JSON, chunked HTTP bodies, HTTP headers, and UTF-8 bytes | `validUtf8` emits invalid UTF-8 or is not idempotent, `jsonEscape` does not round-trip to `validUtf8`, `completeUtf8Prefix` exceeds length or splits a valid codepoint, or `decodeChunkedBody` exceeds `kMaxBodyBytes` or omits an error message |
 
-Every target also fails on a memory error, undefined behaviour, an input that takes over 10 seconds, or one that needs over 2 GB. An exception is a failure only in `fuzz_tokenizer`, where any text must encode. Elsewhere it is how a bad file is meant to be rejected.
+Every target also fails on a memory error, undefined behaviour, an input that takes over 10 seconds, or one that needs over 2 GB. An exception is a failure only in `fuzz_tokenizer`, where any text must encode. Elsewhere it is how a bad file or request is meant to be rejected.
 
 ## Run
 
@@ -26,7 +27,7 @@ brew install llvm
 make fuzz LIB_FUZZING_ENGINE="$($(brew --prefix llvm)/bin/clang --print-runtime-dir)/libclang_rt.fuzzer_osx.a"
 ```
 
-Each target runs for 60 seconds. `FUZZ_SECONDS=600` changes that, `make -j4 fuzz` runs all four at once, and `make fuzz_gguf` runs one. New inputs that reach more code collect in `build/fuzz/corpus`, so a later run continues from there.
+Each target runs for 60 seconds. `FUZZ_SECONDS=600` changes that, `make -j4 fuzz` runs them at once, and `make fuzz_gguf` runs one. New inputs that reach more code collect in `build/fuzz/corpus`, so a later run continues from there.
 
 `make fuzz-seeds` builds the targets and only replays the valid files from `make_seeds.py`. CI does this on every pull request, and fuzzes each target for 10 minutes every week.
 

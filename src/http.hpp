@@ -1,12 +1,16 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 
 namespace q4e {
 
-constexpr int kIoTimeoutSec = 30; // without progress by the client; not applied while generating
+inline constexpr size_t kMaxHeaderBytes = 64 * 1024;
+inline constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
+inline constexpr int kIoTimeoutSec = 30; // without progress by the client; not applied while generating
 
 extern std::string gCorsHeader; // of every reply; set before the first connection
 
@@ -20,10 +24,21 @@ struct HttpRequest {
 };
 
 struct HttpError {
-  int status;
+  int status = 0;
   std::string type;
   std::string message;
 };
+
+// Pulls more bytes into `raw`. Returns false on EOF or read failure.
+using ReadMoreFn = std::function<bool(std::string &raw)>;
+
+// Parses an HTTP request line and header lines (without the trailing \r\n\r\n).
+bool parseHttpRequestHeader(const std::string &headerBlock, HttpRequest &req, HttpError &err);
+
+// Decodes an HTTP/1.1 Transfer-Encoding: chunked body starting at `raw[pos]`.
+// When `readMore` is empty, only the bytes already in `raw` are consulted.
+bool decodeChunkedBody(std::string &raw, size_t pos, std::string &out, HttpError &err,
+                       const ReadMoreFn &readMore = {});
 
 // Throws if it cannot listen there.
 int bindListenSocket(const std::string &host, uint16_t port);
@@ -40,8 +55,39 @@ struct SendQueue {
   size_t off = 0;
 
   void append(const std::string &s) { buf += s; }
+  void append(const char *data, size_t len) { buf.append(data, len); }
   const char *data() const { return buf.data() + off; }
   size_t size() const { return buf.size() - off; }
+  bool empty() const { return off == buf.size(); }
+
+  void compact() {
+    if (off == buf.size()) {
+      buf.clear();
+      off = 0;
+    } else if (off >= buf.size() / 2) {
+      buf.erase(0, off);
+      off = 0;
+    }
+  }
+
+  void consume(size_t n) {
+    if (n == 0) return;
+    const size_t avail = size();
+    off += n < avail ? n : avail;
+    compact();
+  }
+
+  // Calls writer(data(), size()) -> bytes sent (>= 0), or < 0 on fatal error.
+  // Returns false once writer fails or buffered bytes exceed maxBytes.
+  template <typename Writer>
+  bool drainOnce(Writer &&writer, size_t maxBytes = kMaxBodyBytes) {
+    if (off < buf.size()) {
+      const std::ptrdiff_t n = writer(data(), size());
+      if (n > 0) consume(size_t(n));
+      else if (n < 0) return false;
+    }
+    return size() <= maxBytes;
+  }
 
   // Sends what the socket takes now and leaves the rest buffered. False once the client is
   // gone, or so far behind that the rest passes the largest request's size.
