@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <climits>
+#include <queue>
 #include <stdexcept>
+#include <tuple>
 
 namespace q4e {
 namespace {
@@ -191,20 +193,39 @@ void Tokenizer::encodeWord(const std::string &word, std::vector<uint32_t> &out) 
     out.push_back(it->second);
     return;
   }
-  std::vector<std::string> parts;
-  for (unsigned char b : word) parts.push_back(byteToUnicode_[b]);
-  while (parts.size() > 1) {
-    uint32_t best = UINT32_MAX;
-    size_t at = 0;
-    for (size_t k = 0; k + 1 < parts.size(); ++k) {
-      auto it = mergeRank_.find(parts[k] + " " + parts[k + 1]);
-      if (it != mergeRank_.end() && it->second < best) best = it->second, at = k;
-    }
-    if (best == UINT32_MAX) break;
-    parts[at] += parts[at + 1];
-    parts.erase(parts.begin() + long(at) + 1);
+  // A part is named by its offset in `mapped`. A merge moves the left part's end and
+  // removes the right part by setting its end to 0.
+  const uint32_t size = uint32_t(mapped.size());
+  std::vector<uint32_t> end(size), previous(size + 1);
+  uint32_t at = 0;
+  for (unsigned char b : word) {
+    end[at] = at + uint32_t(byteToUnicode_[b].size());
+    previous[end[at]] = at;
+    at = end[at];
   }
-  for (auto &p : parts) out.push_back(id(p));
+  struct Pair {
+    uint32_t rank, left, right, end;
+    bool operator>(const Pair &o) const { return std::tie(rank, left) > std::tie(o.rank, o.left); }
+  };
+  std::priority_queue<Pair, std::vector<Pair>, std::greater<>> pairs;
+  auto add = [&](uint32_t left) {
+    const uint32_t right = end[left];
+    if (right == size) return;
+    auto it = mergeRank_.find(mapped.substr(left, right - left) + " " + mapped.substr(right, end[right] - right));
+    if (it != mergeRank_.end()) pairs.push({it->second, left, right, end[right]});
+  };
+  for (uint32_t k = 0; k < size; k = end[k]) add(k);
+  while (!pairs.empty()) {
+    const Pair p = pairs.top();
+    pairs.pop();
+    if (end[p.left] != p.right || end[p.right] != p.end) continue; // a merge has changed one of its parts
+    end[p.left] = p.end;
+    end[p.right] = 0;
+    previous[p.end] = p.left;
+    add(p.left);
+    if (p.left > 0) add(previous[p.left]);
+  }
+  for (uint32_t k = 0; k < size; k = end[k]) out.push_back(id(mapped.substr(k, end[k] - k)));
 }
 
 std::vector<uint32_t> Tokenizer::encode(const std::string &text) const {

@@ -81,7 +81,9 @@ GROUPED_CHECKS := blk.0.ffn_gate_exps.weight blk.0.ffn_up_exps.weight blk.0.ffn_
 test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy.metallib
 	@printf 'Hello, world!\0<|im_start|>user\n2 + 2 = 4\n<|im_end|>\0日本語テスト 🚀' > $(BUILD)/tok_smoke.in
 	@printf '9419 11 1814 0\n248045 846 198 17 478 220 17 283 220 19 198 248046\n247359 181801 10838 248 222\n' > $(BUILD)/tok_smoke.exp
-	$(BUILD)/tok_test $(GGUF) $(BUILD)/tok_smoke.in > $(BUILD)/tok_smoke.out
+	@(printf '\0'; printf 'banana%.0s' $$(seq 7000)) >> $(BUILD)/tok_smoke.in
+	@(printf '6636 276'; printf ' 365 27683%.0s' $$(seq 6998); printf ' 36903 3253\n') >> $(BUILD)/tok_smoke.exp
+	ulimit -t 5; $(BUILD)/tok_test $(GGUF) $(BUILD)/tok_smoke.in > $(BUILD)/tok_smoke.out
 	diff -u $(BUILD)/tok_smoke.exp $(BUILD)/tok_smoke.out
 	$(BUILD)/lookup_test
 	$(BUILD)/dequant_test $(GGUF)
