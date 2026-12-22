@@ -117,47 +117,6 @@ kernel void mma(device const uchar *W [[buffer(0)]], device const float *X [[buf
     }
 }
 
-// Routed experts grouped by expert (moe_group), on the matrix units: grid y
-// is the index of an expert with slots, whose slots go through mma_chain 8
-// or 16 at a time, so its weights are decoded once for up to 16 slots and a
-// slot's result does not depend on which or how many slots share the expert.
-// Slot s multiplies X row s / slotsPerX (or s when xPerSlot) into Y row s,
-// rounded to bf16.
-template <uint TYPE>
-kernel void mma_grouped(device const uchar *W [[buffer(0)]], device const float *X [[buffer(1)]],
-                        device float *Y [[buffer(2)]], constant MatmulArgs &a [[buffer(3)]],
-                        device const uint *groups [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
-                        uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  if (tg.y >= groups[kGroupActive]) return;
-  const uint expert = groups[kGroupActive + 1 + tg.y], first = groups[expert], count = groups[expert + 1] - first;
-  device const uint *slots = groups + 257 + first;
-  const uint2 f = mma_lane(lane);
-  const uint fm = f.x, fn = f.y;
-  const uint row0 = (tg.x * kMmaSimds + simd) * 8;
-  if (row0 >= a.N) return;
-  device const uchar *wr = W + ulong(expert) * a.expertBytes + ulong(min(row0 + fm, a.N - 1)) * a.rowBytes;
-  for (uint t0 = 0; t0 < count; t0 += 16) {
-    const uint n = min(16u, count - t0);
-    device const float *xr[4];
-    for (uint i = 0; i < 4; ++i) {
-      const uint slot = slots[t0 + min((i >> 1) * 8 + fn + (i & 1), n - 1)];
-      xr[i] = X + ulong(a.xPerSlot ? slot : slot / a.slotsPerX) * a.xStride + 32 * (fm >> 1) + 16 * (fm & 1);
-    }
-    float2 acc[2];
-    if (n > 8)
-      mma_chain<TYPE, 2>(wr, xr, 0, a.K, fn, acc);
-    else
-      mma_chain<TYPE, 1>(wr, xr, 0, a.K, fn, acc);
-    if (row0 + fm >= a.N) continue;
-    for (uint i = 0; i < 4; ++i) {
-      const uint j = (i >> 1) * 8 + fn + (i & 1);
-      if (j >= n) continue;
-      const float v = (i & 1) ? acc[i >> 1].y : acc[i >> 1].x;
-      Y[ulong(slots[t0 + j]) * a.yStride + row0 + fm] = float(bfloat(v));
-    }
-  }
-}
-
 // Y[b][n] (+)= the sum over splits s, in order, of P[s][b][n] (P = mma's
 // partial sums, rows a.N apart, splits a.partStride apart).
 kernel void mma_reduce(device const float *P [[buffer(0)]], device float *Y [[buffer(1)]],
@@ -175,11 +134,7 @@ kernel void mma_reduce(device const float *P [[buffer(0)]], device float *Y [[bu
 #define INSTANTIATE_MMA(T, NT) \
   template [[host_name("mma_" #T "_" #NT)]] kernel void mma<T, NT>( \
       device const uchar *, device const float *, device float *, constant MatmulArgs &, uint2, uint, uint);
-#define INSTANTIATE_GROUPED(T) \
-  template [[host_name("mma_grouped_" #T)]] kernel void mma_grouped<T>( \
-      device const uchar *, device const float *, device float *, constant MatmulArgs &, device const uint *, uint2, \
-      uint, uint);
-#define INSTANTIATE(T) INSTANTIATE_MMA(T, 1) INSTANTIATE_MMA(T, 2) INSTANTIATE_GROUPED(T)
+#define INSTANTIATE(T) INSTANTIATE_MMA(T, 1) INSTANTIATE_MMA(T, 2)
 
 INSTANTIATE(GGML_F32)
 INSTANTIATE(GGML_BF16)

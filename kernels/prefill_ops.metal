@@ -62,7 +62,7 @@ kernel void prefill_hc_combine(device float *streams [[buffer(0)]], device const
   st[3u * kPHidden] += b * wp[3];
 }
 
-// Single-pass fused hc_combine + hc_norm writing nBf [rows][8192] directly (Q8_0 interleaved inject weights).
+// Single-pass fused hc_combine + RMS norm writing nBf [rows][8192] directly (Q8_0 interleaved inject weights).
 // Grid: (rows), group: (1024).
 kernel void prefill_hc_norm_q8(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
                                device const uchar *inject [[buffer(2)]], device bfloat *nBf [[buffer(3)]],

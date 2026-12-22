@@ -10,7 +10,8 @@ OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 FRAMEWORKS := -framework Metal -framework Foundation -framework IOSurface
 BUILD := build
 CPP_SRC := src/gguf.cpp src/model_shapes.cpp src/tokenizer.cpp src/dequant.cpp src/safetensors.cpp src/reference.cpp src/draft_ref.cpp src/lookup.cpp
-MM_SRC := src/gpu.mm src/ane.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/bench.mm src/prefill.mm src/server.mm
+MM_SRC := src/gpu.mm src/ane.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/bench.mm src/prefill.mm
+SERVER_SRC := src/json.cpp src/http.cpp src/chat.mm src/session.mm src/server.mm
 KERNELS := $(wildcard kernels/*.metal)
 KERNEL_HEADERS := $(wildcard kernels/*.h) src/quant_tables.h src/types.h src/kernel_args.h
 # src/*.h are shared with the kernels (kernel_args.h's structs), so host binaries depend on them too.
@@ -40,8 +41,8 @@ CHECKED_KERNELS := dense_m2d moe_m2d draft_m2d prefill_moe prefill_attn prefill_
 $(BUILD)/macos26/gorilla-alloy.metallib: $(CHECKED_KERNELS:%=$(BUILD)/macos26/%.air)
 	MACOSX_DEPLOYMENT_TARGET=26.0 xcrun metallib $^ -o $@
 
-$(BUILD)/gorilla-alloy: src/main.mm $(CPP_SRC) $(MM_SRC) $(HOST_HEADERS) | $(BUILD)
-	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ src/main.mm $(CPP_SRC) $(MM_SRC)
+$(BUILD)/gorilla-alloy: src/main.mm $(CPP_SRC) $(MM_SRC) $(SERVER_SRC) $(HOST_HEADERS) | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ src/main.mm $(CPP_SRC) $(MM_SRC) $(SERVER_SRC)
 
 $(BUILD)/tok_test: tools/tok_test.cpp $(CPP_SRC) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $^
@@ -49,8 +50,9 @@ $(BUILD)/tok_test: tools/tok_test.cpp $(CPP_SRC) | $(BUILD)
 $(BUILD)/dequant_test: tools/dequant_test.cpp src/gguf.cpp src/dequant.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
-$(BUILD)/matmul_test: tools/matmul_test.mm src/gpu.mm src/gguf.cpp src/dequant.cpp | $(BUILD)
-	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $^
+MATMUL_TEST_SRC := tools/matmul_test.mm src/gpu.mm src/gguf.cpp src/dequant.cpp
+$(BUILD)/matmul_test: $(MATMUL_TEST_SRC) $(HOST_HEADERS) | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $(MATMUL_TEST_SRC)
 
 LAYOUT_TEST_SRC := tools/layout_test.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm
 $(BUILD)/layout_test: $(LAYOUT_TEST_SRC) $(HOST_HEADERS) | $(BUILD)
@@ -91,10 +93,6 @@ $(BUILD)/cache_test: $(CACHE_TEST_SRC) $(HOST_HEADERS) | $(BUILD)
 $(BUILD)/ane_test: tools/ane_test.mm src/ane.mm | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $^
 
-# One expert tensor of each routed-expert type: every slot of mma_grouped has the same bits as the slot alone.
-GROUPED_CHECKS := blk.0.ffn_gate_exps.weight blk.0.ffn_up_exps.weight blk.0.ffn_down_exps.weight \
-                  blk.15.ffn_down_exps.weight blk.40.ffn_down_exps.weight
-
 test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/layout_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
 	@printf 'Hello, world!\0<|im_start|>user\n2 + 2 = 4\n<|im_end|>\0日本語テスト 🚀' > $(BUILD)/tok_smoke.in
 	@printf '9419 11 1814 0\n248045 846 198 17 478 220 17 283 220 19 198 248046\n247359 181801 10838 248 222\n' > $(BUILD)/tok_smoke.exp
@@ -110,7 +108,6 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequa
 	$(BUILD)/layout_test $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
 	$(BUILD)/dequant_test $(GGUF)
 	$(BUILD)/matmul_test $(GGUF) $(BUILD)/gorilla-alloy.metallib
-	for t in $(GROUPED_CHECKS); do $(BUILD)/matmul_bench $(GGUF) $(BUILD)/gorilla-alloy.metallib grouped:$$t || exit 1; done
 	for t in 13 14; do $(BUILD)/matmul_bench $(GGUF) $(BUILD)/gorilla-alloy.metallib decodediff:$$t || exit 1; done
 	$(BUILD)/ane_test 8 2048 6144
 	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE --chunk 64 --max-tok 128

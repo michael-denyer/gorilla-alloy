@@ -22,18 +22,6 @@ public:
   // round stores bf16-rounded values.
   void matmul(const Weight &w, BufView x, BufView y, uint32_t rows, uint32_t xStride, uint32_t yStride,
               bool round, bool accumulate = false);
-  // Slot s: Y[s] = W[expert ids[s]] . X[s / slotsPerX] (or X[s] when xPerSlot), rounded to bf16.
-  // Slots whose id is past the tensor's experts are skipped.
-  void matmulExperts(const Weight &w, BufView x, BufView y, BufView ids, uint32_t slots, uint32_t xStride,
-                     uint32_t yStride, bool xPerSlot, uint32_t slotsPerX);
-  // The same with the slots grouped by expert (moe_group's `groups`), each
-  // expert's weights read once for all the rows routed to it.
-  void matmulGrouped(const Weight &w, BufView x, BufView y, BufView groups, uint32_t rows, uint32_t xStride,
-                     uint32_t yStride, bool xPerSlot, uint32_t slotsPerX);
-  void fusedGateUpQ4(const ExpertQ4 &g, const ExpertQ4 &u, BufView x, BufView act, BufView groups, uint32_t rows,
-                     uint32_t xStride, uint32_t yStride, uint32_t slotsPerX);
-  void downQ4(const ExpertQ4 &d, BufView x, BufView y, BufView groups, uint32_t rows, uint32_t xStride,
-              uint32_t yStride, bool xPerSlot, uint32_t slotsPerX);
   void moeM2dChained(const MoeNativePlanes &g, const MoeNativePlanes &u, const MoeNativePlanes &d,
                      const MoeNativePlanes &sg, const MoeNativePlanes &su, const MoeNativePlanes &sd,
                      BufView xBf16, BufView actBf16, BufView expOutBf16, BufView groups);

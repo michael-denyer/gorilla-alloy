@@ -11,32 +11,15 @@ namespace q4e {
 namespace {
 MTLSize size(NSUInteger x, NSUInteger y = 1) { return MTLSizeMake(x, y, 1); }
 
-bool denseSupportedSplitType(uint32_t type) {
-  return type == GGML_F32 || type == GGML_BF16 || type == GGML_Q8_0 || type == GGML_Q4_K || type == GGML_Q5_K ||
-         type == GGML_Q6_K || type == GGML_IQ4_XS;
-}
-
 bool denseFusedEnabled() {
   static const bool noFuse = std::getenv("Q4E_NO_FUSE") && std::getenv("Q4E_NO_FUSE")[0] == '1';
-  static const bool vecMatmul = std::getenv("Q4E_VECTOR_MATMUL") && std::getenv("Q4E_VECTOR_MATMUL")[0] == '1';
-  return !noFuse && !vecMatmul;
-}
-
-bool denseTileEnabled() {
-  static const bool noTile = std::getenv("Q4E_NO_TILE") && std::getenv("Q4E_NO_TILE")[0] == '1';
-  return !noTile;
-}
-
-bool denseM2dEnabled() {
-  static const bool noM2d = std::getenv("Q4E_NO_M2D") && std::getenv("Q4E_NO_M2D")[0] == '1';
-  static const bool vecMatmul = std::getenv("Q4E_VECTOR_MATMUL") && std::getenv("Q4E_VECTOR_MATMUL")[0] == '1';
-  return !noM2d && !vecMatmul;
+  return !noFuse;
 }
 
 bool denseM2dXbfReady() {
   static const bool noFuseMix = std::getenv("Q4E_NO_FUSE_MIX") && std::getenv("Q4E_NO_FUSE_MIX")[0] == '1';
   static const bool noSingle = std::getenv("Q4E_NO_SINGLE_SPLIT") && std::getenv("Q4E_NO_SINGLE_SPLIT")[0] == '1';
-  return !noFuseMix && denseTileEnabled() && !noSingle;
+  return !noFuseMix && !noSingle;
 }
 
 uint32_t denseM2dSplits(uint32_t K, uint32_t N) {
@@ -120,161 +103,16 @@ void denseM2dTriple(Encoder &enc, const Weight &w0, BufView y0, uint32_t y0Strid
                &a, sizeof a);
 }
 
-void denseMatmulPair(Encoder &enc, const Weight &w0, BufView y0, uint32_t y0Stride, bool r0,
-                     const Weight &w1, BufView y1, uint32_t y1Stride, bool r1,
-                     BufView x, uint32_t rows, uint32_t xStride) {
-  MultiMatmulArgs a{};
-  a.K = w0.K;
-  a.batch = rows;
-  a.xStride = xStride;
-  a.N[0] = w0.N;
-  a.N[1] = w1.N;
-  a.rowBytes[0] = w0.rowBytes;
-  a.rowBytes[1] = w1.rowBytes;
-  a.yStride[0] = y0Stride;
-  a.yStride[1] = y1Stride;
-  a.round[0] = r0;
-  a.round[1] = r1;
-  const uint32_t tgs = (w0.N + 31) / 32 + (w1.N + 7) / 8;
-  const uint32_t t0 = uint32_t(w0.t->type), t1 = uint32_t(w1.t->type);
-  const bool useTile = denseTileEnabled() && w0.tileView.buffer && w1.tileView.buffer && w0.K % 256 == 0;
-  if (useTile) {
-    const std::string k = "dense_tile_pair_" + std::to_string(t0) + "_" + std::to_string(t1) + (rows <= 8 ? "_1" : "_2");
-    enc.dispatch(k, {w0.tileView, y0, w1.tileView, y1, x}, size(tgs), size(128), &a, sizeof a);
-    return;
-  }
-  const uint32_t tgsRow = (w0.N + 31) / 32 + (w1.N + 31) / 32;
-  const std::string k = "dense_mma_pair_" + std::to_string(t0) + "_" + std::to_string(t1) + (rows <= 8 ? "_1" : "_2");
-  enc.dispatch(k, {w0.view, y0, w1.view, y1, x}, size(tgsRow), size(128), &a, sizeof a);
-}
-
-void denseMatmulTriple(Encoder &enc, const Weight &w0, BufView w0Buf, uint32_t t0, uint64_t rb0, BufView y0,
-                       uint32_t y0Stride, bool r0, const Weight &w1, BufView y1, uint32_t y1Stride, bool r1,
-                       const Weight &w2, BufView y2, uint32_t y2Stride, bool r2, BufView x, uint32_t rows,
-                       uint32_t xStride, uint32_t mode) {
-  const uint32_t t1 = uint32_t(w1.t->type), t2 = uint32_t(w2.t->type);
-  MultiMatmulArgs a{};
-  a.K = w0.K;
-  a.batch = rows;
-  a.xStride = xStride;
-  a.N[0] = w0.N;
-  a.N[1] = w1.N;
-  a.N[2] = w2.N;
-  a.rowBytes[0] = rb0;
-  a.rowBytes[1] = w1.rowBytes;
-  a.rowBytes[2] = w2.rowBytes;
-  a.yStride[0] = y0Stride;
-  a.yStride[1] = y1Stride;
-  a.yStride[2] = y2Stride;
-  a.round[0] = r0;
-  a.round[1] = r1;
-  a.round[2] = r2;
-  const uint32_t tgs0 = mode == 0 ? (w0.N + 31) / 32 : (w0.N + 7) / 8;
-  const uint32_t tgs = tgs0 + (w1.N + 7) / 8 + (w2.N + 7) / 8;
-  const bool needTile0 = (t0 == 8 || t0 == 13 || t0 == 14 || t0 == 23);
-  const bool needTile1 = (t1 == 8 || t1 == 13 || t1 == 14 || t1 == 23);
-  const bool needTile2 = (t2 == 8 || t2 == 13 || t2 == 14 || t2 == 23);
-  const std::string k = "dense_tile_triple_exact_" + std::to_string(t0) + "_" + std::to_string(t1) + "_" +
-                        std::to_string(t2) + (rows <= 8 ? "_1_" : "_2_") + std::to_string(mode);
-  enc.dispatch(k,
-               {needTile0 ? w0.tileView : w0Buf, y0, needTile1 ? w1.tileView : w1.view, y1,
-                needTile2 ? w2.tileView : w2.view, y2, x},
-               size(tgs), size(128), &a, sizeof a);
-}
-
 void denseMatmul(Engine &eng, Encoder &enc, const Weight &w, BufView x, BufView y, uint32_t rows, uint32_t xStride,
-                 uint32_t yStride, uint32_t round, bool accumulate = false, BufView bufOverride = {},
-                 int typeOverride = -1, uint64_t rowBytesOverride = 0) {
-  static const bool noSingle = std::getenv("Q4E_NO_SINGLE_SPLIT") && std::getenv("Q4E_NO_SINGLE_SPLIT")[0] == '1';
-  static const bool noTile = std::getenv("Q4E_NO_TILE") && std::getenv("Q4E_NO_TILE")[0] == '1';
-  static const bool vecMatmul = std::getenv("Q4E_VECTOR_MATMUL") && std::getenv("Q4E_VECTOR_MATMUL")[0] == '1';
-  const uint32_t type = typeOverride >= 0 ? uint32_t(typeOverride) : uint32_t(w.t->type);
-  if (denseM2dEnabled() && !bufOverride.buffer && w.m2d && rows <= 16) {
-    BufView xBf{};
-    if (denseM2dXbfReady() && x.buffer == eng.s.x.buffer && x.offset == eng.s.x.offset)
-      xBf = eng.s.xBf16;
-    else if (x.buffer == eng.s.hOut.buffer && x.offset == eng.s.hOut.offset)
-      xBf = eng.s.hOutBf16;
-    else if (x.buffer == eng.s.gOut.buffer && x.offset == eng.s.gOut.offset)
-      xBf = eng.s.gOutBf16;
-    denseM2dSingle(eng, enc, w, xBf, x, xBf.buffer != nil, y, rows, xStride, yStride, round, accumulate);
-    return;
-  }
-  const BufView wBuf = bufOverride.buffer ? bufOverride : w.view;
-  const uint64_t rowBytes = rowBytesOverride ? rowBytesOverride : w.rowBytes;
-  const uint32_t simds = (w.N + 7) / 8, slices = w.K / 128;
-  uint32_t splits = 1;
-  while (splits * 2 <= slices && simds * splits * 2 <= 640) splits *= 2;
-  if (!noTile && !noSingle && !vecMatmul && !bufOverride.buffer && w.tileView.buffer && rows <= 16 &&
-      w.K % 128 == 0 && w.N % 8 == 0 &&
-      (type == GGML_Q8_0 || ((type == GGML_Q5_K || type == GGML_Q6_K || type == GGML_IQ4_XS) && w.K % 256 == 0))) {
-    MatmulArgs a{};
-    a.K = w.K;
-    a.N = w.N;
-    a.rowBytes = rowBytes;
-    a.batch = rows;
-    a.xStride = xStride;
-    a.yStride = yStride;
-    a.accumulate = accumulate;
-    a.round = round;
-    if (splits == 1) {
-      const std::string kernel = "dense_tile_mma_" + std::to_string(type) + (rows <= 8 ? "_1" : "_2");
-      enc.dispatch(kernel, {w.tileView, x, y}, size((simds + 3) / 4), size(128), &a, sizeof a);
-      return;
-    }
-    if (splits == 2 || splits == 4 || splits == 8 || splits == 16) {
-      a.kSlices = (slices + splits - 1) / splits;
-      const std::string kernel = "dense_tile_split_" + std::to_string(type) + (rows <= 8 ? "_1_" : "_2_") +
-                                 std::to_string(splits);
-      enc.dispatch(kernel, {w.tileView, x, y}, size(simds), size(32 * splits), &a, sizeof a);
-      return;
-    }
-  }
-  if (!noSingle && !vecMatmul && rows <= 16 && w.K % 128 == 0 && (splits == 2 || splits == 4 || splits == 8 || splits == 16) &&
-      denseSupportedSplitType(type)) {
-    MatmulArgs a{};
-    a.K = w.K;
-    a.N = w.N;
-    a.rowBytes = rowBytes;
-    a.batch = rows;
-    a.xStride = xStride;
-    a.yStride = yStride;
-    a.accumulate = accumulate;
-    a.round = round;
-    a.kSlices = (slices + splits - 1) / splits;
-    const std::string kernel = "dense_mma_split_" + std::to_string(type) + (rows <= 8 ? "_1_" : "_2_") +
-                               std::to_string(splits);
-    enc.dispatch(kernel, {wBuf, x, y}, size(simds), size(32 * splits), &a, sizeof a);
-    return;
-  }
-  if (typeOverride >= 0 && !vecMatmul && rows <= 16 && w.K % 128 == 0) {
-    MatmulArgs a{};
-    a.K = w.K;
-    a.N = w.N;
-    a.rowBytes = rowBytes;
-    a.batch = rows;
-    a.xStride = xStride;
-    a.yStride = yStride;
-    a.accumulate = accumulate;
-    a.round = round;
-    const std::string kernel = "mma_" + std::to_string(type) + (rows <= 8 ? "_1" : "_2");
-    if (splits == 1) {
-      enc.dispatch(kernel, {wBuf, x, y}, size((simds + 3) / 4), size(128), &a, sizeof a);
-      return;
-    }
-    BufView partials = eng.gpu().partials();
-    MatmulArgs p = a;
-    p.kSlices = (slices + splits - 1) / splits;
-    p.partStride = uint64_t(16) * w.N;
-    p.yStride = w.N;
-    enc.dispatch(kernel, {wBuf, x, partials}, size((simds + 3) / 4, splits), size(128), &p, sizeof p);
-    MatmulArgs r = a;
-    r.splits = splits;
-    r.partStride = p.partStride;
-    enc.dispatchThreads("mma_reduce", {partials, y}, size(w.N, rows), size(64), &r, sizeof r);
-    return;
-  }
-  enc.matmul(w, x, y, rows, xStride, yStride, round, accumulate);
+                 uint32_t yStride, uint32_t round) {
+  BufView xBf{};
+  if (denseM2dXbfReady() && x.buffer == eng.s.x.buffer && x.offset == eng.s.x.offset)
+    xBf = eng.s.xBf16;
+  else if (x.buffer == eng.s.hOut.buffer && x.offset == eng.s.hOut.offset)
+    xBf = eng.s.hOutBf16;
+  else if (x.buffer == eng.s.gOut.buffer && x.offset == eng.s.gOut.offset)
+    xBf = eng.s.gOutBf16;
+  denseM2dSingle(eng, enc, w, xBf, x, xBf.buffer != nil, y, rows, xStride, yStride, round);
 }
 } // namespace
 
@@ -483,15 +321,19 @@ void Engine::begin(const uint32_t *tokens, uint32_t rows, const int32_t *parents
   open_ = true;
 }
 
-std::vector<uint32_t> Engine::forward(const uint32_t *tokens, uint32_t rows, const int32_t *parents) {
+void Engine::encode(Encoder &enc, const uint32_t *tokens, uint32_t rows, const int32_t *parents) {
   begin(tokens, rows, parents);
-  Encoder enc(*this);
   embed(enc, rows);
   for (uint32_t L = 0; L < kLayers; ++L) {
     layer(enc, L, rows);
     if (L == 1) enc.flush(); // the GPU runs two layers (about 1.4 ms) while the CPU encodes the other 38 (about 0.35 ms)
   }
   head(enc, rows);
+}
+
+std::vector<uint32_t> Engine::forward(const uint32_t *tokens, uint32_t rows, const int32_t *parents) {
+  Encoder enc(*this);
+  encode(enc, tokens, rows, parents);
   gpuSeconds_ = enc.finish();
   encodeSeconds_ = enc.encodeSeconds();
   const auto *am = reinterpret_cast<const uint32_t *>(s.argmax.host);
@@ -558,12 +400,11 @@ void Engine::mix(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combin
   const char *hcKern = (h.inject.buffer && h.down.t->type == GgmlType::Q8_0) ? "hc_norm_q8_1bwl" : "hc_norm_f32_1bwl";
   enc.dispatch(hcKern, {s.streams, h.norm, h.inject.buffer ? h.inject : s.n, s.n, wNew, s.branch, wPrev, s.nBf16},
                size(rows), size(1024), &a, sizeof a);
-  static const bool noFuseLow = std::getenv("Q4E_NO_FUSE_LOW") && std::getenv("Q4E_NO_FUSE_LOW")[0] == '1';
   static const bool noSingle = std::getenv("Q4E_NO_SINGLE_SPLIT") && std::getenv("Q4E_NO_SINGLE_SPLIT")[0] == '1';
   static const bool noFuseMix = std::getenv("Q4E_NO_FUSE_MIX") && std::getenv("Q4E_NO_FUSE_MIX")[0] == '1';
   const uint32_t downType = uint32_t(h.down.t->type);
   const uint32_t upType = uint32_t(h.up.t->type);
-  const bool m2dHcDown = denseM2dEnabled() && !noFuseLow && !noSingle && rows <= 16 && h.down.m2d &&
+  const bool m2dHcDown = !noSingle && rows <= 16 && h.down.m2d &&
                          (downType == GGML_Q8_0 || downType == GGML_BF16) && h.down.K == 8192 && h.down.N == 256;
   if (m2dHcDown) {
     const uint32_t splits = denseM2dSplits(h.down.K, h.down.N);
@@ -579,7 +420,7 @@ void Engine::mix(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combin
     const std::string dk = "dense_m2d_hc_down_low_" + std::to_string(downType) + (rows <= 8 ? "_r8" : "_r16");
     enc.dispatch(dk, {h.down.m2d.buf, s.n, s.low, s.lowBf16, s.m2dPartials, s.m2dCounters},
                  size(h.down.N / 32, splits), size(256), &da, sizeof da);
-  } else if (!noFuseLow && !noSingle && rows <= 16 && h.down.K % 128 == 0) {
+  } else if (!noSingle && rows <= 16 && h.down.K % 128 == 0) {
     denseMatmul(*this, enc, h.down, s.n, s.low, rows, 8192, 256, 2); // fuses hc_low
   } else {
     denseMatmul(*this, enc, h.down, s.n, s.low, rows, 8192, 256, 0);
@@ -598,19 +439,6 @@ void Engine::mix(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combin
     ua.metaOff = h.up.m2d.metaOff;
     const std::string uk = "dense_m2d_hc_up_mix_" + std::to_string(upType) + (rows <= 8 ? "_r8" : "_r16");
     enc.dispatch(uk, {h.up.m2d.buf, s.lowBf16, s.n, s.x, s.xBf16}, size(64), size(256), &ua, sizeof ua);
-  } else if (!noFuseMix && denseTileEnabled() && !noSingle && rows <= 16 && h.up.K == 256 && h.up.N == 8192 &&
-      ((upType == GGML_Q8_0 && h.up.tileView.buffer) || upType == GGML_BF16)) {
-    MatmulArgs ma{};
-    ma.K = h.up.K;
-    ma.N = h.up.N;
-    ma.rowBytes = h.up.rowBytes;
-    ma.batch = rows;
-    ma.xStride = 256;
-    ma.yStride = 2048;
-    ma.round = 1;
-    const BufView wBuf = upType == GGML_Q8_0 ? h.up.tileView : h.up.view;
-    const std::string k = "dense_tile_hc_up_mix_" + std::to_string(upType) + (rows <= 8 ? "_1" : "_2");
-    enc.dispatch(k, {wBuf, s.low, s.n, s.x, s.xBf16}, size(256), size(128), &ma, sizeof ma);
   } else {
     denseMatmul(*this, enc, h.up, s.low, s.g, rows, 256, 8192, true);
     enc.dispatchThreads("hc_mix", {s.n, s.g, s.x}, size(2048, rows), size(256));
@@ -621,15 +449,11 @@ void Engine::gdn(Encoder &enc, uint32_t L, uint32_t rows) {
   const LayerWeights &w = layers[L];
   const LayerState &st = state[L];
   const BufView tape = st.tape[parity_], prev = st.tape[parity_ ^ 1];
-  if (denseM2dEnabled() && denseFusedEnabled() && rows <= 16 && w.qkvGate.m2d && w.betaAlpha.m2d &&
+  if (denseFusedEnabled() && rows <= 16 && w.qkvGate.m2d && w.betaAlpha.m2d &&
       w.qkvGate.K == 2048 && w.betaAlpha.K == 2048 && w.betaAlpha.t->type == GgmlType::Q8_0 &&
       (w.qkvGate.t->type == GgmlType::Q5_K || w.qkvGate.t->type == GgmlType::IQ4_XS)) {
     denseM2dPair(enc, w.qkvGate, s.P, 12288, true, w.betaAlpha, s.BA, 64, true, s.xBf16, s.x, denseM2dXbfReady(),
                  rows, 2048);
-  } else if (denseFusedEnabled() && rows <= 16 && w.qkvGate.K == 2048 && w.betaAlpha.K == 2048 &&
-      w.betaAlpha.t->type == GgmlType::Q8_0 &&
-      (w.qkvGate.t->type == GgmlType::Q5_K || w.qkvGate.t->type == GgmlType::IQ4_XS)) {
-    denseMatmulPair(enc, w.qkvGate, s.P, 12288, true, w.betaAlpha, s.BA, 64, true, s.x, rows, 2048);
   } else {
     denseMatmul(*this, enc, w.qkvGate, s.x, s.P, rows, 2048, 12288, true);
     denseMatmul(*this, enc, w.betaAlpha, s.x, s.BA, rows, 2048, 64, true);
@@ -654,16 +478,10 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
   const uint32_t qt = uint32_t(w.q.t->type), kt = uint32_t(w.k.t->type), vt = uint32_t(w.v.t->type);
   const bool qkvCombo = (qt == 13 && kt == 14 && vt == 8) || (qt == 23 && kt == 14 && vt == 8) ||
                         (qt == 23 && kt == 13 && vt == 14) || (qt == 23 && kt == 14 && vt == 14);
-  const bool qkvTileOk = ((qt != 8 && qt != 13 && qt != 14 && qt != 23) || w.q.tileView.buffer) &&
-                         ((kt != 8 && kt != 13 && kt != 14 && kt != 23) || w.k.tileView.buffer) &&
-                         ((vt != 8 && vt != 13 && vt != 14 && vt != 23) || w.v.tileView.buffer);
-  if (denseM2dEnabled() && denseFusedEnabled() && rows <= 16 && qkvCombo && w.q.m2d && w.k.m2d && w.v.m2d &&
+  if (denseFusedEnabled() && rows <= 16 && qkvCombo && w.q.m2d && w.k.m2d && w.v.m2d &&
       w.q.K == 2048) {
     denseM2dTriple(enc, w.q, s.Q, 8192, true, w.k, s.K, 512, true, w.v, s.V, 512, true, s.xBf16, s.x,
                    denseM2dXbfReady(), rows, 2048);
-  } else if (denseFusedEnabled() && denseTileEnabled() && rows <= 16 && qkvCombo && qkvTileOk && w.q.K == 2048) {
-    denseMatmulTriple(enc, w.q, w.q.view, qt, w.q.rowBytes, s.Q, 8192, true, w.k, s.K, 512, true, w.v, s.V, 512, true,
-                      s.x, rows, 2048, 0);
   } else {
     denseMatmul(*this, enc, w.q, s.x, s.Q, rows, 2048, 8192, true);
     denseMatmul(*this, enc, w.k, s.x, s.K, rows, 2048, 512, true);
@@ -777,91 +595,14 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
 // Slots row*9 + r: ranks 0..7 are routed experts, slot 8 the shared expert.
 void Engine::moe(Encoder &enc, uint32_t L, uint32_t rows) {
   const LayerWeights &w = layers[L];
-  const uint32_t slots = rows * 9;
   const BufView ids = at(s.ids, uint64_t(L) * kMaxRows * 9);
   const BufView routerLogits = at(s.routerLogits, uint64_t(L) * kMaxRows * 256);
-  static const bool routerF32 = std::getenv("Q4E_ROUTER_F32") && std::getenv("Q4E_ROUTER_F32")[0] == '1';
-  const bool useM2d = options_.groupExperts && w.gateM2d && w.upM2d && w.downM2d &&
-                      w.gateSharedM2d && w.upSharedM2d && w.downSharedM2d;
-  if (useM2d) {
-    if (w.routerBf16.buffer && !routerF32 && w.router.K == 2048 && w.router.N == 256) {
-      const std::string rk = rows <= 8 ? "moe_router_route_group_m2d_r8" : "moe_router_route_group_m2d_r16";
-      enc.dispatch(rk,
-                   {w.routerBf16, s.x, w.sharedGate, routerLogits, ids, s.routeWeights, s.xBf16, s.groups,
-                    s.routeDone},
-                   size(32), size(256), &rows, sizeof rows);
-    } else {
-      if (w.routerBf16.buffer && !routerF32) {
-        denseMatmul(*this, enc, w.router, s.x, routerLogits, rows, 2048, 256, false, false, w.routerBf16, GGML_BF16,
-                    uint64_t(w.router.K) * 2);
-      } else {
-        denseMatmul(*this, enc, w.router, s.x, routerLogits, rows, 2048, 256, false);
-      }
-      enc.dispatch("moe_route_group_m2d",
-                   {routerLogits, s.x, w.sharedGate, ids, s.routeWeights, s.xBf16, s.groups, s.routeDone},
-                   size(rows), size(256), &rows, sizeof rows);
-    }
-    enc.moeM2dChained(w.gateM2d, w.upM2d, w.downM2d, w.gateSharedM2d, w.upSharedM2d, w.downSharedM2d,
-                      s.xBf16, s.expActBf16, s.expOutBf16, s.groups);
-    enc.dispatchThreads("moe_combine_bf16", {s.expOutBf16, s.routeWeights, s.branch}, size(512, rows), size(256));
-    return;
-  }
-  const uint32_t gt = uint32_t(w.gateShared.t->type), ut = uint32_t(w.upShared.t->type);
-  const bool moeInCombo = (gt == 13 && ut == 13) || (gt == 13 && ut == 23) || (gt == 14 && ut == 13);
-  const bool fuseMoeIn = denseFusedEnabled() && denseTileEnabled() && !routerF32 && w.routerBf16.buffer &&
-                         rows <= 16 && moeInCombo && w.router.K == 2048 && w.gateShared.K == 2048 &&
-                         w.upShared.K == 2048;
-  if (fuseMoeIn) {
-    denseMatmulTriple(enc, w.router, w.routerBf16, GGML_BF16, uint64_t(w.router.K) * 2, routerLogits, 256, false,
-                      w.gateShared, at(s.expGate, 8 * 512), 9 * 512, true, w.upShared, at(s.expUp, 8 * 512), 9 * 512,
-                      true, s.x, rows, 2048, 1);
-  } else if (w.routerBf16.buffer && !routerF32) {
-    denseMatmul(*this, enc, w.router, s.x, routerLogits, rows, 2048, 256, false, false, w.routerBf16, GGML_BF16,
-                uint64_t(w.router.K) * 2);
-  } else {
-    denseMatmul(*this, enc, w.router, s.x, routerLogits, rows, 2048, 256, false);
-  }
-  const bool foldSw8 = fuseMoeIn && options_.groupExperts && (w.gateQ4 && w.upQ4);
-  if (foldSw8) {
-    enc.dispatch("moe_route_group_sw8",
-                 {routerLogits, s.x, w.sharedGate, ids, s.routeWeights, s.expGate, s.expUp, s.expAct, s.groups,
-                  s.routeDone},
-                 size(rows), size(256), &rows, sizeof rows);
-  } else {
-    enc.dispatch("moe_route_fast", {routerLogits, s.x, w.sharedGate, ids, s.routeWeights}, size(rows), size(256));
-  }
-  if (options_.groupExperts) {
-    if (!foldSw8) enc.dispatch("moe_group_fast", {ids, s.groups}, size(1), size(256), &rows, sizeof rows);
-    if (w.gateQ4 && w.upQ4) {
-      enc.fusedGateUpQ4(w.gateQ4, w.upQ4, s.x, s.expAct, s.groups, rows, 2048, 512, 9);
-    } else {
-      enc.matmulGrouped(w.gateExps, s.x, s.expGate, s.groups, rows, 2048, 512, false, 9);
-      enc.matmulGrouped(w.upExps, s.x, s.expUp, s.groups, rows, 2048, 512, false, 9);
-    }
-  } else {
-    enc.matmulExperts(w.gateExps, s.x, s.expGate, ids, slots, 2048, 512, false, 9);
-    enc.matmulExperts(w.upExps, s.x, s.expUp, ids, slots, 2048, 512, false, 9);
-  }
-  if (!fuseMoeIn) {
-    denseMatmul(*this, enc, w.gateShared, s.x, at(s.expGate, 8 * 512), rows, 2048, 9 * 512, true);
-    denseMatmul(*this, enc, w.upShared, s.x, at(s.expUp, 8 * 512), rows, 2048, 9 * 512, true);
-  }
-  if (!foldSw8) {
-    if (options_.groupExperts && w.gateQ4 && w.upQ4)
-      enc.dispatchThreads("swiglu_slot8", {s.expGate, s.expUp, s.expAct}, size(512, rows), size(256));
-    else
-      enc.dispatchThreads("swiglu", {s.expGate, s.expUp, s.expAct}, size(slots * 512), size(256));
-  }
-  if (options_.groupExperts) {
-    if (w.downQ4)
-      enc.downQ4(w.downQ4, s.expAct, s.expOut, s.groups, rows, 512, 2048, true, 1);
-    else
-      enc.matmulGrouped(w.downExps, s.expAct, s.expOut, s.groups, rows, 512, 2048, true, 1);
-  } else {
-    enc.matmulExperts(w.downExps, s.expAct, s.expOut, ids, slots, 512, 2048, true, 1);
-  }
-  denseMatmul(*this, enc, w.downShared, at(s.expAct, 8 * 512), at(s.expOut, 8 * 2048), rows, 9 * 512, 9 * 2048, true);
-  enc.dispatchThreads("moe_combine_f4", {s.expOut, s.routeWeights, s.branch}, size(512, rows), size(256));
+  enc.dispatch(rows <= 8 ? "moe_router_route_group_m2d_r8" : "moe_router_route_group_m2d_r16",
+               {w.routerBf16, s.x, w.sharedGate, routerLogits, ids, s.routeWeights, s.xBf16, s.groups, s.routeDone},
+               size(32), size(256), &rows, sizeof rows);
+  enc.moeM2dChained(w.gateM2d, w.upM2d, w.downM2d, w.gateSharedM2d, w.upSharedM2d, w.downSharedM2d,
+                    s.xBf16, s.expActBf16, s.expOutBf16, s.groups);
+  enc.dispatchThreads("moe_combine_bf16", {s.expOutBf16, s.routeWeights, s.branch}, size(512, rows), size(256));
 }
 
 // Commits the previous step's accepted rows into the conv history, then hashes this step's rows.

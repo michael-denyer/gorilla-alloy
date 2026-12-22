@@ -496,166 +496,14 @@ inline void moe_m2d_down_tile(device const uchar *dp0, device const uchar *dp1, 
   }
 }
 
-// Fused top-8 routing + shared-expert scalar gate + x->xBf16 conversion
-// + last-TG grouping with Tile 0 = shared expert (256), Tiles 1..nActive = routed experts,
-// indirect grid emission, and chained counter zeroing. Grid: (rows), group: (256).
-kernel void moe_route_group_m2d(device const float *logits [[buffer(0)]], device const float *y [[buffer(1)]],
-                                device const float *sharedGate [[buffer(2)]], device uint *ids [[buffer(3)]],
-                                device float *weights [[buffer(4)]], device bfloat *xBf16 [[buffer(5)]],
-                                device uint *groups [[buffer(6)]], device atomic_uint *done [[buffer(7)]],
-                                constant uint &rows [[buffer(8)]],
-                                uint row [[threadgroup_position_in_grid]],
-                                uint tid [[thread_index_in_threadgroup]],
-                                uint simd [[simdgroup_index_in_threadgroup]],
-                                uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float scratch[8];
-  threadgroup float candV[64];
-  threadgroup uint candI[64];
-  threadgroup float chosenV[8];
-  threadgroup uint chosenI[8];
-  threadgroup uint isLast[1];
-
-  const float my = logits[row * 256u + tid];
-  bool taken = false;
-  for (uint r = 0; r < 8u; ++r) {
-    const float cand = taken ? -INFINITY : my;
-    const float m = simd_max(cand);
-    const uint idx = simd_min(cand == m && !taken ? tid : 0xFFFFFFFFu);
-    if (lane == 0) {
-      candV[simd * 8u + r] = m;
-      candI[simd * 8u + r] = idx;
-    }
-    if (tid == idx) taken = true;
-  }
-
-  float part = 0.f;
-  const ulong rowOff = ulong(row) * 2048u;
-  for (uint i = 0; i < 8u; ++i) {
-    const uint d = tid + 256u * i;
-    const float xv = y[rowOff + d];
-    xBf16[rowOff + d] = bfloat(xv);
-    part += xv * sharedGate[d];
-  }
-  const float pv = simd_sum(part);
-  if (lane == 0) scratch[simd] = pv;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (simd == 0) {
-    const float v0 = candV[lane], v1 = candV[lane + 32u];
-    const uint i0 = candI[lane], i1 = candI[lane + 32u];
-    bool t0 = false, t1 = false;
-    for (uint r = 0; r < 8u; ++r) {
-      const float c0 = t0 ? -INFINITY : v0;
-      const float c1 = t1 ? -INFINITY : v1;
-      const float best = c0 >= c1 ? c0 : c1;
-      const uint bestIdx = (c0 > c1 || (c0 == c1 && i0 < i1)) ? i0 : i1;
-      const float m = simd_max(best);
-      const uint idx = simd_min(best == m ? bestIdx : 0xFFFFFFFFu);
-      if (lane == 0) {
-        chosenV[r] = m;
-        chosenI[r] = idx;
-      }
-      if (i0 == idx) t0 = true;
-      if (i1 == idx) t1 = true;
-    }
-    if (lane == 0) {
-      float gate = 0.f;
-      for (uint k = 0; k < 8u; ++k) gate += scratch[k];
-      const float lmax = chosenV[0];
-      float e[8], sum = 0.f;
-      for (uint r = 0; r < 8u; ++r) e[r] = fast::exp2((chosenV[r] - lmax) * kM2dLog2e), sum += e[r];
-      for (uint r = 0; r < 8u; ++r) {
-        ids[row * 9u + r] = chosenI[r];
-        weights[row * 9u + r] = e[r] / sum;
-      }
-      ids[row * 9u + 8u] = kM2dSharedExpert;
-      weights[row * 9u + 8u] = 1.f / (1.f + fast::exp2(-kM2dLog2e * gate));
-      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-      const uint prev = atomic_fetch_add_explicit(done, 1u, memory_order_relaxed);
-      isLast[0] = (prev == rows - 1u) ? 1u : 0u;
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (!isLast[0]) return;
-
-  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-  if (tid == 0) atomic_store_explicit(done, 0u, memory_order_relaxed);
-
-  // Tile 0: shared expert (expert=256, nRows=rows, firstSlot=0, slots r*9+8).
-  if (tid == 0u) {
-    groups[kM2dTilesOff + 0u] = kM2dSharedExpert;
-    groups[kM2dTilesOff + 1u] = rows;
-    groups[kM2dTilesOff + 2u] = 0u;
-  }
-  if (tid < rows) groups[kM2dSlotsOff + tid] = tid * 9u + 8u;
-
-  threadgroup atomic_uint mask[256][5];
-  threadgroup uint sFirst[8], sAct[8], tgNTiles[1];
-  const uint nWords = (rows <= 8u) ? 3u : 5u;
-  for (uint w = 0; w < nWords; ++w) atomic_store_explicit(&mask[tid][w], 0u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint totalSlots = rows * 9u;
-  if (tid < totalSlots) {
-    const uint id = ids[tid];
-    if (id < 256u) atomic_fetch_or_explicit(&mask[id][tid >> 5], 1u << (tid & 31u), memory_order_relaxed);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  uint mw[5] = {};
-  uint n = 0;
-  for (uint w = 0; w < nWords; ++w) {
-    mw[w] = atomic_load_explicit(&mask[tid][w], memory_order_relaxed);
-    n += popcount(mw[w]);
-  }
-  const uint isAct = n != 0u ? 1u : 0u;
-  const uint pf = simd_prefix_exclusive_sum(n);
-  const uint pa = simd_prefix_exclusive_sum(isAct);
-  if (lane == 31u) {
-    sFirst[simd] = pf + n;
-    sAct[simd] = pa + isAct;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  uint bf = 0, ba = 0;
-  for (uint i = 0; i < simd; ++i) bf += sFirst[i], ba += sAct[i];
-  const uint first = rows + bf + pf;
-  const uint tileRank = 1u + ba + pa; // tile 0 is shared expert
-
-  if (isAct) {
-    const uint base = kM2dTilesOff + tileRank * 3u;
-    groups[base + 0u] = tid;
-    groups[base + 1u] = n;
-    groups[base + 2u] = first;
-    uint at = kM2dSlotsOff + first;
-    for (uint w = 0; w < nWords; ++w) {
-      uint bits = mw[w];
-      while (bits) {
-        const uint b = ctz(bits);
-        groups[at++] = w * 32u + b;
-        bits &= bits - 1u;
-      }
-    }
-  }
-  if (tid == 255u) {
-    const uint nTiles = 1u + ba + pa + isAct;
-    tgNTiles[0] = nTiles;
-    groups[kM2dNTilesIdx] = nTiles;
-    groups[kM2dChainedGridOff + 0u] = nTiles * (kM2dGuCols + kM2dDownCols);
-    groups[kM2dChainedGridOff + 1u] = 1u;
-    groups[kM2dChainedGridOff + 2u] = 1u;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint counterWords = tgNTiles[0] * (1u + kM2dDownCols);
-  for (uint i = tid; i < counterWords; i += 256u) groups[kM2dCountersOff + i] = 0u;
-}
-
 inline uint2 m2d_mma_lane(uint lane) {
   const uint qid = lane >> 2;
   return uint2((qid & 4u) | ((lane >> 1) & 3u), ((qid & 2u) << 1) | ((lane & 1u) << 1));
 }
 
 // Fused exact BF16->FP32 router matmul (simdgroup_float8x8, 8 in-TG K-splits) + shared-expert scalar gate
-// + x->xBf16 + last-TG parallel top-8 routing, shared+routed grouping, indirect grid, and counter zeroing.
+// + x->xBf16 + last-TG parallel top-8 routing (ties to the lower id), shared+routed grouping, indirect grid,
+// and counter zeroing.
 // Grid: (32), group: (256). Each TG owns 8 experts; its 8 simdgroups split K=2048 into 8x256 chunks and
 // reduce in deterministic order 0..7 (100% exact BF16->FP32, 100% batch-invariant across T=1..16).
 template <uint T>
@@ -1012,7 +860,7 @@ kernel void moe_m2d_chained(device const uchar *gp0 [[buffer(0)]], device const 
                                   expOutBf16, groups, y, dx, simd, lane);
 }
 
-// Vectorized bfloat4 MoE combine (exact same bits as moe_combine_f4, 2x less read traffic). Grid: (512, rows).
+// Vectorized bfloat4 MoE combine. Grid: (512, rows).
 kernel void moe_combine_bf16(device const bfloat *out [[buffer(0)]], device const float *weights [[buffer(1)]],
                              device float *branch [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
   const uint d4 = gid.x, row = gid.y;

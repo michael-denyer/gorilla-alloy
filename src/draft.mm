@@ -112,14 +112,9 @@ inline BufView atBf16(BufView v, uint64_t elems) {
   return {v.buffer, v.offset + elems * 2, v.host ? v.host + elems * 2 : nullptr};
 }
 
-struct DraftM2dArgsHost {
-  uint32_t K, N, batch, xStride, yStride;
-};
-
 void rms(Encoder &enc, BufView x, BufView w, BufView out, uint32_t rows, uint32_t width) {
   const RmsArgs a{width, kEps};
-  enc.dispatch((width % 4 == 0) ? "draft_rms_rows_f4" : "rms_rows", {x, w, out}, MTLSizeMake(rows, 1, 1),
-               MTLSizeMake(256, 1, 1), &a, sizeof a);
+  enc.dispatch("draft_rms_rows_f4", {x, w, out}, MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
 }
 
 void rmsBf16(Encoder &enc, BufView x, BufView w, BufView out, uint32_t rows, uint32_t width) {
@@ -189,7 +184,7 @@ void checkDraftKernels(Gpu &gpu) {
         for (uint32_t k = 0; k < K; ++k) s += double(x[r * K + k]) * w[n * K + k];
         p.expected[r * N + n] = roundBf16(float(s));
       }
-    const DraftM2dArgsHost a{K, N, rows, K, N};
+    const DraftM2dArgs a{K, N, rows, K, N};
     enc.dispatch(p.kernel, {tile, bf16ProbeBuffer(gpu, x), p.out}, MTLSizeMake(N / 32, 1, 1), MTLSizeMake(256, 1, 1),
                  &a, sizeof a);
     probes.push_back(std::move(p));
@@ -461,7 +456,7 @@ void DraftModel::addContext(Encoder &enc, BufView captures, uint32_t rows) {
                       sizeof n4);
   const auto matAf4 = [&](BufView w, uint32_t K, uint32_t N, BufView x, BufView y, uint32_t r, uint32_t xStr,
                           uint32_t yStr) {
-    const DraftM2dArgsHost a{K, N, r, xStr, yStr};
+    const DraftM2dArgs a{K, N, r, xStr, yStr};
     const char *k = r <= 8u ? "draft_m2d_af4_sg8_r8" : "draft_m2d_af4_sg8_r16";
     enc.dispatch(k, {w, x, y}, MTLSizeMake(N / 32u, 1, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
   };
@@ -525,7 +520,7 @@ void DraftModel::propose(Encoder &enc, uint32_t anchor) {
   for (uint32_t i = 0; i < H; ++i) bIn[i] = floatToBf16(embTmp[i]);
 
   const auto matAf4 = [&](const Af4Mat &w, BufView x, BufView y, uint32_t r, uint32_t xStr, uint32_t yStr, uint32_t) {
-    const DraftM2dArgsHost a{w.K, w.N, r, xStr, yStr};
+    const DraftM2dArgs a{w.K, w.N, r, xStr, yStr};
     enc.dispatch("draft_m2d_af4_sg8_r8", {w.tile, x, y}, MTLSizeMake(w.N / 32u, 1, 1), MTLSizeMake(256, 1, 1), &a,
                  sizeof a);
   };
@@ -548,7 +543,7 @@ void DraftModel::propose(Encoder &enc, uint32_t anchor) {
     matAf4(ql.mlpDyn, bX_, bDyn_, R, H, kDyn, 8u);
     convBf16(enc, bX_, bDyn_, l.mlpBase, {}, bC_, R, 0);
     {
-      const DraftM2dArgsHost a{H, kInter, R, H, kInter};
+      const DraftM2dArgs a{H, kInter, R, H, kInter};
       enc.dispatch("draft_m2d_af4_gate_up_silu_sg8_r8", {ql.gate.tile, ql.up.tile, bC_, bAct_},
                    MTLSizeMake(kInter / 32u, 1, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
     }
@@ -561,7 +556,7 @@ void DraftModel::propose(Encoder &enc, uint32_t anchor) {
 
   const BufView normedProp = atBf16(bNormed_, H);
   {
-    const DraftM2dArgsHost a{H, kNarrow, P, H, kNarrow};
+    const DraftM2dArgs a{H, kNarrow, P, H, kNarrow};
     enc.dispatch("draft_m2d_af4g32_f32_sg8_r8", {headM2d_, normedProp, logits_}, MTLSizeMake(kNarrow / 32u, 1, 1),
                  MTLSizeMake(256, 1, 1), &a, sizeof a);
   }
@@ -571,7 +566,7 @@ void DraftModel::propose(Encoder &enc, uint32_t anchor) {
   enc.dispatch("draft_topk16_merge256", {topkTmpI256_, topkTmpV256_, ids_, vals_}, MTLSizeMake(P, 1, 1),
                MTLSizeMake(256, 1, 1), nullptr, 0);
   {
-    const DraftM2dArgsHost a{H, kSel, P, H, kSel};
+    const DraftM2dArgs a{H, kSel, P, H, kSel};
     enc.dispatch("draft_m2d_af4_f32_sg8_r8", {af4Sel_.tile, normedProp, sel_}, MTLSizeMake(kSel / 32u, 1, 1),
                  MTLSizeMake(256, 1, 1), &a, sizeof a);
   }
@@ -584,12 +579,7 @@ void DraftModel::proposeAhead(Encoder &enc, BufView argmax, BufView captures, Bu
   if (!canRunAhead()) throw std::runtime_error("proposeAhead requires four-bit BF16 draft");
   if (!treeRows || treeRows > kMaxContextRows) throw std::runtime_error("proposeAhead treeRows out of range");
 
-  struct DraftAheadTreeHost {
-    uint32_t rows, oldPos, vocab, maxAccept;
-    uint32_t tokens[16];
-    int32_t parents[16];
-  };
-  DraftAheadTreeHost tree{};
+  DraftAheadTree tree{};
   tree.rows = treeRows;
   tree.oldPos = length_;
   tree.vocab = Engine::kVocab;
@@ -608,7 +598,7 @@ void DraftModel::proposeAhead(Encoder &enc, BufView argmax, BufView captures, Bu
   // 3. Dynamic-count context projection and ring K/V update.
   const char *ctxMatKernel = treeRows <= 8u ? "draft_m2d_af4_ahead_sg8_r8" : "draft_m2d_af4_ahead_sg8_r16";
   {
-    const DraftM2dArgsHost a{kCaptureWidth, H, treeRows, kCaptureWidth, H};
+    const DraftM2dArgs a{kCaptureWidth, H, treeRows, kCaptureWidth, H};
     enc.dispatch(ctxMatKernel, {af4Fc_.tile, bCap_, bCtxF_, aheadState_}, MTLSizeMake(H / 32u, 1, 1),
                  MTLSizeMake(256, 1, 1), &a, sizeof a);
   }
@@ -618,7 +608,7 @@ void DraftModel::proposeAhead(Encoder &enc, BufView argmax, BufView captures, Bu
                  MTLSizeMake(256, 1, 1), &ra, sizeof ra);
   }
   {
-    const DraftM2dArgsHost a{H, af4CtxKvAll_.N, treeRows, H, af4CtxKvAll_.N};
+    const DraftM2dArgs a{H, af4CtxKvAll_.N, treeRows, H, af4CtxKvAll_.N};
     enc.dispatch(ctxMatKernel, {af4CtxKvAll_.tile, bCtxH_, bCtxKvAll_, aheadState_},
                  MTLSizeMake(af4CtxKvAll_.N / 32u, 1, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
     enc.dispatch("draft_bf16_ctx_kv_store_all5_ahead",
@@ -629,7 +619,7 @@ void DraftModel::proposeAhead(Encoder &enc, BufView argmax, BufView captures, Bu
   // 4. Draft 5 transformer layers + head + topk16 + selector + edges (using aheadState_->nextPos / nextAnchor).
   const uint32_t R = kRows, P = kProposals;
   const auto matAf4 = [&](const Af4Mat &w, BufView x, BufView y, uint32_t r, uint32_t xStr, uint32_t yStr) {
-    const DraftM2dArgsHost a{w.K, w.N, r, xStr, yStr};
+    const DraftM2dArgs a{w.K, w.N, r, xStr, yStr};
     enc.dispatch("draft_m2d_af4_sg8_r8", {w.tile, x, y}, MTLSizeMake(w.N / 32u, 1, 1), MTLSizeMake(256, 1, 1), &a,
                  sizeof a);
   };
@@ -650,7 +640,7 @@ void DraftModel::proposeAhead(Encoder &enc, BufView argmax, BufView captures, Bu
     matAf4(ql.mlpDyn, bX_, bDyn_, R, H, kDyn);
     convBf16(enc, bX_, bDyn_, l.mlpBase, {}, bC_, R, 0);
     {
-      const DraftM2dArgsHost a{H, kInter, R, H, kInter};
+      const DraftM2dArgs a{H, kInter, R, H, kInter};
       enc.dispatch("draft_m2d_af4_gate_up_silu_sg8_r8", {ql.gate.tile, ql.up.tile, bC_, bAct_},
                    MTLSizeMake(kInter / 32u, 1, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
     }
@@ -663,7 +653,7 @@ void DraftModel::proposeAhead(Encoder &enc, BufView argmax, BufView captures, Bu
 
   const BufView normedProp = atBf16(bNormed_, H);
   {
-    const DraftM2dArgsHost a{H, kNarrow, P, H, kNarrow};
+    const DraftM2dArgs a{H, kNarrow, P, H, kNarrow};
     enc.dispatch("draft_m2d_af4g32_f32_sg8_r8", {headM2d_, normedProp, logits_}, MTLSizeMake(kNarrow / 32u, 1, 1),
                  MTLSizeMake(256, 1, 1), &a, sizeof a);
   }
@@ -673,7 +663,7 @@ void DraftModel::proposeAhead(Encoder &enc, BufView argmax, BufView captures, Bu
   enc.dispatch("draft_topk16_merge256", {topkTmpI256_, topkTmpV256_, ids_, vals_}, MTLSizeMake(P, 1, 1),
                MTLSizeMake(256, 1, 1), nullptr, 0);
   {
-    const DraftM2dArgsHost a{H, kSel, P, H, kSel};
+    const DraftM2dArgs a{H, kSel, P, H, kSel};
     enc.dispatch("draft_m2d_af4_f32_sg8_r8", {af4Sel_.tile, normedProp, sel_}, MTLSizeMake(kSel / 32u, 1, 1),
                  MTLSizeMake(256, 1, 1), &a, sizeof a);
   }

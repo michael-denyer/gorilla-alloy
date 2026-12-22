@@ -8,14 +8,6 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-struct DraftM2dArgs {
-  uint K;
-  uint N;
-  uint batch;
-  uint xStride;
-  uint yStride;
-};
-
 // Apple10 matmul2d(16, 32, 16) right-operand / destination lane quad coordinates.
 inline ushort2 m2d_lane_quad(ushort lane) {
   return ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
@@ -582,14 +574,6 @@ kernel void draft_cap_to_bf16(device const float *src [[buffer(0)]], device bflo
   ((device bfloat4 *)dst)[e] = bfloat4(((device const float4 *)src)[e]);
 }
 
-kernel void draft_gather_bf16(device const float *src [[buffer(0)]], device bfloat *dst [[buffer(1)]],
-                              constant GatherArgs &a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
-  const uint w4 = a.width >> 2;
-  if (gid.x >= w4) return;
-  const float4 v = ((device const float4 *)(src + ulong(a.rows[gid.y]) * a.width))[gid.x];
-  ((device bfloat4 *)(dst + ulong(gid.y) * a.width))[gid.x] = bfloat4(v);
-}
-
 inline bool m2d_ranks_before(float va, uint ia, float vb, uint ib) { return va > vb || (va == vb && ia < ib); }
 
 // Faster parallel topk16 pass 1: grid (256, rows) of 96 threads (3 simdgroups).
@@ -700,15 +684,6 @@ struct DraftAheadState {
   uint nextPos;
   uint oldPos;
   uint path[16];
-};
-
-struct DraftAheadTree {
-  uint rows;
-  uint oldPos;
-  uint vocab;
-  uint maxAccept;
-  uint tokens[16];
-  int parents[16];
 };
 
 // 1 TG of 512 threads: thread 0 walks target argmax vs verify tree to determine

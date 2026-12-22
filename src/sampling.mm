@@ -11,20 +11,6 @@ namespace q4e {
 
 namespace {
 
-struct SampleArgsHost {
-  uint32_t vocab;
-  float temperature;
-  float invTemp;
-  float minLogitOffset;
-  float extractOffset;
-  uint32_t maxExtract;
-  uint32_t row;
-  float u;
-  uint32_t needSample;
-};
-
-static_assert(sizeof(SampleArgsHost) == 36, "SampleArgs layout mismatch");
-
 struct CandPair {
   uint32_t id;
   float logit;
@@ -200,7 +186,7 @@ Sampler::Sampler(Gpu &gpu) : gpu_(gpu) {
 
 void Sampler::dispatchExtract(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
                               float extractOffset, uint32_t maxExtract, float u, bool needSample) {
-  SampleArgsHost a{};
+  SampleArgs a{};
   a.vocab = vocab;
   a.temperature = params.temperature;
   a.invTemp = 1.0f / params.temperature;

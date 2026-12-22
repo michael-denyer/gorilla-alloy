@@ -2,10 +2,12 @@
 #pragma once
 
 #ifdef __METAL_VERSION__
+typedef int i32;
 typedef uint u32;
 typedef ulong u64;
 #else
 #include <stdint.h>
+typedef int32_t i32;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #endif
@@ -14,33 +16,25 @@ struct MatmulArgs {
   u32 K;           // elements per row
   u32 N;           // rows
   u64 rowBytes;    // bytes per row
-  u64 expertBytes; // bytes per expert matrix (matmul_experts)
   u32 batch;       // vectors (matmul)
   u32 xStride;     // floats between X vectors
   u32 yStride;     // floats between Y vectors
   u32 accumulate;  // Y += instead of Y =
-  u32 xPerSlot;    // matmul_experts: X row per slot, else slot / slotsPerX
-  u32 slotsPerX;
   u32 round;       // round outputs to bf16
-  u32 experts;     // matmul_experts: slots whose id is >= experts are skipped
   u32 kSlices;     // mma: 128-value K slices per split, writing partial sums (0: no split)
   u32 splits;      // mma_reduce: partial sums to add
   u64 partStride;  // mma, mma_reduce: floats between splits' partial sums
 };
 
-// moe_group's output: expert e's slots are groups[257 + groups[e] .. 257 + groups[e + 1]);
+// The MoE router's groups: expert e's slots are groups[257 + groups[e] .. 257 + groups[e + 1]);
 // groups[kGroupActive] experts have slots, listed in order from groups[kGroupActive + 1].
 #define kGroupActive (257 + 16 * 9)
 
-// GDN tape row: raw qkv [8192] | k [16][128] | v [32][128] | decay [32] | beta [32].
-#define kGdnTapeK 8192
-#define kGdnTapeV (8192 + 2048)
-#define kGdnTapeDecay (8192 + 2048 + 4096)
-#define kGdnTapeBeta (kGdnTapeDecay + 32)
-#define kGdnTapeStride (kGdnTapeBeta + 32)
+// Bytes of a GDN step tape for 16 rows; gdn_fused.metal has its layout.
+#define kGdnTapeBytes 461824
 
-// attn_decode takes a row's tokens kAttnSplit at a time, one simdgroup each,
-// and attn_combine merges them. For dense context (p <= 2050) up to 33 splits
+// attn_decode_gqa8 takes a row's tokens kAttnSplit at a time, a threadgroup for
+// each KV head, and attn_combine_f4 merges them. For dense context (p <= 2050) up to 33 splits
 // cover 2112 tokens; sparse QSA attends <= 513 blocks (2052 tokens), also
 // <= 33 splits at 16 blocks/split. kAttnMaxSplits sizes s.attnPart with headroom
 // for smaller split sizes on long contexts / low row counts.
@@ -153,16 +147,36 @@ struct TopkArgs {
   u32 offset;
 };
 
-// Fused multi-output dense matmuls sharing X and K (kernels/dense.metal).
-struct MultiMatmulArgs {
+// The draft's matmul2d kernels (kernels/draft_m2d.metal).
+struct DraftM2dArgs {
   u32 K;
+  u32 N;
   u32 batch;
   u32 xStride;
-  u32 kSlices; // 0 for no K split, else 128-value slices per split
-  u32 N[3];
-  u64 rowBytes[3];
-  u32 yStride[3];
-  u32 round[3];
+  u32 yStride;
+};
+
+// The verify tree that draft_ahead_accept_embed walks.
+struct DraftAheadTree {
+  u32 rows;
+  u32 oldPos;
+  u32 vocab;
+  u32 maxAccept;
+  u32 tokens[16];
+  i32 parents[16];
+};
+
+// Exact sampling (kernels/sampling.metal).
+struct SampleArgs {
+  u32 vocab;
+  float temperature;
+  float invTemp;
+  float minLogitOffset; // T * log(minP), or -INFINITY when minP == 0
+  float extractOffset;  // extract all tokens with z >= zMax + extractOffset
+  u32 maxExtract;       // capacity of candidate buffer
+  u32 row;              // row index in logits
+  float u;              // uniform draw in [0, 1) for single-pass sampling
+  u32 needSample;       // 1 to perform exact single-pass sample over the surviving set
 };
 
 // Metal 4 matmul2d(16, 32, 16) dense matmul args (kernels/dense_m2d.metal).

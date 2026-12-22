@@ -1,20 +1,9 @@
 #include <metal_stdlib>
+#include "../src/kernel_args.h"
 using namespace metal;
 
 // Exact sampling helper kernels for temperature / min-p / top-k / top-p.
 // Operated only when temperature > 0; temperature == 0 uses argmax_rows_v4 unchanged.
-
-struct SampleArgs {
-  uint vocab;
-  float temperature;
-  float invTemp;
-  float minLogitOffset; // T * log(minP), or -INFINITY when minP == 0
-  float extractOffset;  // extract all tokens with z >= zMax + extractOffset
-  uint maxExtract;      // capacity of candidate buffer
-  uint row;             // row index in logits
-  float u;              // uniform draw in [0, 1) for single-pass sampling
-  uint needSample;      // 1 to perform exact single-pass sample over the surviving set
-};
 
 struct SampleRowOut {
   float zMax;

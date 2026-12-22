@@ -185,8 +185,8 @@ void probeDenseM2d(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelProb
 }
 
 // One moe_m2d chain over 16 rows: a tile of the shared expert and a tile of routed
-// expert 0, gate and up then SwiGLU then down, with the groups table moe_route_group_m2d
-// would write (kernels/moe_m2d.metal's kM2d* offsets).
+// expert 0, gate and up then SwiGLU then down, with the groups table that
+// moe_router_route_group_m2d_r16 would write (kernels/moe_m2d.metal's kM2d* offsets).
 void probeMoeM2d(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelProbe> &probes) {
   constexpr uint32_t R = 16, H = 2048, I = 512, kTiles = 2, kGuCols = 16, kDownCols = 32;
   constexpr uint32_t kTilesOff = 16, kSlotsOff = 416, kCountersOff = 576, kSharedExpert = 256;
