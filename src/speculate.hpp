@@ -102,9 +102,12 @@ public:
   // Decodes up to maxTokens after the prompt, calling emit for each token
   // (a stop token ends the output and is not emitted). When sampling.temperature > 0,
   // uses exact tree rejection sampling preserving the target distribution.
+  // beforeChunk runs before each chunk of the prompt. It and emit may throw to stop
+  // the generation; the engine and the draft then need reset().
   GenerationStats generate(const std::vector<uint32_t> &prompt, uint32_t maxTokens, const TreePolicy &policy,
                            const std::function<void(uint32_t)> &emit, const SamplingParams &sampling = {},
-                           uint32_t prefixTokens = 0, const std::function<void()> &onPrefillDone = {});
+                           uint32_t prefixTokens = 0, const std::function<void()> &onPrefillDone = {},
+                           const std::function<void()> &beforeChunk = {});
 
   // Pre-compiles prefill/decode/draft Metal pipelines and faults weight pages, then resets state.
   void warmup(const TreePolicy &policy);

@@ -215,7 +215,6 @@ private:
   StepTree step_{};
   bool moved_ = false; // the previous step committed rows off its first ones
   bool open_ = false;
-  bool dirty_ = false;
   double gpuSeconds_ = 0, encodeSeconds_ = 0;
   bool repackCacheHit_ = false;
   std::string repackCachePath_;

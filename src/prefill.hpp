@@ -31,8 +31,10 @@ public:
   // and returns the predicted first generated token (also left in eng.s.logits[0]).
   // If `onCaptures` is set, invokes it on each chunk's F32 captures [rows][5][2048]
   // inside the chunk's Encoder before finishing the chunk.
+  // `beforeChunk` runs before each chunk and may throw to abandon the prompt; `eng` then needs reset().
   uint32_t ingest(const uint32_t *tokens, uint32_t count, uint32_t chunkSize = 0,
-                  const CaptureCallback &onCaptures = {}, uint32_t startPos = 0);
+                  const CaptureCallback &onCaptures = {}, uint32_t startPos = 0,
+                  const std::function<void()> &beforeChunk = {});
 
 private:
   void ensureTokens(uint32_t count);

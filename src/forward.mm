@@ -285,7 +285,6 @@ void Engine::reset() {
   position_ = fold_ = 0;
   moved_ = false;
   open_ = false;
-  if (!dirty_) return;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [gpu_->queue() commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -305,7 +304,6 @@ void Engine::reset() {
     [cb commit];
     [cb waitUntilCompleted];
   }
-  dirty_ = false;
 }
 
 void Engine::setPrefillPosition(const uint32_t *tokens, uint32_t count, bool flipParity) {
@@ -321,7 +319,6 @@ void Engine::setPrefillPosition(const uint32_t *tokens, uint32_t count, bool fli
   if (flipParity) parity_ ^= 1;
   moved_ = false;
   open_ = false;
-  dirty_ = true;
 }
 
 void Engine::flushPending() {
@@ -368,7 +365,6 @@ void Engine::flushPending() {
   fold_ = 0;
   folded_.clear();
   moved_ = false;
-  dirty_ = true;
 }
 
 void Engine::saveSnapshot(Snapshot &snap) {
@@ -440,7 +436,6 @@ void Engine::restoreSnapshot(const Snapshot &snap) {
   parity_ = snap.parity;
   moved_ = false;
   open_ = false;
-  dirty_ = true;
 }
 
 void Engine::begin(const uint32_t *tokens, uint32_t rows, const int32_t *parents) {
@@ -449,7 +444,6 @@ void Engine::begin(const uint32_t *tokens, uint32_t rows, const int32_t *parents
   if (position_ + rows > maxContext_)
     throw std::runtime_error("context " + std::to_string(position_ + rows) + " exceeds maxContext " +
                              std::to_string(maxContext_));
-  dirty_ = true;
   StepTree t{};
   t.rows = rows;
   t.position = position_;

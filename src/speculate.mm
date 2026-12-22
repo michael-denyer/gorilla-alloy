@@ -236,7 +236,8 @@ Speculator::Speculator(Engine &target, DraftModel &draft) : target_(target), dra
 
 GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32_t maxTokens, const TreePolicy &policy,
                                      const std::function<void(uint32_t)> &emit, const SamplingParams &sampling,
-                                     uint32_t prefixTokens, const std::function<void()> &onPrefillDone) {
+                                     uint32_t prefixTokens, const std::function<void()> &onPrefillDone,
+                                     const std::function<void()> &beforeChunk) {
   if (prompt.empty()) throw std::runtime_error("an empty prompt");
   if (prefixTokens >= prompt.size()) throw std::runtime_error("prefixTokens must be < prompt.size()");
   sampling.validate();
@@ -275,10 +276,11 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
                               }
                               draftPos += rows;
                             },
-                            prefixTokens);
+                            prefixTokens, beforeChunk);
     if (sampleMode) next = sampler->sampleRow(target_.s.logits, 0, Engine::kVocab, sampling, rng);
   } else {
     for (size_t i = prefixTokens; i < prompt.size(); i += Engine::kMaxRows) {
+      if (beforeChunk) beforeChunk();
       const uint32_t rows = uint32_t(std::min<size_t>(Engine::kMaxRows, prompt.size() - i));
       target_.begin(prompt.data() + i, rows);
       Encoder enc(target_);

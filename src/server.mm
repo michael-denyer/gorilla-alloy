@@ -465,6 +465,13 @@ bool sendReady(int fd, std::string &unsent) {
   return (n >= 0 || errno == EAGAIN || errno == EINTR) && unsent.size() <= kMaxBodyBytes;
 }
 
+// Whether the client has closed the connection. One that only ends its sending side, as `nc`
+// does after piped input, looks the same.
+bool clientGone(int fd) {
+  struct pollfd pfd {fd, POLLIN, 0}; // macOS reports POLLHUP only when POLLIN is asked for
+  return ::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR)) != 0;
+}
+
 void sendJson(int fd, int status, const std::string &body) {
   std::ostringstream oss;
   oss << "HTTP/1.1 " << status << " " << statusText(status) << "\r\n"
@@ -995,6 +1002,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     // Other requests wait while this one holds the model, so nothing below waits for the
     // client until the lock is released.
     std::unique_lock<std::mutex> lock(st.inferMutex);
+    if (clientGone(fd)) return;
 
     using Clock = std::chrono::steady_clock;
     const auto tStart = Clock::now();
@@ -1019,7 +1027,14 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       return sendReady(fd, unsent);
     };
 
+    auto stopIfClientGone = [&] {
+      if (!clientGone(fd)) return;
+      clientDisconnected = true;
+      throw StopEarly{};
+    };
+
     auto emitToken = [&](uint32_t token) {
+      stopIfClientGone();
       if (!gotFirst) {
         gotFirst = true;
         tFirst = Clock::now();
@@ -1099,7 +1114,8 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
           promptIds, effectiveMax, st.opts.policy, emitToken, req.sampling, reuseTokens, [&]() {
             st.engine->saveSnapshot(st.promptSnap);
             st.draft->saveSnapshot(st.draftPromptSnap);
-          });
+          },
+          stopIfClientGone);
     } catch (const StopEarly &) {
       threwEarly = true;
       // Ensure any async draft-ahead command buffer finishes before resetting buffers.
