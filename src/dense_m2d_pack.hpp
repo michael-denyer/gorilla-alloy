@@ -13,7 +13,9 @@
 // matching matmul2d(16, 32, 16) right-operand cooperative tensor lane ownership on Apple10+.
 #pragma once
 
+#ifdef __OBJC__
 #include "engine.hpp"
+#endif
 #include "types.h"
 
 #include <algorithm>
@@ -199,6 +201,7 @@ inline void denseM2dPackTileRange(uint32_t type, const uint8_t *src, uint8_t *ds
   }
 }
 
+#ifdef __OBJC__
 struct DenseM2dJob {
   const Weight *w = nullptr;
   DenseM2d *out = nullptr;
@@ -257,5 +260,6 @@ inline void runDenseM2dJobsParallel(const std::vector<DenseM2dJob> &jobs) {
   worker();
   for (auto &th : threads) th.join();
 }
+#endif
 
 } // namespace q4e

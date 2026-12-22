@@ -20,7 +20,9 @@
 #pragma once
 
 #include "gguf.hpp"
+#ifdef __OBJC__
 #include "gpu.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -30,6 +32,7 @@
 
 namespace q4e {
 
+#ifdef __OBJC__
 struct MoeNativePlanes {
   BufView p0;
   BufView p1;
@@ -38,6 +41,7 @@ struct MoeNativePlanes {
   uint32_t K = 0, N = 0;
   explicit operator bool() const { return p0.buffer != nil; }
 };
+#endif
 
 struct MoePlaneSpec {
   uint32_t p0Bytes;
@@ -66,6 +70,7 @@ inline MoePlaneSpec moePlaneSpec(GgmlType t) {
   }
 }
 
+#ifdef __OBJC__
 inline MoeNativePlanes allocMoeNativePlanes(Gpu &gpu, const Tensor &t) {
   MoeNativePlanes out{};
   const bool routed = isMoeNativeType(t.type) && t.dims.size() == 3;
@@ -91,6 +96,7 @@ inline MoeNativePlanes allocMoeNativePlanes(Gpu &gpu, const Tensor &t) {
   out.N = N;
   return out;
 }
+#endif
 
 // Element index within a 32-group for chunk c (0..3), position k (0..7):
 // k=0..3 -> 4c..4c+3; k=4..7 -> 16+4c..16+4c+3.
@@ -98,22 +104,20 @@ inline constexpr uint32_t moeChunkElem(uint32_t c, uint32_t k) {
   return (k < 4u) ? (4u * c + k) : (16u + 4u * c + (k - 4u));
 }
 
-inline void repackMoeNativeRange(const Tensor &t, MoeNativePlanes &out, uint32_t eBegin, uint32_t eEnd) {
+inline void repackMoeNativeRange(const Tensor &t, uint8_t *p0Base, uint8_t *p1Base, uint8_t *metaBase,
+                                 uint32_t eBegin, uint32_t eEnd) {
   const uint32_t K = uint32_t(t.dims[0]), N = uint32_t(t.dims[1]);
   const uint32_t G = K / 32, U = K / 256, tilesPerExp = N / 64;
   const uint64_t rowBytes = t.rowBytes(), expertBytes = rowBytes * N;
   const MoePlaneSpec sp = moePlaneSpec(t.type);
   const uint32_t ty = uint32_t(t.type);
-  uint8_t *p0Base = out.p0.host;
-  uint8_t *p1Base = out.p1.host;
-  uint8_t *metaBase = out.meta.host;
 
   for (uint32_t e = eBegin; e < eEnd; ++e) {
     const uint8_t *expSrc = t.data + uint64_t(e) * expertBytes;
     for (uint32_t pt = 0; pt < tilesPerExp; ++pt) {
       const uint64_t tileIdx = uint64_t(e) * tilesPerExp + pt;
       uint8_t *p0Tile = p0Base + tileIdx * G * 64ull * sp.p0Bytes;
-      uint8_t *p1Tile = p1Base + tileIdx * G * 64ull * sp.p1Bytes;
+      uint8_t *p1Tile = sp.p1Bytes ? (p1Base + tileIdx * G * 64ull * sp.p1Bytes) : nullptr;
       uint8_t *metaTile = metaBase + tileIdx * U * 64ull * sp.metaBytes;
       for (uint32_t lr = 0; lr < 64; ++lr) {
         const uint8_t *row = expSrc + uint64_t(pt * 64 + lr) * rowBytes;
@@ -241,6 +245,11 @@ inline void repackMoeNativeRange(const Tensor &t, MoeNativePlanes &out, uint32_t
   }
 }
 
+#ifdef __OBJC__
+inline void repackMoeNativeRange(const Tensor &t, MoeNativePlanes &out, uint32_t eBegin, uint32_t eEnd) {
+  repackMoeNativeRange(t, out.p0.host, out.p1.host, out.meta.host, eBegin, eEnd);
+}
+
 struct MoeNativeRepackJob {
   const Tensor *t;
   MoeNativePlanes *out;
@@ -260,5 +269,6 @@ inline void repackMoeNativeJobsParallel(const std::vector<MoeNativeRepackJob> &j
   }
   for (auto &th : pool) th.join();
 }
+#endif
 
 } // namespace q4e

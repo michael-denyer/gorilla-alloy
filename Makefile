@@ -9,7 +9,7 @@ CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter -DGORILLA_ALLO
 OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 FRAMEWORKS := -framework Metal -framework Foundation -framework IOSurface
 BUILD := build
-CPP_SRC := src/gguf.cpp src/model_shapes.cpp src/tokenizer.cpp src/dequant.cpp src/safetensors.cpp src/reference.cpp src/draft_ref.cpp src/lookup.cpp
+CPP_SRC := src/gguf.cpp src/model_shapes.cpp src/tokenizer.cpp src/dequant.cpp src/safetensors.cpp src/reference.cpp src/draft_ref.cpp src/lookup.cpp src/sampling_cpu.cpp
 MM_SRC := src/gpu.mm src/ane.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/bench.mm src/prefill.mm
 SERVER_SRC := src/json.cpp src/http.cpp src/chat.mm src/session.mm src/server.mm
 KERNELS := $(wildcard kernels/*.metal)
@@ -93,7 +93,7 @@ $(BUILD)/cache_test: $(CACHE_TEST_SRC) $(HOST_HEADERS) | $(BUILD)
 $(BUILD)/ane_test: tools/ane_test.mm src/ane.mm | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $(FRAMEWORKS) -o $@ $^
 
-test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/layout_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
+test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/sampling_prop_test $(BUILD)/dequant_prop_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/layout_test $(BUILD)/prefill_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
 	@printf 'Hello, world!\0<|im_start|>user\n2 + 2 = 4\n<|im_end|>\0日本語テスト 🚀' > $(BUILD)/tok_smoke.in
 	@printf '9419 11 1814 0\n248045 846 198 17 478 220 17 283 220 19 198 248046\n247359 181801 10838 248 222\n' > $(BUILD)/tok_smoke.exp
 	@(printf '\0'; printf 'banana%.0s' $$(seq 7000)) >> $(BUILD)/tok_smoke.in
@@ -102,6 +102,8 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/dequa
 	diff -u $(BUILD)/tok_smoke.exp $(BUILD)/tok_smoke.out
 	$(BUILD)/lookup_test
 	$(BUILD)/parser_test
+	$(BUILD)/sampling_prop_test
+	$(BUILD)/dequant_prop_test
 	python3 tools/cli_test.py $(BUILD)/gorilla-alloy
 	! GORILLA_ALLOY_METALLIB=$(BUILD)/macos26/gorilla-alloy.metallib $(BUILD)/gorilla-alloy --model $(GGUF) --no-cache greedy hi 1 2> $(BUILD)/macos26.err
 	grep 'wrong matrix products' $(BUILD)/macos26.err
@@ -132,6 +134,12 @@ $(BUILD)/parser_test: tools/parser_test.cpp src/gguf.cpp src/safetensors.cpp src
 
 $(BUILD)/server_proto_test: tools/server_proto_test.cpp src/json.cpp src/http.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $^
+
+$(BUILD)/sampling_prop_test: tools/sampling_prop_test.cpp src/sampling_cpu.cpp src/sampling_cpu.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ tools/sampling_prop_test.cpp src/sampling_cpu.cpp
+
+$(BUILD)/dequant_prop_test: tools/dequant_prop_test.cpp src/dequant.cpp src/gguf.cpp $(HOST_HEADERS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ tools/dequant_prop_test.cpp src/dequant.cpp src/gguf.cpp
 
 SAMPLE_CHECK_SRC := tools/sample_check.mm $(CPP_SRC) src/gpu.mm src/repack_cache.mm src/engine.mm src/layout_check.mm src/encoder.mm src/forward.mm src/draft.mm src/sampling.mm src/speculate.mm src/prefill.mm
 $(BUILD)/sample_check: $(SAMPLE_CHECK_SRC) $(HOST_HEADERS) | $(BUILD)
