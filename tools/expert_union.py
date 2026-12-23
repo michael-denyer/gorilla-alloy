@@ -1,5 +1,5 @@
 # Distinct routed experts per layer over windows of w consecutive generated
-# positions, from a "Q4TE" `q4e ref-target-dump` file: the experts a verify of
+# positions, from a "Q4TE" `gorilla-alloy ref-target-dump` file: the experts a verify of
 # w chain rows reads, and their bytes at 1.17 MB an expert's gate, up and down.
 # python3 -I tools/expert_union.py TARGET_DUMP [MAX_WINDOW]
 import statistics

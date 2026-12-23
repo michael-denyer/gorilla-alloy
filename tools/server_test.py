@@ -444,9 +444,9 @@ def check_context_variables(program, model_flags):
         assert f"max-context {used} exceeds" in res.stderr, f"with {given}: {res.stderr}"
 
 
-def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, model_flags):
+def run_spec(program, prompt_text, max_tokens, rows, lookup_rows, model_flags):
     cmd = [
-        q4e_bin,
+        program,
         "spec",
         prompt_text,
         str(max_tokens),
@@ -460,13 +460,13 @@ def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, model_flag
         if line.startswith("ids ") or line == "ids":
             ids = [int(x) for x in line.split()[1:]]
             break
-    assert ids is not None, f"q4e spec stderr missing 'ids' line:\n{res.stderr}"
+    assert ids is not None, f"gorilla-alloy spec stderr missing 'ids' line:\n{res.stderr}"
     return res.stdout, ids
 
 
 def main():
     ap = argparse.ArgumentParser(description="Test gorilla-alloy serve HTTP/1.1 OpenAI server")
-    ap.add_argument("--bin", "--q4e", dest="bin", default="build/gorilla-alloy", help="path to gorilla-alloy binary")
+    ap.add_argument("--bin", default="build/gorilla-alloy", help="path to gorilla-alloy binary")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=0, help="port (0 = auto free port)")
     ap.add_argument("--model", default=None, help="optional --model PATH")
@@ -477,8 +477,8 @@ def main():
     ap.add_argument("--ready-timeout", type=float, default=180.0)
     args = ap.parse_args()
 
-    q4e_bin = os.path.abspath(args.bin)
-    assert os.path.isfile(q4e_bin), f"gorilla-alloy binary not found: {q4e_bin}"
+    program = os.path.abspath(args.bin)
+    assert os.path.isfile(program), f"gorilla-alloy binary not found: {program}"
 
     model_flags = ["--model", args.model] if args.model else []
     model_flags += ["--draft", args.draft] if args.draft else []
@@ -486,14 +486,14 @@ def main():
     max_toks_match = 48
 
     print("[1/12] Testing the context variables, then running gorilla-alloy spec for the T=0 match...", flush=True)
-    check_context_variables(q4e_bin, model_flags)
-    spec_text, spec_ids = run_q4e_spec(q4e_bin, prompt_text, max_toks_match, args.rows, args.lookup_rows, model_flags)
+    check_context_variables(program, model_flags)
+    spec_text, spec_ids = run_spec(program, prompt_text, max_toks_match, args.rows, args.lookup_rows, model_flags)
     print(f"      gorilla-alloy spec produced {len(spec_ids)} tokens ({len(spec_text)} chars)", flush=True)
 
     port = args.port or pick_free_port(args.host)
     base = f"http://{args.host}:{port}"
     cmd = [
-        q4e_bin,
+        program,
         "serve",
         "--host",
         args.host,
@@ -565,8 +565,8 @@ def main():
         check_web_pages(base, page)
         print(f"      model_id={model_id!r}, 404/400/413 and web page checks passed", flush=True)
 
-        # 4. Non-streaming T=0 exact match vs q4e spec
-        print("[4/12] Testing non-streaming T=0 exact match vs q4e spec...", flush=True)
+        # 4. Non-streaming T=0 exact match vs gorilla-alloy spec
+        print("[4/12] Testing non-streaming T=0 exact match vs gorilla-alloy spec...", flush=True)
         st, resp = http_req(
             base,
             "POST",
@@ -600,7 +600,7 @@ def main():
         ):
             assert key in resp["timings"], f"missing timings.{key}"
         assert srv_text == spec_text, (
-            f"T=0 text mismatch vs q4e spec!\n--- server ({len(srv_text)}) ---\n{srv_text!r}\n"
+            f"T=0 text mismatch vs gorilla-alloy spec!\n--- server ({len(srv_text)}) ---\n{srv_text!r}\n"
             f"--- spec ({len(spec_text)}) ---\n{spec_text!r}"
         )
         print(
