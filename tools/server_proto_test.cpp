@@ -433,7 +433,7 @@ void testMiscHelpers() {
 
 q4e::ChatRequest chatRequest(bool stream, const std::vector<std::string> &stop = {}, const char *effort = "off") {
   q4e::ChatRequest req;
-  req.model = "qwen4";
+  req.model = "qwen \"4\"";
   req.stream = stream;
   req.stop = stop;
   req.reasoningEffort = effort;
@@ -512,7 +512,7 @@ void testReplyBytes() {
                                  "Vary: Origin\r\n"
                                  "Connection: close\r\n\r\n";
   const std::string chunk = R"(data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,)"
-                            R"("model":"qwen4","choices":[{"index":0,"delta":)";
+                            R"("model":"qwen \"4\"","choices":[{"index":0,"delta":)";
   const std::string start = streamHead + chunk + R"({"role":"assistant","content":""},"finish_reason":null}]})" + "\n\n";
   const std::string streamed = respond(chatRequest(true, {}, "high"), tokens, stats);
   check("reply:stream",
@@ -527,22 +527,29 @@ void testReplyBytes() {
     return "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
            "\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\nVary: Origin\r\nConnection: close\r\n\r\n";
   };
-  const std::string body = R"({"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"qwen4",)"
+  const std::string body = R"({"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"qwen \"4\"",)"
                            R"("choices":[{"index":0,"message":{"role":"assistant","content":"42",)"
                            R"("reasoning_content":"The \"user\""},"finish_reason":"length"}],)" +
                            statistics;
   const std::string plain = respond(chatRequest(false, {}, "high"), tokens, stats);
   check("reply:plain", plain == jsonHead("200 OK", body) + body, plain);
 
+  // A reply of one token has no draft cycles and no time after its first token.
+  const std::string one =
+      respond(chatRequest(false), {"a"}, {.promptTokens = 41, .generated = 1, .firstEmission = 1, .ttft = 0.5});
+  const std::string zeros = R"("predicted_n":1,"predicted_ms":0.000,"predicted_per_second":0.000,"ttft_ms":500.000,)"
+                            R"("cache_n":0,"draft_n":0,"draft_n_accepted":0,"cycles":0,"accepted_per_cycle":0.0000})";
+  check("reply:one token", one.find(zeros) != std::string::npos, one);
+
   // After an error the text held back for a stop string stays out of the reply.
   const std::string error = R"({"error":{"message":"GPU command failed","type":"internal_error"}})";
+  const std::string streamedError =
+      start + chunk + R"({"content":"1"},"finish_reason":null}]})" + "\n\n" + "data: " + error + "\n\n";
+  const std::string plainError = jsonHead("500 Internal Server Error", error) + error;
   for (const bool stream : {true, false}) {
     q4e::ChatReply reply(chatRequest(stream, {"abc"}), "chatcmpl-1", 1700000000);
     const std::string failed = reply.start() + reply.add("1ab") + reply.fail("GPU command failed");
-    const std::string want = stream ? start + chunk + R"({"content":"1"},"finish_reason":null}]})" + "\n\n" +
-                                          "data: " + error + "\n\n"
-                                    : jsonHead("500 Internal Server Error", error) + error;
-    check("reply:error", failed == want, failed);
+    check("reply:error", failed == (stream ? streamedError : plainError), failed);
   }
   q4e::gCorsHeader.clear();
 }
