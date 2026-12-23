@@ -20,17 +20,17 @@
 <p>
 <picture>
   <source media="(max-width: 767px)" srcset="assets/overview-phone.svg">
-  <img src="assets/overview.svg" alt="What gorilla-alloy does. You ask in the terminal, or an app asks over OpenAI's API. gorilla-alloy, one program with its own Metal 4 shaders, runs the model on the Mac's GPU and needs no llama.cpp, MLX or Python. The answer streams as it is written. Four figures: 256 tokens per second on six short prompts on an M5 Pro, 1.25 seconds until the server is ready once the cache exists, 32K tokens of context by default, and 28 GB of model files.">
+  <img src="assets/overview.svg" alt="What gorilla-alloy does. You ask in the terminal, or an app asks over OpenAI's API. gorilla-alloy, one program with its own Metal 4 shaders, runs the model on the Mac's GPU and needs no llama.cpp, MLX or Python. The answer streams as it is written. Four figures: 257 tokens per second on six short prompts on an M5 Pro, 1.25 seconds until the server is ready once the cache exists, 32K tokens of context by default, and 28 GB of model files.">
 </picture>
 </p>
 
-**gorilla-alloy** runs the 35-billion-parameter **Qwen4-35B-A3B** language model (`oracomputing/Qwen4-35B-A3B-Ora-GGUF`, 3.5-bit GGUF) locally on your Apple Silicon Mac. On an M5 Pro it writes about **256 tokens per second**.
+**gorilla-alloy** runs the 35-billion-parameter **Qwen4-35B-A3B** language model (`oracomputing/Qwen4-35B-A3B-Ora-GGUF`, 3.5-bit GGUF) locally on your Apple Silicon Mac. On an M5 Pro it writes about **257 tokens per second**.
 
 It is written directly in C++20, Objective-C++, and hand-tuned **Metal 4** GPU shaders. At run time it needs no llama.cpp, MLX, PyTorch, or Python, only one native binary and its compiled Metal shader library.
 
 Why use it:
 
-- **Fast local generation:** **256.5 tok/s** on an M5 Pro over six short prompts with greedy decoding, against 259.2 tok/s for Splash 1.9.0. [Benchmarks](#benchmarks) says how both were measured.
+- **Fast local generation:** **256.6 tok/s** on an M5 Pro over six short prompts with greedy decoding, against 259.2 tok/s for Splash 1.9.0. [Benchmarks](#benchmarks) says how both were measured.
 - **Near-instant warm startup:** The first run builds a page-aligned disk cache. With it, the server is ready after **~1.25 s**, its first request gets its first token after **48.8 ms**, and the process uses **95% less anonymous RAM**.
 - **Long context without slowing down:** Attention reads every token up to 2,048 tokens and switches to sparse QSA attention beyond that, so a step takes only 1% longer at 32K tokens than at 2K. The context is 32K tokens by default, and `--max-context` is tested up to 128K (`131072`).
 - **Drop-in OpenAI-compatible server:** `gorilla-alloy serve` exposes `/v1/chat/completions` (streaming SSE and non-streaming) with **multi-turn prefix reuse**, which gives the first token of a follow-up message **6.6 to 19.4 times as fast**.
@@ -62,15 +62,15 @@ Qwen4-35B-A3B has 35 billion parameters and, beside them, an n-gram table of 20 
 <p>
 <picture>
   <source media="(max-width: 767px)" srcset="assets/decode-cycle-phone.svg">
-  <img src="assets/decode-cycle.svg" alt="How one decode cycle works, shown on a real one. After the words 'to a data file, the description', the draft model proposes a small tree of 7 guesses. The 35B model checks them in one step. It agrees with 'of that change must', drops the branches 'the change' and 'be', and adds its own next token 'first', so this cycle writes 5 tokens. On average on an M5 Pro, guessing takes 1.5 ms and the check 18.2 ms, for 4.5 tokens.">
+  <img src="assets/decode-cycle.svg" alt="How one decode cycle works, shown on a real one. After the words 'to a data file, the description', the draft model proposes a small tree of 7 guesses. The 35B model checks them in one step. It agrees with 'of that change must', drops the branches 'the change' and 'be', and adds its own next token 'first', so this cycle writes 5 tokens. On average on an M5 Pro, guessing takes 1.4 ms and the check 17.9 ms, for 4.6 tokens.">
 </picture>
 </p>
 
 Writing one token at a time forces the GPU to re-read gigabytes of weights for every single word. **Speculative decoding** breaks that bottleneck without changing the model's answer:
 
-1. **Guess ahead (`1.5 ms`):** A tiny 4-bit **DFlash2** draft model guesses the next tokens, and a **prompt lookup** spots phrases or code that the text has used before. The best guesses of both form a small branching tree of up to **7 candidate next tokens**. At temperature 0, the GPU starts the draft's pass right behind the check before it, without waiting for the CPU.
-2. **Check all guesses at once (`18.2 ms`):** The 35B target model checks **all 8 tree positions**, the last token and the 7 guesses, **in one Metal 4 step**. The step reads the dense weights once instead of eight times, and an expert that several positions need only once.
-3. **Keep every right guess:** The engine walks down the tree and keeps every token that the 35B model agrees with, plus one more that the 35B model adds itself. The six benchmark prompts average between **2.7 and 5.9 tokens per cycle**, and 4.5 over all. The output is the same as that of slow one-token-at-a-time decoding.
+1. **Guess ahead (`1.4 ms`):** A tiny 4-bit **DFlash2** draft model guesses the next tokens, and a **prompt lookup** spots phrases or code that the text has used before. The best guesses of both form a small branching tree of up to **7 candidate next tokens**. At temperature 0, the GPU starts the draft's pass right behind the check before it, without waiting for the CPU.
+2. **Check all guesses at once (`17.9 ms`):** The 35B target model checks **all 8 tree positions**, the last token and the 7 guesses, **in one Metal 4 step**. The step reads the dense weights once instead of eight times, and an expert that several positions need only once.
+3. **Keep every right guess:** The engine walks down the tree and keeps every token that the 35B model agrees with, plus one more that the 35B model adds itself. The six benchmark prompts average between **2.7 and 6.1 tokens per cycle**, and 4.6 over all. The output is the same as that of slow one-token-at-a-time decoding.
 
 When you enable `temperature > 0`, **exact tree sampling** draws every token from the target's own distribution with a deterministic `SplitMix64` RNG, and follows the tree for as long as it holds the drawn tokens. A seed gives the same text with or without speculation.
 
@@ -100,7 +100,7 @@ Every layer of the engine is shaped around how Apple Silicon works:
 <p>
 <picture>
   <source media="(max-width: 767px)" srcset="assets/benchmarks-phone.svg">
-  <img src="assets/benchmarks.svg" alt="Bar chart of the decode speed on six short prompts, in tokens per second on an M5 Pro, for gorilla-alloy v0.2.0 and Splash 1.9.0. Prose: 140 and 145. Code: 261 and 257. JSON: 278 and 259. Edit: 328 and 354. Math: 301 and 306. SQL: 225 and 240. Score, the mean of all six in the median round: 256.5 and 259.2.">
+  <img src="assets/benchmarks.svg" alt="Bar chart of the decode speed on six short prompts, in tokens per second on an M5 Pro, for gorilla-alloy v0.2.0 and Splash 1.9.0. Prose: 148 and 145. Code: 274 and 257. JSON: 280 and 259. Edit: 343 and 354. Math: 306 and 306. SQL: 240 and 240. Score, the mean of all six in the median round: 256.6 and 259.2.">
 </picture>
 </p>
 
@@ -112,15 +112,17 @@ These numbers are from an **Apple M5 Pro (20 GPU cores, 64 GB of memory, macOS 2
 
 | Prompt | `gorilla-alloy` v0.2.0 (tok/s) | Splash 1.9.0 (tok/s) |
 | --- | ---: | ---: |
-| prose | 140 | 145 |
-| code | 261 | 257 |
-| json | 278 | 259 |
-| edit | 328 | 354 |
-| math | 301 | 306 |
-| sql | 225 | 240 |
-| **Score** | **256.5** (236.4 to 263.2) | **259.2** |
+| prose | 148 | 145 |
+| code | 274 | 257 |
+| json | 280 | 259 |
+| edit | 343 | 354 |
+| math | 306 | 306 |
+| sql | 240 | 240 |
+| **Score** | **256.6** (249.1 to 273.7) | **259.2** (255.3 to 265.0) |
 
-On average, a decode cycle takes 1.48 ms for the draft and 18.15 ms for the check, **19.6 ms** in all, and writes 4.51 tokens. A cycle of Splash takes 20.60 ms.
+The two engines ran on different schedules, so a few tokens per second between them mean little. The five rounds of gorilla-alloy follow each other without a pause, and it slows down on the way, most likely because the chip warms up. The first round scored 273.7 tok/s and the last one 249.1. Each of Splash's three rounds started a new server, with runs of other models in between.
+
+On average, a decode cycle takes 1.40 ms for the draft and 17.92 ms for the check, **19.3 ms** in all, and writes 4.57 tokens. A cycle of Splash takes 20.60 ms.
 
 ### Other measurements
 

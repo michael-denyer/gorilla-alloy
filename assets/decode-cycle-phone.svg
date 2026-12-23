@@ -52,8 +52,8 @@
   <text x="16" y="683" class="h2">3. Keep</text>
   <text x="16" y="704">The right guesses stay, and the 35B model</text><text x="16" y="723">adds a token. Here: 5 tokens.</text>
 
-  <!-- 1.48 and 18.15 ms, to scale over 328 px -->
+  <!-- 1.40 and 17.92 ms, to scale over 328 px -->
   <rect x="16" y="742" width="24" height="12" fill="var(--teal)"/><rect x="42" y="742" width="302" height="12" fill="var(--orange)"/>
-  <text x="16" y="775" class="teal b">1.5 ms</text><text x="70" y="775" class="orange b">18.2 ms for the check</text>
-  <text x="16" y="795" class="soft">average on an M5 Pro: 4.5 tokens in 19.6 ms</text>
+  <text x="16" y="775" class="teal b">1.4 ms</text><text x="70" y="775" class="orange b">17.9 ms for the check</text>
+  <text x="16" y="795" class="soft">average on an M5 Pro: 4.6 tokens in 19.3 ms</text>
 </svg>

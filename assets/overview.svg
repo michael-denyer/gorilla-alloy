@@ -42,7 +42,7 @@
   <!-- The README gives the source of each number -->
   <path d="M222 248v66M416 248v66M610 248v66" stroke="var(--line)"/>
   <g style="font-size: 24px; font-weight: 700">
-    <text x="28" y="276" style="font-size: inherit">256 tokens/s</text><text x="242" y="276" style="font-size: inherit">1.25 s</text>
+    <text x="28" y="276" style="font-size: inherit">257 tokens/s</text><text x="242" y="276" style="font-size: inherit">1.25 s</text>
     <text x="436" y="276" style="font-size: inherit">32K tokens</text><text x="630" y="276" style="font-size: inherit">28 GB</text>
   </g>
   <text x="28" y="299" class="soft">on six short prompts,</text><text x="28" y="316" class="soft">on an M5 Pro</text>

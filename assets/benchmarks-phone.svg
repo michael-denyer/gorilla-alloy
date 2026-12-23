@@ -23,26 +23,26 @@
   <rect x="200" y="112" width="14" height="14" rx="3" fill="var(--slate)"/><text x="221" y="124">Splash 1.9.0</text>
 
   <text x="16" y="158"><tspan class="b">prose</tspan><tspan class="soft">: an explanation in 300 words</tspan></text>
-  <path d="M16 166h106q4 0 4 4v5q0 4 -4 4h-106z" fill="var(--orange)"/><text x="133" y="177" class="b">140</text>
+  <path d="M16 166h113q4 0 4 4v5q0 4 -4 4h-113z" fill="var(--orange)"/><text x="140" y="177" class="b">148</text>
   <path d="M16 181h110q4 0 4 4v5q0 4 -4 4h-110z" fill="var(--slate)"/><text x="137" y="192" class="soft">145</text>
   <text x="16" y="220"><tspan class="b">code</tspan><tspan class="soft">: a Python function</tspan></text>
-  <path d="M16 228h201q4 0 4 4v5q0 4 -4 4h-201z" fill="var(--orange)"/><text x="228" y="239" class="b">261</text>
+  <path d="M16 228h211q4 0 4 4v5q0 4 -4 4h-211z" fill="var(--orange)"/><text x="238" y="239" class="b">274</text>
   <path d="M16 243h198q4 0 4 4v5q0 4 -4 4h-198z" fill="var(--slate)"/><text x="225" y="254" class="soft">257</text>
   <text x="16" y="282"><tspan class="b">json</tspan><tspan class="soft">: 12 orders as JSON</tspan></text>
-  <path d="M16 290h214q4 0 4 4v5q0 4 -4 4h-214z" fill="var(--orange)"/><text x="241" y="301" class="b">278</text>
+  <path d="M16 290h216q4 0 4 4v5q0 4 -4 4h-216z" fill="var(--orange)"/><text x="243" y="301" class="b">280</text>
   <path d="M16 305h199q4 0 4 4v5q0 4 -4 4h-199z" fill="var(--slate)"/><text x="226" y="316" class="soft">259</text>
   <text x="16" y="344"><tspan class="b">edit</tspan><tspan class="soft">: a function, rewritten</tspan></text>
-  <path d="M16 352h254q4 0 4 4v5q0 4 -4 4h-254z" fill="var(--orange)"/><text x="281" y="363" class="b">328</text>
+  <path d="M16 352h265q4 0 4 4v5q0 4 -4 4h-265z" fill="var(--orange)"/><text x="292" y="363" class="b">343</text>
   <path d="M16 367h274q4 0 4 4v5q0 4 -4 4h-274z" fill="var(--slate)"/><text x="301" y="378" class="soft">354</text>
   <text x="16" y="406"><tspan class="b">math</tspan><tspan class="soft">: a word problem, step by step</tspan></text>
-  <path d="M16 414h232q4 0 4 4v5q0 4 -4 4h-232z" fill="var(--orange)"/><text x="259" y="425" class="b">301</text>
+  <path d="M16 414h237q4 0 4 4v5q0 4 -4 4h-237z" fill="var(--orange)"/><text x="264" y="425" class="b">306</text>
   <path d="M16 429h236q4 0 4 4v5q0 4 -4 4h-236z" fill="var(--slate)"/><text x="263" y="440" class="soft">306</text>
   <text x="16" y="468"><tspan class="b">sql</tspan><tspan class="soft">: a PostgreSQL query</tspan></text>
-  <path d="M16 476h172q4 0 4 4v5q0 4 -4 4h-172z" fill="var(--orange)"/><text x="199" y="487" class="b">225</text>
+  <path d="M16 476h185q4 0 4 4v5q0 4 -4 4h-185z" fill="var(--orange)"/><text x="212" y="487" class="b">240</text>
   <path d="M16 491h184q4 0 4 4v5q0 4 -4 4h-184z" fill="var(--slate)"/><text x="211" y="502" class="soft">240</text>
 
   <path d="M16 518.5H344" stroke="var(--line)"/>
   <text x="16" y="544"><tspan class="h2">Score</tspan><tspan class="soft">: mean of all six, median round</tspan></text>
-  <path d="M16 554h197q4 0 4 4v5q0 4 -4 4h-197z" fill="var(--orange)"/><text x="224" y="565" class="b">256.5</text>
+  <path d="M16 554h198q4 0 4 4v5q0 4 -4 4h-198z" fill="var(--orange)"/><text x="225" y="565" class="b">256.6</text>
   <path d="M16 569h200q4 0 4 4v5q0 4 -4 4h-200z" fill="var(--slate)"/><text x="227" y="580" class="soft">259.2</text>
 </svg>
