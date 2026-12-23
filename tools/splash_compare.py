@@ -4,9 +4,9 @@
 #   python3 tools/splash_compare.py fetch URL PROMPTS OUT_JSON [MAX_TOKENS]
 #       asks the server at URL for each short prompt, one at a time, each with
 #       a cache_salt of its own, and saves the text and token counts;
-#   python3 tools/splash_compare.py compare Q4E SPLASH_JSON PROMPTS OUT_JSON [MAX_TOKENS]
-#       runs `Q4E greedy` on each prompt, tokenizes splash's text with
-#       `Q4E tokenize`, and reports where the two first differ and the
+#   python3 tools/splash_compare.py compare PROGRAM SPLASH_JSON PROMPTS OUT_JSON [MAX_TOKENS]
+#       runs `PROGRAM greedy` on each prompt, tokenizes splash's text with
+#       `PROGRAM tokenize`, and reports where the two first differ and the
 #       engine's top-two logit margin there.
 
 import json
@@ -30,7 +30,7 @@ def fetch(url, prompts_path, out_path, max_tokens):
             "max_tokens": max_tokens,
             "temperature": 0,
             "reasoning_effort": "none",
-            "cache_salt": f"q4e-compare-{i}",
+            "cache_salt": f"gorilla-alloy-compare-{i}",
         }
         req = urllib.request.Request(
             f"{url}/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"}
@@ -59,12 +59,14 @@ def line_values(stderr, key):
     raise ValueError(f'no "{key}" line')
 
 
-def compare(q4e, splash_path, prompts_path, out_path, max_tokens):
+def compare(program, splash_path, prompts_path, out_path, max_tokens):
     with open(splash_path) as f:
         splash = json.load(f)
     report = []
     for p, s in zip(short_prompts(prompts_path), splash):
-        run = subprocess.run([q4e, "greedy", p["text"], str(max_tokens)], capture_output=True, text=True, check=True)
+        run = subprocess.run(
+            [program, "greedy", p["text"], str(max_tokens)], capture_output=True, text=True, check=True
+        )
         ids = [int(x) for x in line_values(run.stderr, "ids")]
         margins = [float(x) for x in line_values(run.stderr, "margins")]
         prompt_tokens = None
@@ -74,7 +76,7 @@ def compare(q4e, splash_path, prompts_path, out_path, max_tokens):
         theirs = [
             int(x)
             for x in subprocess.run(
-                [q4e, "tokenize", s["content"]], capture_output=True, text=True, check=True
+                [program, "tokenize", s["content"]], capture_output=True, text=True, check=True
             ).stdout.split()
         ]
         n = min(len(ids), len(theirs))

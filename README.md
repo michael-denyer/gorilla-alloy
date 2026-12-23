@@ -90,7 +90,7 @@ Every layer of the engine is shaped around how Apple Silicon works:
 - **Zero-copy unified memory cache:** Because Apple Silicon shares RAM between CPU and GPU, the 16 KB page-aligned repack cache (`$HOME/.cache/gorilla-alloy/repack-v1-<hash>.bin`) is mapped straight into memory with `mmap` and handed directly to Metal via `newBufferWithBytesNoCopy`. Nothing is copied, and the program needs **0.63 GiB of anonymous RAM instead of 13.60 GiB** (95.4% less).
 - **Metal 4 `matmul2d` hardware tensor ops:** Dense projections, hyper-connections, the LM head, routed + shared experts, the draft model, and chunked prefill all run directly on Metal 4 cooperative-tensor matrix units.
 - **Fewer GPU dispatches (less overhead):** In each MoE layer, one dispatch (`moe_m2d_chain_*`) runs the routed experts together with the shared expert, and another (`moe_router_route_group_m2d_r8` or `_r16`) runs the exact `BF16` to `FP32` router and picks the experts. In each of the 30 GDN layers, a single fused `fp32` dispatch (`gdn_fused_r8` or `_r16`) does everything between the input and output projections.
-- **Fast short and long prompt reading (prefill):** Prompts of 33 tokens or more are read in chunks of up to 2,048 tokens. The stages of a chunk share one scratch arena, which keeps the scratch memory at **345 MiB** (444 MiB less than with separate buffers), and layer 39 runs its experts for the last token only. Chunks of up to 512 tokens use the kernels `prefill_hc_down_ksplit_*` and `prefill_moe_router_16x32`, which are faster at that size. A prompt of 48 tokens is read in **~55 ms**, and prompts of 2K tokens at **~2,700 tok/s**.
+- **Fast short and long prompt reading (prefill):** Prompts of 33 tokens or more are read in chunks of up to 2,048 tokens. The stages of a chunk share one scratch arena, which keeps the scratch memory at **349 MiB** (440 MiB less than with separate buffers), and layer 39 runs its experts for the last token only. Chunks of up to 512 tokens use the kernels `prefill_hc_down_ksplit_*` and `prefill_moe_router_16x32`, which are faster at that size. A prompt of 48 tokens is read in **~55 ms**, and prompts of 2K tokens at **~2,700 tok/s**.
 - **Zero-dependency HTTP server with live multi-turn memory:** `gorilla-alloy serve` runs directly on POSIX sockets and keeps the live KV, GDN, and draft ring state synced across turns (including `max_tokens` cutoffs) plus a prompt snapshot fallback, which gives the first token of a follow-up message **6.6 to 19.4 times as fast**.
 
 ---
@@ -266,7 +266,7 @@ Accepted by every command:
 | --- | --- | --- | --- |
 | `--model PATH` | none | in the Hugging Face cache | The target's GGUF file, the first one if there are several |
 | `--draft PATH` | none | in the Hugging Face cache | The draft's safetensors file |
-| `--max-context N` | `Q4E_MAX_CONTEXT` | `32768` | Maximum KV cache / QSA context length (tested up to `131072`) |
+| `--max-context N` | `GORILLA_ALLOY_MAX_CONTEXT` | `32768` | Maximum KV cache / QSA context length (tested up to `131072`) |
 | `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache (13.9 GB). A cache there is deleted 30 days after it was last opened, or after it was written if only v0.1.0 opens it |
 | `--no-cache` | `GORILLA_ALLOY_NO_CACHE=1` | off | Disable the persistent repack cache and repack in memory |
 | `--cors-origin ORIGIN` | none | none | `serve` only: the web page origin that may use the server, or `*` for all |
@@ -275,7 +275,7 @@ Accepted by every command:
 
 The program looks for its shader library `gorilla-alloy.metallib` beside itself, in `../share/gorilla-alloy` and in `../Resources`. `GORILLA_ALLOY_METALLIB` names another one.
 
-The cache variables also work under their older names: `MAC_ALLOY_CACHE_DIR`, `Q4E_CACHE_DIR`, `MAC_ALLOY_NO_CACHE`, and `Q4E_NO_CACHE`.
+The variables in the table also work under their older names: `Q4E_MAX_CONTEXT`, `MAC_ALLOY_CACHE_DIR`, `Q4E_CACHE_DIR`, `MAC_ALLOY_NO_CACHE`, and `Q4E_NO_CACHE`.
 
 ---
 
