@@ -17,10 +17,12 @@
 
 ## What is gorilla-alloy?
 
+<p>
 <picture>
   <source media="(max-width: 767px)" srcset="assets/overview-phone.svg">
   <img src="assets/overview.svg" alt="What gorilla-alloy does. You ask in the terminal, or an app asks over OpenAI's API. gorilla-alloy, one program with its own Metal 4 shaders, runs the model on the Mac's GPU and needs no llama.cpp, MLX or Python. The answer streams as it is written. Four figures: 256 tokens per second on six short prompts on an M5 Pro, 1.25 seconds until the server is ready once the cache exists, 32K tokens of context by default, and 28 GB of model files.">
 </picture>
+</p>
 
 **gorilla-alloy** runs the 35-billion-parameter **Qwen4-35B-A3B** language model (`oracomputing/Qwen4-35B-A3B-Ora-GGUF`, 3.5-bit GGUF) locally on your Apple Silicon Mac. On an M5 Pro it writes about **256 tokens per second**.
 
@@ -40,10 +42,12 @@ Why use it:
 
 ### 1. The model: big brain, small active footprint
 
+<p>
 <picture>
   <source media="(max-width: 767px)" srcset="assets/model-phone.svg">
   <img src="assets/model.svg" alt="How Qwen4-35B-A3B is built. Each token goes through 40 layers. Every layer first looks back at the text, with GDN in 30 layers and attention in 10, and then asks 8 of 256 experts and 1 shared expert. Layer 1 also looks up the last 2 and 3 tokens in a separate n-gram table.">
 </picture>
+</p>
 
 Qwen4-35B-A3B has 35 billion parameters and, beside them, an n-gram table of 20 billion values. Only about **3 billion** of the parameters work on each token it writes:
 
@@ -55,10 +59,12 @@ Qwen4-35B-A3B has 35 billion parameters and, beside them, an n-gram table of 20 
 
 ### 2. Why it writes several tokens at once (speculative decoding)
 
+<p>
 <picture>
   <source media="(max-width: 767px)" srcset="assets/decode-cycle-phone.svg">
   <img src="assets/decode-cycle.svg" alt="How one decode cycle works, shown on a real one. After the words 'to a data file, the description', the draft model proposes a small tree of 7 guesses. The 35B model checks them in one step. It agrees with 'of that change must', drops the branches 'the change' and 'be', and adds its own next token 'first', so this cycle writes 5 tokens. On average on an M5 Pro, guessing takes 1.5 ms and the check 18.2 ms, for 4.5 tokens.">
 </picture>
+</p>
 
 Writing one token at a time forces the GPU to re-read gigabytes of weights for every single word. **Speculative decoding** breaks that bottleneck without changing the model's answer:
 
@@ -72,10 +78,12 @@ When you enable `temperature > 0`, **exact tree sampling** draws every token fro
 
 ### 3. Built for Apple Silicon's GPU and unified memory
 
+<p>
 <picture>
   <source media="(max-width: 767px)" srcset="assets/engine-phone.svg">
   <img src="assets/engine.svg" alt="From the model files to the GPU. The first start rearranges 27.0 GB of model files, without changing a value, into a cache of 13.9 GB. Both are mapped into unified memory with mmap, where the CPU and the GPU use the same pages, so the program needs 0.63 GiB of memory of its own instead of 13.60 GiB. The CPU runs the command line and the HTTP server, builds the tree of guesses for each step and keeps the last chat. The GPU does the matrix products with Metal 4's matmul2d and runs all experts of a layer in one dispatch. Its attention reads every token up to 2,048 and then the 512 best blocks, and it reads prompts in pieces of up to 2,048 tokens.">
 </picture>
+</p>
 
 Every layer of the engine is shaped around how Apple Silicon works:
 
@@ -89,18 +97,20 @@ Every layer of the engine is shaped around how Apple Silicon works:
 
 ## Benchmarks
 
+<p>
 <picture>
   <source media="(max-width: 767px)" srcset="assets/benchmarks-phone.svg">
   <img src="assets/benchmarks.svg" alt="Bar chart of the decode speed on six short prompts, in tokens per second on an M5 Pro, for gorilla-alloy v0.2.0 and Splash 1.9.0. Prose: 140 and 145. Code: 261 and 257. JSON: 278 and 259. Edit: 328 and 354. Math: 301 and 306. SQL: 225 and 240. Score, the mean of all six in the median round: 256.5 and 259.2.">
 </picture>
+</p>
 
-These numbers are from an **Apple M5 Pro (20 GPU cores, 64 GB of memory, macOS 27.3)** with nothing else running on the GPU, except where a row says otherwise. Both engines ran the same 3.5 bpw GGUF and the same `incoai/Qwen4-35B-A3B-DFlash2` draft. The replies were greedy (temperature 0), without thinking, and at most 512 tokens long. [docs/results.md](docs/results.md) records every run.
+These numbers are from an **Apple M5 Pro (20 GPU cores, 64 GB of memory, macOS 27.3)** with nothing else running on the GPU, except where the text says otherwise. Both engines ran the same 3.5 bpw GGUF and the same `incoai/Qwen4-35B-A3B-DFlash2` draft. The replies were greedy (temperature 0), without thinking, and at most 512 tokens long. [docs/results.md](docs/results.md) records every run.
 
 ### Decode speed on six short prompts
 
 `gorilla-alloy bench --rounds 5` sends the six prompts of `tools/bench_prompts.json` in each round. The score is the median over the rounds of each round's mean over the six prompts. Splash's own benchmark calculates its score in the same way, here from 3 rounds.
 
-| Prompt, tokens per second | `gorilla-alloy` v0.2.0 | Splash 1.9.0 |
+| Prompt | `gorilla-alloy` v0.2.0 (tok/s) | Splash 1.9.0 (tok/s) |
 | --- | ---: | ---: |
 | prose | 140 | 145 |
 | code | 261 | 257 |
@@ -110,22 +120,19 @@ These numbers are from an **Apple M5 Pro (20 GPU cores, 64 GB of memory, macOS 2
 | sql | 225 | 240 |
 | **Score** | **256.5** (236.4 to 263.2) | **259.2** |
 
-A decode cycle takes **19.63 ms**, 1.48 ms for the draft and 18.15 ms for the check, and writes 4.51 tokens. A cycle of Splash takes 20.60 ms.
+On average, a decode cycle takes 1.48 ms for the draft and 18.15 ms for the check, **19.6 ms** in all, and writes 4.51 tokens. A cycle of Splash takes 20.60 ms.
 
 ### Other measurements
 
 These are from 21 December 2026, from the versions just before release v0.1.0.
 
-| What | `gorilla-alloy` | Splash 1.9.0 | Remarks |
-| --- | ---: | ---: | --- |
-| Reading a short prompt of 48 tokens | **55.6 ms** | | 512 tokens take 214.1 ms (2,392 tok/s) |
-| Reading a long prompt of 1K / 2K / 4K / 16K tokens | **2,636 / 2,753 / 2,482 / 2,098 tok/s** | 3,339 (2K) and 3,167 (8K) tok/s | 4.2 to 4.7 times as fast as reading 16 tokens at a time |
-| A decode cycle after 2K / 32K tokens | **18.87 / 19.06 ms** | 18.78 / 19.43 ms | The check alone takes 17.46 / 17.65 ms |
-| First token of a follow-up message to the server | **54.1 ms** | | 356.2 ms without the kept state (6.6 times as long). With 2.7K tokens of history, the kept state saves a factor of 15.5 to 19.4 |
-| Decode speed at temperature 0.7, same six prompts | **235.1 tok/s** (214.7 to 247.3) | | 4.38 tokens a cycle |
-| Start of the server, with the cache | **1.25 s** | | The first request then gets its first token after 48.8 ms |
-| Memory of its own | **0.63 GiB** | | 13.60 GiB without the cache |
-| Decode speed on a busy Mac, in turns with Splash 1.9.1 | **142.7 and 140.3 tok/s** | 135.6 tok/s (1.9.1) | Start-up took 8.2 s, and 27.1 s with Splash |
+- **Reading a short prompt:** 48 tokens take **55.6 ms**, and 512 tokens take 214.1 ms (2,392 tok/s).
+- **Reading a long prompt:** Prompts of 1K, 2K, 4K and 16K tokens are read at **2,636, 2,753, 2,482 and 2,098 tok/s**. That is 4.2 to 4.7 times as fast as reading 16 tokens at a time. Splash 1.9.0 is faster here, with 3,339 tok/s for 2K tokens and 3,167 tok/s for 8K tokens.
+- **Long context:** A decode cycle takes **18.87 ms** after 2K tokens and **19.06 ms** after 32K tokens. Splash 1.9.0 takes 18.78 ms and 19.43 ms.
+- **Follow-up messages:** The server keeps the state of the last chat, so the first token of a follow-up message comes after **54.1 ms** instead of 356.2 ms, which is 6.6 times as fast. With 2.7K tokens of history, it is 15.5 to 19.4 times as fast.
+- **Sampling:** At temperature 0.7, the same six prompts score **235.1 tok/s** (214.7 to 247.3), with 4.38 tokens a cycle.
+- **Start-up and memory:** Once the cache exists, the server is ready after **1.25 s** and gives the first token of its first request after 48.8 ms. It needs **0.63 GiB** of memory of its own, against 13.60 GiB without the cache.
+- **On a busy Mac:** In turns with Splash 1.9.1, the engine wrote **142.7 and 140.3 tok/s** against 135.6 tok/s, and it started in 8.2 s against 27.1 s.
 
 ---
 
