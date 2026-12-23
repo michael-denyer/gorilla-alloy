@@ -2,6 +2,8 @@
 """Checks how gorilla-alloy takes its arguments, without the model: python3 tools/cli_test.py [PROGRAM]"""
 
 import os
+import re
+import shlex
 import subprocess
 import sys
 
@@ -39,10 +41,21 @@ CASES = [
 ]
 
 
+def quickstart() -> list[str]:
+    """The arguments of each command that the DMG's app shows."""
+    with open(os.path.join(os.path.dirname(__file__), "../packaging/build-dmg.sh")) as script:
+        shown = re.findall(r'^echo "  gorilla-alloy (.+)"$', script.read(), re.MULTILINE)
+    if not shown:
+        sys.exit("cli_test.py finds no command in packaging/build-dmg.sh")
+    return [arguments.replace('\\"', '"') for arguments in shown]
+
+
 def main() -> int:
     failed = 0
-    for arguments, env, expected in CASES:
-        command = [os.path.abspath(PROGRAM), *arguments.split()]
+    # Each gets past its arguments, to a model that is missing or a port that is in use.
+    accepted = [(arguments, HOME, ": cannot ") for arguments in quickstart()]
+    for arguments, env, expected in CASES + accepted:
+        command = [os.path.abspath(PROGRAM), *shlex.split(arguments)]
         try:
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5, check=False)
             outcome = f"exit {result.returncode}: {result.stderr.strip()}"

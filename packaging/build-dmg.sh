@@ -73,7 +73,7 @@ gorilla-alloy --version
 echo ""
 echo "Quickstart:"
 echo "  gorilla-alloy greedy \"Explain why the sky is blue.\" 128"
-echo "  gorilla-alloy spec \"Write a C++20 LRU cache.\" 256 7 15 1"
+echo "  gorilla-alloy spec \"Write a C++20 LRU cache.\" 256"
 echo "  gorilla-alloy serve --host 127.0.0.1 --port 8123"
 echo ""
 echo "Tip: Run 'Install CLI.command' from the DMG (or brew install michael-denyer/tap/gorilla-alloy)"
