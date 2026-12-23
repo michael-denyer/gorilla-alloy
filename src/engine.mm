@@ -150,6 +150,13 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
     computeDenseM2dShape(w, bytes, p1Off, metaOff);
     denseM2dTargets.push_back({&w, w.t->name + ":m2d", bytes, p1Off, metaOff, uint32_t(w.t->type)});
   };
+  auto addHyperM2d = [&](HyperWeights &h) {
+    for (Weight *w : {&h.down, &h.up}) {
+      if (*w && w->t->type != GgmlType::Q8_0 && w->t->type != GgmlType::BF16)
+        throw std::runtime_error(w->t->name + ": no hyper-connection kernel for type " + typeName(w->t->type));
+      addDenseM2d(*w);
+    }
+  };
   auto addMoeM2d = [&](Weight &w, MoeNativePlanes &out, bool isShared) {
     const bool typeOk = isShared ? isMoeSharedType(w.t->type) : isMoeNativeType(w.t->type);
     if (!typeOk) throw std::runtime_error(w.t->name + ": no matmul2d expert layout for type " + typeName(w.t->type));
@@ -161,8 +168,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
 
   if (options_.globals) {
     addDenseM2d(output);
-    addDenseM2d(finalHyper.down);
-    addDenseM2d(finalHyper.up);
+    addHyperM2d(finalHyper);
   }
   for (uint32_t L : boundLayers) {
     LayerWeights &w = layers[L];
@@ -174,9 +180,9 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
     }
     routerTargets.push_back({&w, b + "router_bf16"});
 
-    for (Weight *pw : {&w.mixerHyper.down, &w.mixerHyper.up, &w.ffnHyper.down, &w.ffnHyper.up,
-                       &w.qkvGate, &w.betaAlpha, &w.ssmOut, &w.q, &w.k, &w.v, &w.o,
-                       &w.pleKey, &w.pleValue})
+    addHyperM2d(w.mixerHyper);
+    addHyperM2d(w.ffnHyper);
+    for (Weight *pw : {&w.qkvGate, &w.betaAlpha, &w.ssmOut, &w.q, &w.k, &w.v, &w.o, &w.pleKey, &w.pleValue})
       addDenseM2d(*pw);
     addMoeM2d(w.gateExps, w.gateM2d, false);
     addMoeM2d(w.upExps, w.upM2d, false);
