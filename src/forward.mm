@@ -376,7 +376,7 @@ void Engine::blocks(Encoder &enc, uint32_t L, uint32_t rows) {
 void Engine::mix(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combine, BufView wPrev, BufView wNew) {
   const HcNormArgs a{combine, h.inject.buffer != nil};
   const char *hcKern = (h.inject.buffer && h.down.t->type == GgmlType::Q8_0) ? "hc_norm_q8_1bwl" : "hc_norm_f32_1bwl";
-  enc.dispatch(hcKern, {s.streams, h.norm, h.inject.buffer ? h.inject : s.n, s.n, wNew, s.branch, wPrev, s.nBf16},
+  enc.dispatch(hcKern, {s.streams, h.norm, h.inject.buffer ? h.inject : s.n, s.n, wNew, s.branch, wPrev},
                size(rows), size(1024), &a, sizeof a);
 
   DenseM2dArgs da{};
@@ -492,7 +492,6 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
                  size(1 + rows * kQsaHeads), size(kQsaDim), &step_, sizeof step_);
     QsaStepArgs sa{};
     sa.step = step_;
-    sa.qa.maxBlocks = maxQsaBlocks_;
     sa.qa.maskWords = maxQsaMaskWords_;
     sa.qa.historyBlocks = step_.position / kQsaBlock;
     sa.qa.maxComplete = (step_.position + maxDepth + 1) / kQsaBlock;

@@ -54,7 +54,6 @@ struct MatmulArgs {
 #define kQsaMaxSelected (kQsaTopBlocks + 1)
 
 struct QsaArgs {
-  u32 maxBlocks;
   u32 maskWords;
   u32 historyBlocks; // step.position / kQsaBlock
   u32 maxComplete;   // max over rows of (position + depth[r] + 1) / kQsaBlock
