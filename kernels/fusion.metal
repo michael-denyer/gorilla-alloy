@@ -21,8 +21,7 @@ inline float f_sigm(float x) { return 1.f / (1.f + fast::exp2(-kFLog2e * x)); }
 kernel void hc_norm_f32_1bwl(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
                              device const float *inject [[buffer(2)]], device float *n [[buffer(3)]],
                              device float *wNew [[buffer(4)]], device const float *branch [[buffer(5)]],
-                             device const float *wPrev [[buffer(6)]], device bfloat *nBf [[buffer(7)]],
-                             constant HcNormArgs &a [[buffer(8)]],
+                             device const float *wPrev [[buffer(6)]], constant HcNormArgs &a [[buffer(7)]],
                              uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float scratch[kFStreams][5][8];
   const uint s = tid >> 8;
@@ -77,9 +76,6 @@ kernel void hc_norm_f32_1bwl(device float *streams [[buffer(0)]], device const f
   const bfloat4 nb1 = bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale));
   n4[c0 >> 2] = float4(nb0);
   n4[c1 >> 2] = float4(nb1);
-  device bfloat4 *nb4 = (device bfloat4 *)(nBf + ulong(row) * kFWidth);
-  nb4[c0 >> 2] = nb0;
-  nb4[c1 >> 2] = nb1;
   if (!a.inject || tid >= 32) return;
   const uint st = tid >> 3;
   const uint k = tid & 7;
@@ -100,8 +96,7 @@ kernel void hc_norm_f32_1bwl(device float *streams [[buffer(0)]], device const f
 kernel void hc_norm_q8_1bwl(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
                             device const uchar *inject [[buffer(2)]], device float *n [[buffer(3)]],
                             device float *wNew [[buffer(4)]], device const float *branch [[buffer(5)]],
-                            device const float *wPrev [[buffer(6)]], device bfloat *nBf [[buffer(7)]],
-                            constant HcNormArgs &a [[buffer(8)]],
+                            device const float *wPrev [[buffer(6)]], constant HcNormArgs &a [[buffer(7)]],
                             uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float scratch[kFStreams][5][8];
   const uint s = tid >> 8;
@@ -160,9 +155,6 @@ kernel void hc_norm_q8_1bwl(device float *streams [[buffer(0)]], device const fl
   const bfloat4 nb1 = bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale));
   n4[c0 >> 2] = float4(nb0);
   n4[c1 >> 2] = float4(nb1);
-  device bfloat4 *nb4 = (device bfloat4 *)(nBf + ulong(row) * kFWidth);
-  nb4[c0 >> 2] = nb0;
-  nb4[c1 >> 2] = nb1;
   if (!a.inject || tid >= 32) return;
   const uint st = tid >> 3;
   const uint k = tid & 7;
