@@ -234,7 +234,7 @@ int main(int argc, char **argv) {
   for (int r = 0; r < 3; ++r) {
     eng.reset();
     const auto t0 = Clock::now();
-    pfNext = pf.ingest(tokens.data(), N, chunkSize);
+    pfNext = *pf.ingest(tokens.data(), N, chunkSize);
     const double ms = elapsedMs(t0, Clock::now());
     runs.push_back(ms);
     bestMs = std::min(bestMs, ms);

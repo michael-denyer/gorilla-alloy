@@ -239,7 +239,7 @@ int main(int argc, char **argv) {
     Speculator speculator(engine, draft);
     auto runLive = [&](const std::vector<uint32_t> &prompt, const SamplingParams &ssp) {
       std::vector<uint32_t> ids;
-      speculator.generate(prompt, 32, policy, [&](uint32_t t) { ids.push_back(t); }, ssp);
+      speculator.generate(prompt, 32, policy, [&](uint32_t t) { ids.push_back(t); return true; }, ssp);
       return ids;
     };
     const auto detPrompt = chatTokens(tok, prompts[1].second);

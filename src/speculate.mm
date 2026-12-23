@@ -250,9 +250,9 @@ void observeLookup(const DraftModel::Lattice &lattice, const VerifyTree &tree, c
 Speculator::Speculator(Engine &target, DraftModel &draft) : target_(target), draft_(draft) {}
 
 GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32_t maxTokens, const TreePolicy &policy,
-                                     const std::function<void(uint32_t)> &emit, const SamplingParams &sampling,
+                                     const std::function<bool(uint32_t)> &emit, const SamplingParams &sampling,
                                      uint32_t prefixTokens, const std::function<void()> &onPrefillDone,
-                                     const std::function<void()> &beforeChunk) {
+                                     const std::function<bool()> &beforeChunk) {
   if (prompt.empty()) throw std::runtime_error("an empty prompt");
   if (prefixTokens >= prompt.size()) throw std::runtime_error("prefixTokens must be < prompt.size()");
   sampling.validate();
@@ -278,15 +278,20 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   lookup.append(prompt);
   if (usePrefill) {
     const uint32_t promptLen = uint32_t(prompt.size());
-    next = prefill_->ingest(prompt.data(), promptLen, 0,
-                            [&](Encoder &enc, BufView captures, uint32_t rows) {
-                              draft_.addContext(enc, captures, rows, promptLen - draft_.contextLength() - rows);
-                            },
-                            prefixTokens, beforeChunk);
+    const auto first = prefill_->ingest(
+        prompt.data(), promptLen, 0,
+        [&](Encoder &enc, BufView captures, uint32_t rows) {
+          draft_.addContext(enc, captures, rows, promptLen - draft_.contextLength() - rows);
+        },
+        prefixTokens, beforeChunk);
+    st.cancelled = !first;
+    if (st.cancelled) return st;
+    next = *first;
     if (sampleMode) next = sampler_->sampleRow(target_.s.logits, 0, Engine::kVocab, sampling, rng);
   } else {
     for (size_t i = prefixTokens; i < prompt.size(); i += Engine::kMaxRows) {
-      if (beforeChunk) beforeChunk();
+      st.cancelled = beforeChunk && !beforeChunk();
+      if (st.cancelled) return st;
       const uint32_t rows = uint32_t(std::min<size_t>(Engine::kMaxRows, prompt.size() - i));
       Encoder enc(target_);
       target_.encode(enc, prompt.data() + i, rows);
@@ -313,8 +318,8 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
       done = st.stopped = true;
       return;
     }
-    emit(token);
-    done = ++st.generated >= maxTokens;
+    st.cancelled = !emit(token);
+    done = ++st.generated >= maxTokens || st.cancelled;
   };
   put(next);
   lookup.append(next);
@@ -405,7 +410,7 @@ void Speculator::warmup(const TreePolicy &policy) {
   const LookupAcceptance savedAcc = lookupAcceptance_;
   const uint32_t promptLen = target_.maxContext() >= 96 ? 64u : std::min<uint32_t>(16u, target_.maxContext() / 2u);
   const std::vector<uint32_t> dummy(promptLen, 9419u);
-  generate(dummy, 8u, policy, [](uint32_t) {});
+  generate(dummy, 8u, policy, [](uint32_t) { return true; });
   target_.reset();
   draft_.reset();
   lookupAcceptance_ = savedAcc;

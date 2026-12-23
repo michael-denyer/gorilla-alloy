@@ -17,7 +17,8 @@ Verifies:
   7. Sampling determinism: temperature=0.7 + seed=42 produces identical output
      across two requests (and differs from a different seed).
   8. Stop sequences (string and array, non-streaming and streaming) truncate
-     before the stop string with finish_reason="stop", and the next turn reuses the cache.
+     before the stop string with finish_reason="stop", the reply still reports its draft
+     statistics, and the next turn reuses the cache.
   9. max_tokens enforcement with finish_reason="length", replies that stay valid
      UTF-8 when the limit cuts a character, and reasoning apart from the answer.
  10. A client that stops reading its stream, or leaves, does not hold up the others.
@@ -221,10 +222,17 @@ def check_quoted_turn_markers(base):
         assert sizes[0] - sizes[1] > 2, f"{role}: read as markers, prompts of {sizes} tokens"
 
 
-def check_stop_keeps_cache(base):
+def check_statistics(reply):
+    """The verify steps account for every token after the first. The last one may go on past a stop string."""
+    timings, tokens = reply["timings"], reply["usage"]["completion_tokens"]
+    beyond = 1 + timings["cycles"] + timings["draft_n_accepted"] - tokens
+    assert 0 <= beyond < 16 and timings["draft_n"] >= timings["draft_n_accepted"], f"{tokens} tokens, but {timings}"
+
+
+def check_stop_keeps_cache(base, stop):
     """The turn after a reply that a stop string ended reuses the cache, and answers as it would without it."""
     turns = [{"role": "user", "content": "Count from 1 to 10 separated by commas, like: 1, 2, 3, ..."}]
-    first = chat(base, "", messages=turns, max_tokens=64, stop="5")
+    first = chat(base, "", messages=turns, max_tokens=64, stop=stop)
     assert first["choices"][0]["finish_reason"] == "stop", f"expected a stop: {first}"
     turns += [
         {"role": "assistant", "content": content(first)},
@@ -700,7 +708,10 @@ def main():
         assert "5" not in sse_stop_text and sse_stop_text == text_s, (
             f"SSE stop mismatch: {sse_stop_text!r} vs {text_s!r}"
         )
-        check_stop_keeps_cache(base)
+        for reply in (r_s, sse_stop_chunks[-1]):
+            check_statistics(reply)
+        for stop in ("5", "9"):  # in the middle of a verify step, and at the end of one
+            check_stop_keeps_cache(base, stop)
         print(f"      stop='5' truncated cleanly to {text_s!r}, and the next turn reused the cache", flush=True)
 
         # 8. max_tokens limit, multi-turn + chat_template_kwargs, and serialized concurrency

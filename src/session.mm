@@ -28,7 +28,7 @@ uint32_t Session::resume(const std::vector<uint32_t> &prompt) {
 
 void Session::abandonReply() {
   // A draft proposal submitted ahead may still be running, and it writes the buffers reused next. The next
-  // prompt resets or restores the engine and the draft, so nothing else of the reply has to be undone.
+  // prompt resets the engine and the draft, so nothing else of the reply has to be undone.
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [engine_.gpu().queue() commandBuffer];
     [cb commit];
@@ -37,27 +37,27 @@ void Session::abandonReply() {
   liveValid_ = false;
 }
 
-Session::Result Session::generate(const std::vector<uint32_t> &prompt, uint32_t maxTokens, const TreePolicy &policy,
-                                  const std::function<void(uint32_t)> &emit, const SamplingParams &sampling,
-                                  const std::function<void()> &beforeChunk) {
-  Result result;
+GenerationStats Session::generate(const std::vector<uint32_t> &prompt, uint32_t maxTokens, const TreePolicy &policy,
+                                  const std::function<bool(uint32_t)> &emit, const SamplingParams &sampling,
+                                  const std::function<bool()> &beforeChunk) {
   try {
-    result.cachedTokens = resume(prompt);
-    result.stats = speculator_.generate(prompt, maxTokens, policy, emit, sampling, result.cachedTokens,
-                                        [&] {
-                                          engine_.saveSnapshot(promptSnap_);
-                                          draft_.saveSnapshot(draftPromptSnap_);
-                                        },
-                                        beforeChunk);
-    liveValid_ = engine_.position() == draft_.contextLength();
-  } catch (const StopEarly &) {
-    abandonReply(); // the snapshot stays: nothing after it was saved changed what it relies on
+    const uint32_t cachedTokens = resume(prompt);
+    const GenerationStats stats = speculator_.generate(
+        prompt, maxTokens, policy, emit, sampling, cachedTokens,
+        [&] {
+          engine_.saveSnapshot(promptSnap_);
+          draft_.saveSnapshot(draftPromptSnap_);
+        },
+        beforeChunk);
+    // A cancelled generation leaves part of a prompt, or a state that usually goes past the end of the reply, so the
+    // next turn starts from the snapshot. What the snapshot relies on has not changed since it was saved.
+    liveValid_ = !stats.cancelled && engine_.position() == draft_.contextLength();
+    return stats;
   } catch (...) {
     abandonReply();
     promptSnap_.clear();
     throw;
   }
-  return result;
 }
 
 } // namespace q4e
