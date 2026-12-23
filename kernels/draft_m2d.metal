@@ -1,4 +1,5 @@
-// Metal 4 matmul2d(16, 32, 16) BF16-activation draft kernels (AF4G64 body, AF4G32 head).
+// The DFlash2 draft (docs/spec/quant_draft_verify.md §2) on Metal 4 matmul2d(16, 32, 16), with BF16 activations
+// and 4-bit weights: AF4G64 body, AF4G32 head.
 // Lane quad mapping for Apple10 matmul2d(16, 32, 16) follows splash
 // (https://github.com/incoai/splash, Apache-2.0, runtime/metal/kernels/common/matmul_lanes.h).
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -450,7 +451,7 @@ kernel void draft_bf16_conv1_rms(device const bfloat *in [[buffer(0)]], device c
 // Grid: (rows, 18) of 64 threads.
 kernel void draft_bf16_qk_prepare(device bfloat *qkv [[buffer(0)]], device const float *qw [[buffer(1)]],
                                   device const float *kw [[buffer(2)]], device const float *invFreq [[buffer(3)]],
-                                  constant uint &position [[buffer(4)]],
+                                  constant DraftStart &start [[buffer(4)]],
                                   uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
   threadgroup float partial[2];
   const bool isK = g.y >= 16u;
@@ -463,7 +464,7 @@ kernel void draft_bf16_qk_prepare(device bfloat *qkv [[buffer(0)]], device const
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float inv = rsqrt((partial[0] + partial[1]) / 128.0f + 1e-6f);
   const float n0 = v0 * inv * w[t], n1 = v1 * inv * w[t + 64u];
-  const float angle = float(position + g.x) * invFreq[t];
+  const float angle = float(start.position + start.rows + g.x) * invFreq[t];
   const float c = precise::cos(angle), sn = precise::sin(angle);
   h[t] = bfloat(n0 * c - n1 * sn);
   h[t + 64u] = bfloat(n1 * c + n0 * sn);
@@ -476,9 +477,10 @@ kernel void draft_bf16_ctx_kv_store_all5(device const bfloat *ctxKvAll [[buffer(
                                          device const float *invFreq [[buffer(2)]],
                                          device bfloat *ringKAll [[buffer(3)]],
                                          device bfloat *ringVAll [[buffer(4)]],
-                                         constant DraftRingArgs &a [[buffer(5)]],
+                                         constant DraftStart &a [[buffer(5)]],
                                          uint2 g [[threadgroup_position_in_grid]],
                                          uint t [[thread_index_in_threadgroup]]) {
+  if (g.x >= a.rows) return;
   threadgroup float partial[2];
   const uint r = g.x, layer = g.y >> 1, kh = g.y & 1u;
   device const bfloat *kIn = ctxKvAll + ulong(r) * 2560u + layer * 512u + kh * 128u;
@@ -505,7 +507,7 @@ kernel void draft_bf16_ctx_kv_store_all5(device const bfloat *ctxKvAll [[buffer(
 // BF16 draft attention over BF16 ringK/ringV + fused qkv [rows][2560]. Grid: (rows, 4) of 256 threads.
 kernel void draft_bf16_attention(device const bfloat *qkv [[buffer(0)]], device const bfloat *ringK [[buffer(1)]],
                                  device const bfloat *ringV [[buffer(2)]], device bfloat *out [[buffer(3)]],
-                                 constant DraftAttnArgs &a [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
+                                 constant DraftStart &a [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
                                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float sm[8][4];
   threadgroup float sd[8][4];
@@ -520,9 +522,10 @@ kernel void draft_bf16_attention(device const bfloat *qkv [[buffer(0)]], device 
     m[hh] = -INFINITY;
     den[hh] = 0.0f;
   }
-  const uint end = a.position + r + 1u;
+  const uint position = a.position + a.rows;
+  const uint end = position + r + 1u;
   const uint first = end > 2048u ? end - 2048u : 0u;
-  const uint context = a.position - first, total = context + r + 1u;
+  const uint context = position - first, total = context + r + 1u;
   const uint kvOff = kh * 128u;
   for (uint j = sg; j < total; j += 8u) {
     const uint ringSlot = (first + j) & 2047u;
@@ -565,13 +568,6 @@ kernel void draft_bf16_attention(device const bfloat *qkv [[buffer(0)]], device 
     }
     ((device bfloat4 *)(out + ulong(r) * 2048u + (hBase + hh) * 128u))[lane] = bfloat4(sum / dsum);
   }
-}
-
-// Convert F32 captures [rows][width] -> BF16 [rows][width], optionally gathering by row indices.
-kernel void draft_cap_to_bf16(device const float *src [[buffer(0)]], device bfloat *dst [[buffer(1)]],
-                              constant uint &n4 [[buffer(2)]], uint e [[thread_position_in_grid]]) {
-  if (e >= n4) return;
-  ((device bfloat4 *)dst)[e] = bfloat4(((device const float4 *)src)[e]);
 }
 
 inline bool m2d_ranks_before(float va, uint ia, float vb, uint ib) { return va > vb || (va == vb && ia < ib); }
@@ -674,258 +670,40 @@ kernel void draft_topk16_merge256(device const uint *tmpIds [[buffer(0)]], devic
   }
 }
 
-// ============================================================================
-// Draft-ahead tail kernels (submitted immediately behind target verify so the
-// GPU begins the next cycle's draft with zero CPU/GPU bubble).
-// ============================================================================
-struct DraftAheadState {
-  uint acceptedCount;
-  uint nextAnchor;
-  uint nextPos;
-  uint oldPos;
-  uint path[16];
-};
-
-// 1 TG of 512 threads: thread 0 walks target argmax vs verify tree to determine
-// accepted path & next anchor, then all 512 threads copy the BF16 embedding of
-// nextAnchor into bHIn[0] (2048 bfloats = 512 bfloat4s).
-kernel void draft_ahead_accept_embed(device const uint *argmax [[buffer(0)]],
-                                     device const ushort *embd [[buffer(1)]],
-                                     device DraftAheadState *state [[buffer(2)]],
-                                     device bfloat *bHIn [[buffer(3)]],
-                                     constant DraftAheadTree &tree [[buffer(4)]],
-                                     uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup uint sAnchor[1];
-  if (tid == 0) {
-    const uint maxAccept = tree.maxAccept > 0u ? tree.maxAccept : tree.rows;
-    uint n = 1;
-    state->path[0] = 0;
-    for (; n < maxAccept;) {
-      const uint tail = state->path[n - 1];
-      const uint pick = argmax[tail];
-      if (pick == 248044u || pick == 248046u) break;
-      bool grew = false;
-      for (uint r = tail + 1; r < tree.rows; ++r) {
-        if (tree.parents[r] == int(tail) && tree.tokens[r] == pick) {
-          state->path[n++] = r;
-          grew = true;
-          break;
-        }
-      }
-      if (!grew) break;
-    }
-    const uint nextTok = argmax[state->path[n - 1]];
-    state->acceptedCount = n;
-    state->nextAnchor = nextTok;
-    state->oldPos = tree.oldPos;
-    state->nextPos = tree.oldPos + n;
-    sAnchor[0] = nextTok < tree.vocab ? nextTok : 0u;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const ulong rowBase = ulong(sAnchor[0]) * 2048u;
-  ((device bfloat4 *)bHIn)[tid] = ((device const bfloat4 *)(embd + rowBase))[tid];
-}
-
-// Gather accepted target capture rows into BF16 bCap. Grid: threads (2560, treeRows).
-kernel void draft_ahead_gather_cap(device const float *captures [[buffer(0)]],
-                                   device const DraftAheadState *state [[buffer(1)]],
-                                   device bfloat *bCap [[buffer(2)]],
-                                   uint2 gid [[thread_position_in_grid]]) {
-  if (gid.y >= state->acceptedCount || gid.x >= 2560u) return;
-  const uint srcRow = state->path[gid.y];
-  const float4 v = ((device const float4 *)(captures + ulong(srcRow) * 10240u))[gid.x];
-  ((device bfloat4 *)(bCap + ulong(gid.y) * 10240u))[gid.x] = bfloat4(v);
-}
-
-// Dynamic-batch AF4G64 matmul for addContextAhead (batch = state->acceptedCount).
-kernel void draft_m2d_af4_ahead_sg8_r8(device const uchar *W [[buffer(0)]], device const bfloat *X [[buffer(1)]],
-                                       device uchar *Y [[buffer(2)]],
-                                       device const DraftAheadState *state [[buffer(3)]],
-                                       constant DraftM2dArgs &aIn [[buffer(4)]],
-                                       uint tgX [[threadgroup_position_in_grid]],
-                                       uint sg [[simdgroup_index_in_threadgroup]],
-                                       uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float parts[8 * 256];
-  DraftM2dArgs a = aIn;
-  a.batch = state->acceptedCount;
-  draft_m2d_af4_impl<8, 0, 8>(W, X, Y, nullptr, a, tgX, sg, lane, parts);
-}
-
-kernel void draft_m2d_af4_ahead_sg8_r16(device const uchar *W [[buffer(0)]], device const bfloat *X [[buffer(1)]],
-                                        device uchar *Y [[buffer(2)]],
-                                        device const DraftAheadState *state [[buffer(3)]],
-                                        constant DraftM2dArgs &aIn [[buffer(4)]],
-                                        uint tgX [[threadgroup_position_in_grid]],
-                                        uint sg [[simdgroup_index_in_threadgroup]],
-                                        uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float parts[8 * 512];
-  DraftM2dArgs a = aIn;
-  a.batch = state->acceptedCount;
-  draft_m2d_af4_impl<8, 0, 16>(W, X, Y, nullptr, a, tgX, sg, lane, parts);
-}
-
-// Dynamic-batch BF16 RMSNorm (skips rows >= state->acceptedCount).
-kernel void draft_bf16_rms_ahead(device const bfloat *x [[buffer(0)]], device const float *w [[buffer(1)]],
-                                 device bfloat *out [[buffer(2)]],
-                                 device const DraftAheadState *state [[buffer(3)]],
-                                 constant RmsArgs &a [[buffer(4)]],
-                                 uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
-  if (row >= state->acceptedCount) return;
-  threadgroup float partial[8];
-  const uint n4 = a.width >> 2;
-  device const bfloat4 *xr = (device const bfloat4 *)(x + ulong(row) * a.width);
-  device const float4 *wr = (device const float4 *)w;
-  device bfloat4 *orow = (device bfloat4 *)(out + ulong(row) * a.width);
-  float s = 0.0f;
-  for (uint i = t; i < n4; i += 256u) {
-    const float4 v = float4(xr[i]);
-    s += dot(v, v);
-  }
-  s = simd_sum(s);
-  if ((t & 31u) == 0) partial[t >> 5] = s;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float total = 0.0f;
-  for (uint i = 0; i < 8u; ++i) total += partial[i];
-  const float inv = rsqrt(total / float(a.width) + a.eps);
-  for (uint i = t; i < n4; i += 256u) orow[i] = bfloat4(float4(xr[i]) * inv * wr[i]);
-}
-
-// Dynamic-batch fused 5-layer context KV norm+RoPE+ring store. Grid: (treeRows, 10) of 64 threads.
-kernel void draft_bf16_ctx_kv_store_all5_ahead(device const bfloat *ctxKvAll [[buffer(0)]],
-                                               device const float *kwAll [[buffer(1)]],
-                                               device const float *invFreq [[buffer(2)]],
-                                               device bfloat *ringKAll [[buffer(3)]],
-                                               device bfloat *ringVAll [[buffer(4)]],
-                                               device const DraftAheadState *state [[buffer(5)]],
-                                               uint2 g [[threadgroup_position_in_grid]],
-                                               uint t [[thread_index_in_threadgroup]]) {
-  if (g.x >= state->acceptedCount) return;
-  threadgroup float partial[2];
-  const uint r = g.x, layer = g.y >> 1, kh = g.y & 1u;
-  const uint pos = state->oldPos;
-  device const bfloat *kIn = ctxKvAll + ulong(r) * 2560u + layer * 512u + kh * 128u;
-  device const bfloat *vIn = ctxKvAll + ulong(r) * 2560u + layer * 512u + 256u + kh * 128u;
-  device const float *kw = kwAll + layer * 128u;
-  const float v0 = float(kIn[t]), v1 = float(kIn[t + 64u]);
-  float s = simd_sum(v0 * v0 + v1 * v1);
-  if ((t & 31u) == 0) partial[t >> 5] = s;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float inv = rsqrt((partial[0] + partial[1]) / 128.0f + 1e-6f);
-  const float n0 = v0 * inv * kw[t], n1 = v1 * inv * kw[t + 64u];
-  const float angle = float(pos + r) * invFreq[t];
-  const float c = precise::cos(angle), sn = precise::sin(angle);
-  const ulong slot = (pos + r) & 2047u;
-  const ulong layerOff = ulong(layer) * (2048u * 256u);
-  device bfloat *kOut = ringKAll + layerOff + slot * 256u + kh * 128u;
-  device bfloat *vOut = ringVAll + layerOff + slot * 256u + kh * 128u;
-  kOut[t] = bfloat(n0 * c - n1 * sn);
-  kOut[t + 64u] = bfloat(n1 * c + n0 * sn);
-  vOut[t] = vIn[t];
-  vOut[t + 64u] = vIn[t + 64u];
-}
-
-// Dynamic-pos BF16 Q+K RMSNorm+RoPE (reads state->nextPos).
-kernel void draft_bf16_qk_prepare_ahead(device bfloat *qkv [[buffer(0)]], device const float *qw [[buffer(1)]],
-                                        device const float *kw [[buffer(2)]], device const float *invFreq [[buffer(3)]],
-                                        device const DraftAheadState *state [[buffer(4)]],
-                                        uint2 g [[threadgroup_position_in_grid]],
-                                        uint t [[thread_index_in_threadgroup]]) {
-  threadgroup float partial[2];
-  const bool isK = g.y >= 16u;
-  const uint colOff = g.y * 128u;
-  device bfloat *h = qkv + ulong(g.x) * 2560u + colOff;
-  device const float *w = isK ? kw : qw;
-  const float v0 = float(h[t]), v1 = float(h[t + 64u]);
-  float s = simd_sum(v0 * v0 + v1 * v1);
-  if ((t & 31u) == 0) partial[t >> 5] = s;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float inv = rsqrt((partial[0] + partial[1]) / 128.0f + 1e-6f);
-  const float n0 = v0 * inv * w[t], n1 = v1 * inv * w[t + 64u];
-  const float angle = float(state->nextPos + g.x) * invFreq[t];
-  const float c = precise::cos(angle), sn = precise::sin(angle);
-  h[t] = bfloat(n0 * c - n1 * sn);
-  h[t + 64u] = bfloat(n1 * c + n0 * sn);
-}
-
-// Dynamic-pos BF16 draft attention (reads state->nextPos).
-kernel void draft_bf16_attention_ahead(device const bfloat *qkv [[buffer(0)]], device const bfloat *ringK [[buffer(1)]],
-                                       device const bfloat *ringV [[buffer(2)]], device bfloat *out [[buffer(3)]],
-                                       device const DraftAheadState *state [[buffer(4)]],
-                                       uint2 g [[threadgroup_position_in_grid]],
-                                       uint sg [[simdgroup_index_in_threadgroup]],
-                                       uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float sm[8][4];
-  threadgroup float sd[8][4];
-  threadgroup half4 sacc[8][4][32];
-  const uint r = g.x, hBase = g.y * 4u, kh = g.y >> 1;
-  const uint position = state->nextPos;
-  const float scaleLog2 = rsqrt(128.0f) * 1.4426950408889634f;
-  float4 qv[4], acc[4];
-  float m[4], den[4];
-  for (uint hh = 0; hh < 4u; ++hh) {
-    qv[hh] = float4(((device const bfloat4 *)(qkv + ulong(r) * 2560u + (hBase + hh) * 128u))[lane]) * scaleLog2;
-    acc[hh] = float4(0.0f);
-    m[hh] = -INFINITY;
-    den[hh] = 0.0f;
-  }
-  const uint end = position + r + 1u;
-  const uint first = end > 2048u ? end - 2048u : 0u;
-  const uint context = position - first, total = context + r + 1u;
-  const uint kvOff = kh * 128u;
-  for (uint j = sg; j < total; j += 8u) {
-    const uint ringSlot = (first + j) & 2047u;
-    device const bfloat4 *kr = (device const bfloat4 *)(j < context ? ringK + ulong(ringSlot) * 256u + kvOff
-                                                                    : qkv + ulong(j - context) * 2560u + 2048u + kvOff);
-    device const bfloat4 *vr = (device const bfloat4 *)(j < context ? ringV + ulong(ringSlot) * 256u + kvOff
-                                                                    : qkv + ulong(j - context) * 2560u + 2304u + kvOff);
-    const float4 kv = float4(kr[lane]);
-    const float4 vv = float4(vr[lane]);
-    for (uint hh = 0; hh < 4u; ++hh) {
-      const float s = simd_sum(dot(qv[hh], kv));
-      if (s > m[hh]) {
-        const float rescale = exp2(m[hh] - s);
-        acc[hh] *= rescale;
-        den[hh] *= rescale;
-        m[hh] = s;
-      }
-      const float p = exp2(s - m[hh]);
-      den[hh] += p;
-      acc[hh] += p * vv;
-    }
-  }
-  for (uint hh = 0; hh < 4u; ++hh) {
-    if (lane == 0) sm[sg][hh] = m[hh], sd[sg][hh] = den[hh];
-    sacc[sg][hh][lane] = half4(acc[hh] / max(den[hh], 1e-30f));
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg < 4u) {
-    const uint hh = sg;
-    float mx = -INFINITY;
-    for (uint s = 0; s < 8u; ++s) mx = max(mx, sm[s][hh]);
-    float dsum = 0.0f;
-    float4 sum = float4(0.0f);
-    for (uint s = 0; s < 8u; ++s) {
-      if (sd[s][hh] > 0.0f) {
-        const float ws = sd[s][hh] * exp2(sm[s][hh] - mx);
-        dsum += ws;
-        sum += float4(sacc[s][hh][lane]) * ws;
-      }
-    }
-    ((device bfloat4 *)(out + ulong(r) * 2048u + (hBase + hh) * 128u))[lane] = bfloat4(sum / dsum);
-  }
-}
-
-// Dynamic-anchor selector edges (reads state->nextAnchor).
-kernel void draft_edges_ahead(device const uint *ids [[buffer(0)]], device const float *sel [[buffer(1)]],
-                              device const bfloat *pred [[buffer(2)]], device const bfloat *succ [[buffer(3)]],
-                              device float *edges [[buffer(4)]], device const DraftAheadState *state [[buffer(5)]],
-                              uint3 e [[thread_position_in_grid]]) {
+// edges[p][i][c] = sum_d pred[a][d] * sel[p][d] * succ[b][d] for candidate c
+// at position p after predecessor i: the anchor (i = 0 only) at position 0, or
+// position p - 1's candidate i. Codebooks are BF16 [vocab][256].
+kernel void draft_edges(device const uint *ids [[buffer(0)]], device const float *sel [[buffer(1)]],
+                        device const bfloat *pred [[buffer(2)]], device const bfloat *succ [[buffer(3)]],
+                        device float *edges [[buffer(4)]], constant DraftStart &start [[buffer(5)]],
+                        uint3 e [[thread_position_in_grid]]) {
   const uint c = e.x, i = e.y, p = e.z;
-  if (c >= 16u || i >= 16u || p >= 7u) return;
+  if (c >= 16 || i >= 16 || p >= 7) return;
   float s = 0.0f;
   if (p > 0 || i == 0) {
-    const ulong a = p ? ids[(p - 1u) * 16u + i] : state->nextAnchor, b = ids[p * 16u + c];
-    for (uint d = 0; d < 256u; ++d) s += float(pred[a * 256u + d]) * sel[p * 256u + d] * float(succ[b * 256u + d]);
+    const ulong a = p ? ids[(p - 1) * 16 + i] : start.anchor, b = ids[p * 16 + c];
+    for (uint d = 0; d < 256; ++d) s += float(pred[a * 256 + d]) * sel[p * 256 + d] * float(succ[b * 256 + d]);
   }
-  edges[(p * 16u + i) * 16u + c] = s;
+  edges[(p * 16 + i) * 16 + c] = s;
+}
+
+// Where the target's own tokens lead through the verify tree. Grid: 1 thread.
+kernel void draft_accept(device const uint *argmax [[buffer(0)]], device DraftStart &start [[buffer(1)]],
+                         constant DraftAcceptArgs &tree [[buffer(2)]]) {
+  start.rows = acceptedPath(tree.rows, tree.most, tree.tokens, tree.parents, argmax, start.path);
+  start.position = tree.position;
+  const uint next = argmax[start.path[start.rows - 1]];
+  start.anchor = next < tree.vocab ? next : 0; // argmax_rows_v4 writes 0xFFFFFFFF when no logit is a number
+}
+
+// The captures that join the context, in order, as BF16. Grid: (2560, rows) threads.
+kernel void draft_gather(device const float4 *captures [[buffer(0)]], device bfloat4 *context [[buffer(1)]],
+                         constant DraftStart &start [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+  if (g.y < start.rows) context[ulong(g.y) * 2560 + g.x] = bfloat4(captures[ulong(start.path[g.y]) * 2560 + g.x]);
+}
+
+// The anchor's embedding as block row 0; the rows after it hold the mask token's. Grid: 512 threads.
+kernel void draft_embed_anchor(device const bfloat4 *embedding [[buffer(0)]], device bfloat4 *block [[buffer(1)]],
+                               constant DraftStart &start [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+  block[t] = embedding[ulong(start.anchor) * 512 + t];
 }

@@ -561,7 +561,7 @@ int spec(const char *argv0, const std::string &text, int count, const TreePolicy
   eo.cacheDir = gCacheDir;
   Engine engine(modelPath(), metallibPath(argv0), eo);
   Safetensors weights(draftPath());
-  DraftModel draft(engine.gpu(), weights, engine.model());
+  DraftModel draft(engine.gpu(), weights, engine.model(), engine.embedding.view);
   Speculator speculator(engine, draft);
   Tokenizer tok(engine.model());
   std::vector<uint32_t> ids;
@@ -629,7 +629,7 @@ int bench(const char *argv0, int argc, char **argv) {
   eo.cacheDir = gCacheDir;
   Engine engine(modelPath(), metallibPath(argv0), eo);
   Safetensors weights(draftPath());
-  DraftModel draft(engine.gpu(), weights, engine.model());
+  DraftModel draft(engine.gpu(), weights, engine.model(), engine.embedding.view);
   return runBench(engine, draft, o);
 }
 

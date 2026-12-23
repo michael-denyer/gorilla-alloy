@@ -487,7 +487,7 @@ int runServer(const ServerOptions &options) {
         eo.maxContext = options.maxContext;
         auto eng = std::make_unique<Engine>(options.modelPath, options.metallibPath, eo);
         auto dw = std::make_unique<Safetensors>(options.draftPath);
-        auto dr = std::make_unique<DraftModel>(eng->gpu(), *dw, eng->model());
+        auto dr = std::make_unique<DraftModel>(eng->gpu(), *dw, eng->model(), eng->embedding.view);
         auto se = std::make_unique<Session>(*eng, *dr);
         auto tok = std::make_unique<Tokenizer>(eng->model());
         se->warmup(options.policy);

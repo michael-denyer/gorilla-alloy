@@ -1,7 +1,7 @@
 // Checks what the GPU draft (src/draft.mm) proposes.
 // draft_check GGUF METALLIB DRAFT
 //   The head start: over random verify steps, proposeAhead has to follow the path the target takes and to give,
-//   bit for bit, the lattice that addContext and propose give after the same rows.
+//   bit for bit, the lattice that accept and propose give without it.
 // draft_check GGUF METALLIB DRAFT --reference TEXT
 //   The lattices after the target has read a text file, against the CPU reference (src/draft_ref.cpp) with the
 //   same 4-bit weights.
@@ -37,11 +37,12 @@ void addContext(Gpu &gpu, DraftModel &draft, BufView captures, uint32_t rows) {
   enc.finish();
 }
 
-DraftModel::Lattice propose(Gpu &gpu, DraftModel &draft, uint32_t anchor) {
-  Encoder enc(gpu);
-  draft.propose(enc, anchor);
-  enc.finish();
-  return draft.lattice();
+// The GPU's copy of the target's token embedding.
+BufView embeddingOf(Gpu &gpu, const GgufModel &model) {
+  const Tensor &e = model.tensor("token_embd.weight");
+  const BufView view = gpu.alloc(e.bytes, "embedding");
+  std::memcpy(view.host, e.data, e.bytes);
+  return view;
 }
 
 // A verify step at random: its tree, and the path that the target's next tokens take through it.
@@ -72,16 +73,15 @@ struct Step {
 };
 
 int headStart(Gpu &gpu, const GgufModel &model, const Safetensors &weights) {
-  DraftModel plain(gpu, weights, model), ahead(gpu, weights, model);
-  const Tensor &e = model.tensor("token_embd.weight");
-  const BufView embedding = gpu.alloc(e.bytes, "embedding");
-  std::memcpy(embedding.host, e.data, e.bytes);
-  const BufView captures = gpu.alloc(uint64_t(kRows) * W * 4, "captures"), accepted = gpu.alloc(uint64_t(kRows) * W * 4),
-                argmax = gpu.alloc(kRows * 4, "argmax");
+  const BufView embedding = embeddingOf(gpu, model);
+  DraftModel plain(gpu, weights, model, embedding), ahead(gpu, weights, model, embedding);
+  const BufView captures = gpu.alloc(uint64_t(kRows) * W * 4, "captures"), argmax = gpu.alloc(kRows * 4, "argmax"),
+                copied = gpu.alloc(uint64_t(kRows) * W * 4, "copied");
   auto *next = reinterpret_cast<uint32_t *>(argmax.host);
   std::mt19937 rng(1);
   const auto fill = [&] {
-    for (uint32_t i = 0; i < kRows * W; ++i) reinterpret_cast<float *>(captures.host)[i] = float(int32_t(rng())) * 0x1p-31f;
+    auto *values = reinterpret_cast<float *>(captures.host);
+    for (uint32_t i = 0; i < kRows * W; ++i) values[i] = float(int32_t(rng())) * 0x1p-31f;
   };
 
   uint32_t steps = 0, differ = 0;
@@ -96,18 +96,20 @@ int headStart(Gpu &gpu, const GgufModel &model, const Safetensors &weights) {
     for (uint32_t i = 0; i < 40; ++i, ++steps) {
       const Step step(rng, next);
       fill();
+      const DraftModel::VerifyStep verify{argmax, captures, step.tokens.data(), step.parents.data(),
+                                          uint32_t(step.tokens.size())};
+      ahead.proposeAhead(verify, step.most);
+      ahead.accept(verify, step.path);
       const uint32_t rows = uint32_t(step.path.size());
-      Encoder enc(gpu);
-      ahead.proposeAhead(enc, argmax, captures, embedding, step.tokens.data(), step.parents.data(),
-                         uint32_t(step.tokens.size()), step.most);
-      enc.finish();
-      ahead.advanceContext(rows);
-      const DraftModel::Lattice a = ahead.lattice();
-
-      for (uint32_t r = 0; r < rows; ++r)
-        std::memcpy(accepted.host + uint64_t(r) * W * 4, captures.host + uint64_t(step.path[r]) * W * 4, W * 4);
-      addContext(gpu, plain, accepted, rows);
-      const DraftModel::Lattice b = propose(gpu, plain, next[step.path.back()]);
+      if (i % 2) {
+        plain.accept(verify, step.path);
+      } else { // copied here, since a kernel that gathers the wrong rows would do so in both routes
+        for (uint32_t r = 0; r < rows; ++r)
+          std::memcpy(copied.host + uint64_t(r) * W * 4, captures.host + uint64_t(step.path[r]) * W * 4, W * 4);
+        addContext(gpu, plain, copied, rows);
+      }
+      const uint32_t anchor = next[step.path.back()];
+      const DraftModel::Lattice a = ahead.propose(anchor), b = plain.propose(anchor);
       differ += std::memcmp(&a, &b, sizeof a) != 0;
     }
   }
@@ -122,7 +124,7 @@ double gap(double a, double b) {
 
 int againstReference(const char *gguf, const char *metallib, const Safetensors &weights, const char *textPath) {
   Engine engine(gguf, metallib);
-  DraftModel draft(engine.gpu(), weights, engine.model());
+  DraftModel draft(engine.gpu(), weights, engine.model(), engine.embedding.view);
   ref::Draft reference(weights, engine.model());
   reference.narrow = reference.fourBit = true;
   std::ifstream in(textPath, std::ios::binary);
@@ -144,7 +146,7 @@ int againstReference(const char *gguf, const char *metallib, const Safetensors &
       addContext(engine.gpu(), draft, engine.s.captures, rows);
     }
     const uint32_t anchor = tokens[position];
-    const DraftModel::Lattice lattice = propose(engine.gpu(), draft, anchor);
+    const DraftModel::Lattice lattice = draft.propose(anchor);
     reference.propose(anchor);
     double logitGap = 0, logitTop = 0, edgeGap = 0, edgeTop = 0;
     for (uint32_t p = 0; p < P; ++p)
@@ -182,14 +184,14 @@ int dump(Gpu &gpu, const GgufModel &model, const Safetensors &weights, const cha
   std::vector<uint32_t> tokens(total);
   in.read(reinterpret_cast<char *>(tokens.data()), std::streamsize(total) * 4);
 
-  DraftModel draft(gpu, weights, model);
+  DraftModel draft(gpu, weights, model, embeddingOf(gpu, model));
   const BufView captures = gpu.alloc(W * 4, "captures");
   std::ofstream out(outPath, std::ios::binary);
   header[0] = 0x4C443451;
   out.write(reinterpret_cast<const char *>(header), sizeof header);
   for (uint32_t a = 0; a + 1 < total; ++a) {
     if (a >= prompt) {
-      const DraftModel::Lattice lattice = propose(gpu, draft, tokens[a]);
+      const DraftModel::Lattice lattice = draft.propose(tokens[a]);
       out.write(reinterpret_cast<const char *>(&a), sizeof a);
       out.write(reinterpret_cast<const char *>(&lattice), sizeof lattice);
     }

@@ -465,9 +465,7 @@ def main():
     max_toks_match = 48
 
     print("[1/12] Running gorilla-alloy spec reference for T=0 exact match...", flush=True)
-    spec_text, spec_ids = run_q4e_spec(
-        q4e_bin, prompt_text, max_toks_match, args.rows, args.lookup_rows, model_flags
-    )
+    spec_text, spec_ids = run_q4e_spec(q4e_bin, prompt_text, max_toks_match, args.rows, args.lookup_rows, model_flags)
     print(f"      gorilla-alloy spec produced {len(spec_ids)} tokens ({len(spec_text)} chars)", flush=True)
 
     port = args.port or pick_free_port(args.host)

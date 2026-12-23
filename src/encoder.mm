@@ -65,6 +65,12 @@ void Encoder::dispatch(const std::string &kernel, std::initializer_list<BufView>
   if (gpu_.profiling && gpu_.afterDispatch) gpu_.afterDispatch(kernel, buffers, grid);
 }
 
+void Encoder::dispatch(const std::string &kernel, std::initializer_list<BufView> buffers, MTLSize grid, MTLSize group,
+                       BufView args) {
+  [enc_ setBuffer:args.buffer offset:args.offset atIndex:buffers.size()];
+  dispatch(kernel, buffers, grid, group);
+}
+
 void Encoder::dispatchThreads(const std::string &kernel, std::initializer_list<BufView> buffers, MTLSize threads,
                               MTLSize group, const void *bytes, size_t byteCount) {
   bind(kernel, buffers, bytes, byteCount);
