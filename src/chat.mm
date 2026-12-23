@@ -110,7 +110,7 @@ ChatRequest parseChatRequest(const std::string &body, const std::string &default
     }
   }
 
-  // Thinking / reasoning effort: defaults to "off" (matching q4e spec / chatTokens).
+  // Thinking / reasoning effort: defaults to "off" (matching gorilla-alloy spec / chatTokens).
   bool explicitEffort = false;
   if (const JsonValue *v = root.get("reasoning_effort"); v && !v->isNull()) {
     if (!v->isString()) throw std::runtime_error("reasoning_effort must be a string");

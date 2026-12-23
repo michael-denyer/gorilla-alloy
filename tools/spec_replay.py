@@ -1,9 +1,9 @@
-# Replays speculative decoding cycles offline from `q4e ref-target-dump` and
-# `q4e ref-draft-dump` files: a selector chain and a best-first tree of the
+# Replays speculative decoding cycles offline from `gorilla-alloy ref-target-dump` and
+# `gorilla-alloy ref-draft-dump` files: a selector chain and a best-first tree of the
 # draft's lattice, at several row budgets, walked by the target's greedy tokens.
 # python3 -I tools/spec_replay.py TARGET_DUMP DRAFT_DUMP [ROWS ...]
 # With --emit-trees OUT POLICY CYCLES (POLICY "chain" or a row budget) it also
-# writes the first CYCLES cycles' verify rows for `q4e ref-tree-routes`.
+# writes the first CYCLES cycles' verify rows for `gorilla-alloy ref-tree-routes`.
 import math
 import struct
 import sys

@@ -1,5 +1,5 @@
-// Feeds a target dump's tokens (`q4e ref-target-dump`) to the GPU engine, the
-// prompt in chunks of 16 as `q4e greedy` does, then one token a step. At each
+// Feeds a target dump's tokens (`gorilla-alloy ref-target-dump`) to the GPU engine, the
+// prompt in chunks of 16 as `gorilla-alloy greedy` does, then one token a step. At each
 // position it compares the GPU's captures (the mixer mix of layers 20..36)
 // with the reference's; at each generated position, the GPU's best token and
 // logit with its logit of the reference's token. Each position also counts
