@@ -55,8 +55,8 @@ public:
   // The lattice after `anchor`, the token that follows the context.
   Lattice propose(uint32_t anchor);
   // A head start on the next accept and propose, given while the target still runs `step`: the GPU itself finds
-  // the path of the target's own tokens, at most `most` rows, and goes on from it. It changes only when the work
-  // is done.
+  // the path of the target's own tokens, at most `most` rows, and goes on from it. The lattice is the same as
+  // without a head start.
   void proposeAhead(const VerifyStep &step, uint32_t most);
   // Waits for the work that is still running. Throws, as propose does, if it failed or if a head start went on
   // from another path or anchor than the reply's; the context is then wrong until a reset.
@@ -64,7 +64,7 @@ public:
 
 private:
   static constexpr uint32_t kRows = 8, kLayers = 5, kWindow = 2048, kMaxContextRows = 16;
-  static constexpr uint64_t kRingLayerBytes = uint64_t(kWindow) * 256 * 2, kRingBytes = kLayers * kRingLayerBytes;
+  static constexpr uint64_t kRingBytes = uint64_t(kLayers) * kWindow * 256 * 2;
   // Splash's narrow draft vocabulary: tokens below kNarrowLow and from kNarrowHigh.
   static constexpr uint32_t kNarrowLow = 95744, kNarrowHigh = 248000, kNarrow = 96064;
 

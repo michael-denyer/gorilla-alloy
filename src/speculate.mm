@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <numeric>
 #include <stdexcept>
 
@@ -350,8 +349,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   // Each cycle verifies a tree of the draft's proposal in one step of the target and commits the
   // path the target agrees with. Greedy decoding gives the draft a head start behind that step.
   // Sampling finds the path on the CPU, so its next proposal waits.
-  const auto more = [&] { return !done && target_.position() + Engine::kMaxRows <= target_.maxContext(); };
-  while (more()) {
+  while (!done && target_.position() + Engine::kMaxRows <= target_.maxContext()) {
     const auto c0 = Clock::now();
     const DraftModel::Lattice lat = draft_.propose(next);
     const auto c1 = Clock::now();
@@ -368,7 +366,8 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     Encoder verify(target_);
     target_.encode(verify, tree.tokens.data(), rows, tree.parents.data());
     const Encoder::AsyncTicket verifying = verify.commitAsync();
-    const DraftModel::VerifyStep step{target_.s.argmax, target_.s.captures, tree.tokens.data(), tree.parents.data(), rows};
+    const DraftModel::VerifyStep step{target_.s.argmax, target_.s.captures, tree.tokens.data(), tree.parents.data(),
+                                      rows};
     if (!sampleMode) draft_.proposeAhead(step, maxAccept);
     const double verifyGpu = verifying.wait();
     observeStepCost(rows, verifyGpu, draftSec);

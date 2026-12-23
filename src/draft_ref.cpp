@@ -2,7 +2,6 @@
 
 #include "dequant.hpp"
 #include "model_shapes.hpp"
-#include "reference.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -237,7 +236,7 @@ std::vector<uint32_t> Draft::propose(uint32_t anchor) {
   const Tensor &head = target_.tensor("output.weight");
   const uint64_t V = head.dims[1];
   logits_.assign(P * V, -INFINITY);
-  const auto score = [&](uint64_t first, uint64_t count) {
+  const auto fillLogits = [&](uint64_t first, uint64_t count) {
     const auto part = product(count, H, normed.data(), P, [&](uint64_t n, float *row) {
       dequantizeRow(head, first + n, row);
       if (fourBit) quantize(row, H, 32);
@@ -245,10 +244,10 @@ std::vector<uint32_t> Draft::propose(uint32_t anchor) {
     for (uint32_t p = 0; p < P; ++p) std::copy_n(&part[p * count], count, &logits_[p * V + first]);
   };
   if (narrow) {
-    score(0, 95744);
-    score(248000, V - 248000);
+    fillLogits(0, 95744);
+    fillLogits(248000, V - 248000);
   } else {
-    score(0, V);
+    fillLogits(0, V);
   }
   sel_ = mv("candidate_selector.hidden_projection.weight", kSel, H, normed.data(), P);
   top16.assign(P, {});

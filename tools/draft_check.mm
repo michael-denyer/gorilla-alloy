@@ -235,16 +235,17 @@ int dump(Gpu &gpu, const GgufModel &model, const Safetensors &weights, const cha
 
 int main(int argc, char **argv) {
   const std::string mode = argc > 4 ? argv[4] : "";
-  if (argc != (mode.empty() ? 4 : mode == "--reference" ? 6 : mode == "--dump" ? 7 : 0)) {
+  const bool toReference = argc == 6 && mode == "--reference", toDump = argc == 7 && mode == "--dump";
+  if (argc != 4 && !toReference && !toDump) {
     std::fprintf(stderr, "usage: draft_check GGUF METALLIB DRAFT [--reference TEXT | --dump TARGET_DUMP OUT]\n");
     return 2;
   }
   try {
     const Safetensors weights(argv[3]);
-    if (mode == "--reference") return againstReference(argv[1], argv[2], weights, argv[5]);
+    if (toReference) return againstReference(argv[1], argv[2], weights, argv[5]);
     const GgufModel model(argv[1]);
     Gpu gpu(argv[2]);
-    if (mode == "--dump") return dump(gpu, model, weights, argv[5], argv[6]);
+    if (toDump) return dump(gpu, model, weights, argv[5], argv[6]);
     return headStart(gpu, model, weights);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "draft_check: %s\n", e.what());

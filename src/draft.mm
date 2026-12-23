@@ -119,6 +119,12 @@ void rmsBf16(Encoder &enc, BufView x, BufView w, BufView out, uint32_t rows, uin
   enc.dispatch("draft_bf16_rms", {x, w, out}, MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
 }
 
+void m2d(Encoder &enc, const char *kernel, std::initializer_list<BufView> buffers, uint32_t K, uint32_t N,
+         uint32_t rows) {
+  const DraftM2dArgs a{K, N, rows, K, N};
+  enc.dispatch(kernel, buffers, MTLSizeMake(N / 32u, 1, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
+}
+
 void conv1RmsBf16(Encoder &enc, BufView in, BufView dyn, BufView base, BufView res, BufView w, BufView hOut,
                   BufView normed, uint32_t rows) {
   enc.dispatch("draft_bf16_conv1_rms", {in, dyn, base, res, w, hOut, normed}, MTLSizeMake(rows, 1, 1),
@@ -243,8 +249,8 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
     l.gate = loadAf4(b + "mlp.gate_proj.weight", kInter, H);
     l.up = loadAf4(b + "mlp.up_proj.weight", kInter, H);
     l.down = loadAf4(b + "mlp.down_proj.weight", H, kInter);
-    l.ringK = {ringKAll_.buffer, ringKAll_.offset + L * kRingLayerBytes, ringKAll_.host + L * kRingLayerBytes};
-    l.ringV = {ringVAll_.buffer, ringVAll_.offset + L * kRingLayerBytes, ringVAll_.host + L * kRingLayerBytes};
+    l.ringK = atBf16(ringKAll_, uint64_t(L) * kWindow * kKv);
+    l.ringV = atBf16(ringVAll_, uint64_t(L) * kWindow * kKv);
     l.inNorm = f32(b + "input_layernorm.weight", {H});
     l.postNorm = f32(b + "post_attention_layernorm.weight", {H});
     l.qNorm = f32(b + "self_attn.q_norm.weight", {128});
@@ -332,16 +338,12 @@ void DraftModel::dispatchFrom(Encoder &enc, const DraftStart *known, const char 
 // Adds the start's captures to the context. `rows` is at least their number; the rows past them are computed and
 // not stored.
 void DraftModel::encodeContext(Encoder &enc, const DraftStart *known, BufView captures, uint32_t rows) const {
-  const auto matAf4 = [&](const Af4Mat &w, BufView x, BufView y) {
-    const DraftM2dArgs a{w.K, w.N, rows, w.K, w.N};
-    enc.dispatch(rows <= 8u ? "draft_m2d_af4_sg8_r8" : "draft_m2d_af4_sg8_r16", {w.tile, x, y},
-                 MTLSizeMake(w.N / 32u, 1, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
-  };
+  const char *kernel = rows <= 8u ? "draft_m2d_af4_sg8_r8" : "draft_m2d_af4_sg8_r16";
   dispatchFrom(enc, known, "draft_gather", {captures, bCap_}, MTLSizeMake(kCaptureWidth / 4u / 256u, rows, 1),
                MTLSizeMake(256, 1, 1));
-  matAf4(af4Fc_, bCap_, bCtxF_);
+  m2d(enc, kernel, {af4Fc_.tile, bCap_, bCtxF_}, af4Fc_.K, af4Fc_.N, rows);
   rmsBf16(enc, bCtxF_, hiddenNorm_, bCtxH_, rows, H);
-  matAf4(af4CtxKvAll_, bCtxH_, bCtxKvAll_);
+  m2d(enc, kernel, {af4CtxKvAll_.tile, bCtxH_, bCtxKvAll_}, af4CtxKvAll_.K, af4CtxKvAll_.N, rows);
   dispatchFrom(enc, known, "draft_bf16_ctx_kv_store_all5", {bCtxKvAll_, kNormAll_, invFreq_, ringKAll_, ringVAll_},
                MTLSizeMake(rows, kLayers * 2, 1), MTLSizeMake(64, 1, 1));
 }
@@ -349,13 +351,8 @@ void DraftModel::encodeContext(Encoder &enc, const DraftStart *known, BufView ca
 // The block's forward pass and the head, after the start's anchor.
 void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
   constexpr uint32_t R = kRows, P = kProposals;
-  const auto m2d = [&](const char *kernel, std::initializer_list<BufView> buffers, uint32_t K, uint32_t N,
-                       uint32_t rows) {
-    const DraftM2dArgs a{K, N, rows, K, N};
-    enc.dispatch(kernel, buffers, MTLSizeMake(N / 32u, 1, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
-  };
   const auto matAf4 = [&](const Af4Mat &w, BufView x, BufView y) {
-    m2d("draft_m2d_af4_sg8_r8", {w.tile, x, y}, w.K, w.N, R);
+    m2d(enc, "draft_m2d_af4_sg8_r8", {w.tile, x, y}, w.K, w.N, R);
   };
 
   dispatchFrom(enc, known, "draft_embed_anchor", {embedding_, bHIn_}, MTLSizeMake(2, 1, 1), MTLSizeMake(256, 1, 1));
@@ -374,20 +371,20 @@ void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
     conv1RmsBf16(enc, bO_, bDyn_, l.attnBase, L ? bH_ : bHIn_, l.postNorm, bH1_, bX_, R);
     matAf4(l.mlpDyn, bX_, bDyn_);
     convBf16(enc, bX_, bDyn_, l.mlpBase, {}, bC_, R, 0);
-    m2d("draft_m2d_af4_gate_up_silu_sg8_r8", {l.gate.tile, l.up.tile, bC_, bAct_}, H, kInter, R);
+    m2d(enc, "draft_m2d_af4_gate_up_silu_sg8_r8", {l.gate.tile, l.up.tile, bC_, bAct_}, H, kInter, R);
     matAf4(l.down, bAct_, bM_);
     conv1RmsBf16(enc, bM_, bDyn_, l.mlpBase, bH1_, last ? finalNorm_ : layers_[L + 1].inNorm, bH_,
                  last ? bNormed_ : bX_, R);
   }
 
   const BufView normedProp = atBf16(bNormed_, H); // block row 0 proposes nothing
-  m2d("draft_m2d_af4g32_f32_sg8_r8", {headM2d_, normedProp, logits_}, H, kNarrow, P);
+  m2d(enc, "draft_m2d_af4g32_f32_sg8_r8", {headM2d_, normedProp, logits_}, H, kNarrow, P);
   const TopkArgs ta{kNarrow, kNarrowLow, kNarrowHigh - kNarrowLow};
   enc.dispatch("draft_topk16_split256", {logits_, topkTmpI256_, topkTmpV256_}, MTLSizeMake(256, P, 1),
                MTLSizeMake(96, 1, 1), &ta, sizeof ta);
   enc.dispatch("draft_topk16_merge256", {topkTmpI256_, topkTmpV256_, ids_, vals_}, MTLSizeMake(P, 1, 1),
                MTLSizeMake(256, 1, 1));
-  m2d("draft_m2d_af4_f32_sg8_r8", {af4Sel_.tile, normedProp, sel_}, H, kSel, P);
+  m2d(enc, "draft_m2d_af4_f32_sg8_r8", {af4Sel_.tile, normedProp, sel_}, H, kSel, P);
   dispatchFrom(enc, known, "draft_edges", {ids_, sel_, predecessors_, successors_, edges_}, MTLSizeMake(1, 1, P),
                MTLSizeMake(16, 16, 1));
 }
