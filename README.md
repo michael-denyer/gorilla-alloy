@@ -37,7 +37,10 @@ Why use it:
 
 ### 1. The model: big brain, small active footprint
 
-![How Qwen4-35B-A3B works: 30 GDN layers and 10 attention layers, 256 Mixture-of-Experts with only 8 routed plus 1 shared expert active per token, and compact 3.5-bit weights repacked losslessly to a 12.95 GB zero-copy mmap cache](assets/diagram-model-architecture.png)
+<picture>
+  <source media="(max-width: 767px)" srcset="assets/model-phone.svg">
+  <img src="assets/model.svg" alt="How Qwen4-35B-A3B is built. Each token goes through 40 layers. Every layer first looks back at the text, with GDN in 30 layers and attention in 10, and then asks 8 of 256 experts and 1 shared expert. Layer 1 also looks up the last 2 and 3 tokens in a separate n-gram table.">
+</picture>
 
 Qwen4-35B-A3B has 35 billion parameters in total, but it only wakes up about **3 billion** of them for each token it writes:
 

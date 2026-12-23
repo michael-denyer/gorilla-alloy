@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="684" viewBox="0 0 360 684" role="img" aria-labelledby="title">
+  <title id="title">How Qwen4-35B-A3B is built</title>
+  <style>
+    :root { --card: #f7f4ef; --line: #ded6c9; --panel: #fffefb; --ink: #1c1917; --soft: #57534e;
+            --slate: #475569; --slate-bg: #e8ecf0; --orange: #c2591a; --orange-bg: #fae9dc; --teal: #0f766e; --teal-bg: #dcefec; --teal-dim: #b4d6d1 }
+    @media (prefers-color-scheme: dark) {
+      :root { --card: #15191e; --line: #333c46; --panel: #1c2127; --ink: #f3f0ea; --soft: #b3aca3;
+              --slate: #8fa0b8; --slate-bg: #262f3a; --orange: #ea8544; --orange-bg: #3b2619; --teal: #45b8ab; --teal-bg: #16302e; --teal-dim: #2a5450 }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; font-size: 13px; fill: var(--ink) }
+    .h1 { font-size: 18px; font-weight: 700 } .h2 { font-size: 15px; font-weight: 700 } .b { font-weight: 600 } .small { font-size: 12px }
+    .soft { fill: var(--soft) } .mid { text-anchor: middle } .end { text-anchor: end }
+    .slate { fill: var(--slate) } .orange { fill: var(--orange) } .teal { fill: var(--teal) }
+    .panel { fill: var(--panel); stroke: var(--line) } .arrow { stroke: var(--soft); stroke-width: 1.5; fill: none; marker-end: url(#tip) }
+  </style>
+  <defs>
+    <marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0.5 7 4 0 7.5z" class="soft"/></marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="359" height="683" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="16" y="34" class="h1">How the model is built</text>
+  <text x="16" y="56" class="soft">Each token goes through 40 layers. Only about</text>
+  <text x="16" y="74" class="soft">3 billion of the 35 billion parameters work on it.</text>
+
+  <!-- The 40 layers: every dash is one, and every fourth has attention -->
+  <rect x="16" y="92" width="60" height="30" rx="6" class="panel"/><text x="46" y="111" class="mid">Token</text>
+  <rect x="172" y="92" width="172" height="30" rx="6" class="panel"/><text x="258" y="111" class="mid">LM head: 248,320 scores</text>
+  <path d="M19.5 123v18" class="arrow"/><path d="M340.5 143v-18" class="arrow"/>
+  <path d="M16 158H343.96" stroke="var(--slate)" stroke-width="28" stroke-dasharray="6.6 1.64"/>
+  <path d="M40.72 158H343.96" stroke="var(--orange)" stroke-width="28" stroke-dasharray="6.6 26.36"/>
+  <path d="M27.5 175v14h7" stroke="var(--ink)" fill="none"/>
+  <text x="39" y="193">Layer 1 also adds a lookup of the last</text>
+  <text x="39" y="211">2 and 3 tokens in a separate n-gram table</text>
+
+  <!-- One layer, enlarged -->
+  <rect x="16" y="230" width="328" height="438" rx="8" class="panel"/>
+  <text x="30" y="256" class="h2">Inside every layer</text>
+  <text x="30" y="277" class="soft">4 streams of 2,048 values run through all</text>
+  <text x="30" y="295" class="soft">layers. Each step reads a mix of them and</text>
+  <text x="30" y="313" class="soft">adds its result.</text>
+  <path d="M31 328V654M36 328V654M41 328V654M46 328V654" stroke="var(--orange)" stroke-width="1.5"/>
+  <path d="M49 367h16" class="arrow"/><path d="M67 403h-16" class="arrow"/>
+  <path d="M49 441h16" class="arrow"/><path d="M67 494h-16" class="arrow"/>
+  <path d="M49 561h16" class="arrow"/><path d="M67 638h-16" class="arrow"/>
+
+  <text x="68" y="341" class="b">1. Look back at the text</text>
+  <rect x="68" y="351" width="262" height="68" rx="6" fill="var(--slate-bg)"/>
+  <text x="80" y="371" class="b slate">30 layers: GDN</text>
+  <text x="80" y="390">A running summary of everything</text><text x="80" y="407">so far. Its size never grows.</text>
+  <rect x="68" y="425" width="262" height="85" rx="6" fill="var(--orange-bg)"/>
+  <text x="80" y="445" class="b orange">10 layers: attention</text>
+  <text x="80" y="464">Reads every token up to 2,048,</text><text x="80" y="481">then the 512 best blocks</text><text x="80" y="498">of 4 tokens (QSA)</text>
+
+  <text x="68" y="535" class="b">2. Ask the experts</text>
+  <rect x="68" y="545" width="262" height="109" rx="6" fill="var(--teal-bg)"/>
+  <text x="80" y="565"><tspan class="b teal">8 of 256 experts</tspan>, chosen for each</text>
+  <text x="80" y="582">token, and 1 shared expert</text>
+  <path d="M80 597.25H270.5M80 603.25H270.5M80 609.25H270.5M80 615.25H270.5M80 621.25H270.5M80 627.25H270.5M80 633.25H270.5M80 639.25H270.5" stroke="var(--teal-dim)" stroke-width="4.5" stroke-dasharray="4.5 1.5"/>
+  <g class="teal">
+    <rect x="98" y="601" width="4.5" height="4.5"/><rect x="122" y="625" width="4.5" height="4.5"/><rect x="152" y="613" width="4.5" height="4.5"/><rect x="164" y="595" width="4.5" height="4.5"/>
+    <rect x="194" y="631" width="4.5" height="4.5"/><rect x="218" y="607" width="4.5" height="4.5"/><rect x="236" y="619" width="4.5" height="4.5"/><rect x="260" y="637" width="4.5" height="4.5"/>
+    <rect x="293" y="603" width="14" height="14" rx="3"/>
+  </g>
+  <text x="300" y="632" class="mid small">shared</text>
+</svg>
