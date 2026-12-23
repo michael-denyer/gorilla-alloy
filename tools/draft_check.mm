@@ -1,19 +1,24 @@
-// Checks the GPU draft (src/draft.mm) against the CPU reference's lattices.
-// draft_check GGUF METALLIB DRAFT.safetensors TARGET_DUMP DRAFT_DUMP [ANCHORS] [--four-bit] [--dump OUT]
-// TARGET_DUMP and DRAFT_DUMP come from `q4e ref-target-dump` and `q4e
-// ref-draft-dump`; the GPU builds its context from the same captures and
-// proposes at the first ANCHORS generated anchors (default 8). --four-bit
-// quantizes the draft (whose lattices then differ from the reference's);
-// --dump writes the GPU's lattices at every generated anchor as a "Q4DL"
-// file for `q4e replay`.
+// Checks what the GPU draft (src/draft.mm) proposes.
+// draft_check GGUF METALLIB DRAFT
+//   The head start: over random verify steps, proposeAhead has to follow the path the target takes and to give,
+//   bit for bit, the lattice that addContext and propose give after the same rows.
+// draft_check GGUF METALLIB DRAFT --reference TEXT
+//   The lattices after the target has read a text file, against the CPU reference (src/draft_ref.cpp) with the
+//   same 4-bit weights.
+// draft_check GGUF METALLIB DRAFT --dump TARGET_DUMP OUT
+//   Writes the lattice at every generated anchor of a `gorilla-alloy ref-target-dump` file, for its `replay`.
 #include "../src/draft.hpp"
+#include "../src/draft_ref.hpp"
 #include "../src/encoder.hpp"
+#include "../src/tokenizer.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <map>
+#include <fstream>
+#include <iterator>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -22,146 +27,195 @@ using namespace q4e;
 
 namespace {
 constexpr uint32_t P = DraftModel::kProposals, C = DraftModel::kCandidates, W = DraftModel::kCaptureWidth;
+constexpr uint32_t kRows = Engine::kMaxRows, kStops[] = {248044, 248046};
+// Of a lattice's largest value: about twice what a correct build reaches on LICENSE.
+constexpr double kReferenceLimit = 0.03;
 
-template <class T> void readAll(FILE *f, T *out, size_t n, const char *what) {
-  if (std::fread(out, sizeof(T), n, f) != n) throw std::runtime_error(std::string("short read: ") + what);
+void addContext(Gpu &gpu, DraftModel &draft, BufView captures, uint32_t rows) {
+  Encoder enc(gpu);
+  draft.addContext(enc, captures, rows);
+  enc.finish();
+}
+
+DraftModel::Lattice propose(Gpu &gpu, DraftModel &draft, uint32_t anchor) {
+  Encoder enc(gpu);
+  draft.propose(enc, anchor);
+  enc.finish();
+  return draft.lattice();
+}
+
+// A verify step at random: its tree, and the path that the target's next tokens take through it.
+struct Step {
+  std::vector<uint32_t> tokens{0}, path{0};
+  std::vector<int32_t> parents{-1};
+  uint32_t most; // rows to accept at most
+
+  Step(std::mt19937 &rng, uint32_t *next) {
+    const uint32_t rows = 1 + rng() % kRows;
+    for (uint32_t r = 0; r < rows; ++r) next[r] = rng() % kStops[0];
+    bool goesOn = true;
+    for (uint32_t r = 1; r < rows; ++r) {
+      const uint32_t tail = path.back();
+      if (goesOn && rng() % 2) {
+        if (rng() % 8 == 0) next[tail] = kStops[rng() % 2], goesOn = false; // a reply never takes a stop token's row
+        parents.push_back(int32_t(tail));
+        tokens.push_back(next[tail]);
+        if (goesOn) path.push_back(r);
+      } else {
+        parents.push_back(int32_t(rng() % r));
+        tokens.push_back(next[parents[r]] ^ 1u);
+      }
+    }
+    most = 1 + rng() % rows;
+    path.resize(std::min<size_t>(path.size(), most));
+  }
+};
+
+int headStart(Gpu &gpu, const GgufModel &model, const Safetensors &weights) {
+  DraftModel plain(gpu, weights, model, true), ahead(gpu, weights, model, true);
+  const Tensor &e = model.tensor("token_embd.weight");
+  const BufView embedding = gpu.alloc(e.bytes, "embedding");
+  std::memcpy(embedding.host, e.data, e.bytes);
+  const BufView captures = gpu.alloc(uint64_t(kRows) * W * 4, "captures"), accepted = gpu.alloc(uint64_t(kRows) * W * 4),
+                argmax = gpu.alloc(kRows * 4, "argmax");
+  auto *next = reinterpret_cast<uint32_t *>(argmax.host);
+  std::mt19937 rng(1);
+  const auto fill = [&] {
+    for (uint32_t i = 0; i < kRows * W; ++i) reinterpret_cast<float *>(captures.host)[i] = float(int32_t(rng())) * 0x1p-31f;
+  };
+
+  uint32_t steps = 0, differ = 0;
+  for (const uint32_t context : {16u, 2032u}) { // the second one's steps go past the window's 2,048 positions
+    plain.reset();
+    ahead.reset();
+    while (plain.contextLength() < context) {
+      fill();
+      addContext(gpu, plain, captures, kRows);
+      addContext(gpu, ahead, captures, kRows);
+    }
+    for (uint32_t i = 0; i < 40; ++i, ++steps) {
+      const Step step(rng, next);
+      fill();
+      const uint32_t rows = uint32_t(step.path.size());
+      Encoder enc(gpu);
+      ahead.proposeAhead(enc, argmax, captures, embedding, step.tokens.data(), step.parents.data(),
+                         uint32_t(step.tokens.size()), step.most);
+      enc.finish();
+      ahead.advanceContext(rows);
+      const DraftModel::Lattice a = ahead.lattice();
+
+      for (uint32_t r = 0; r < rows; ++r)
+        std::memcpy(accepted.host + uint64_t(r) * W * 4, captures.host + uint64_t(step.path[r]) * W * 4, W * 4);
+      addContext(gpu, plain, accepted, rows);
+      const DraftModel::Lattice b = propose(gpu, plain, next[step.path.back()]);
+      differ += std::memcmp(&a, &b, sizeof a) != 0;
+    }
+  }
+  std::printf("head start: %u of %u lattices differ from those without it\n", differ, steps);
+  return differ ? 1 : 0;
+}
+
+double gap(double a, double b) {
+  const double d = std::fabs(a - b);
+  return std::isnan(d) ? INFINITY : d;
+}
+
+int againstReference(const char *gguf, const char *metallib, const Safetensors &weights, const char *textPath) {
+  Engine engine(gguf, metallib);
+  DraftModel draft(engine.gpu(), weights, engine.model(), true);
+  ref::Draft reference(weights, engine.model());
+  reference.narrow = reference.fourBit = true;
+  std::ifstream in(textPath, std::ios::binary);
+  if (!in) throw std::runtime_error(std::string("cannot read ") + textPath);
+  const std::vector<uint32_t> tokens =
+      chatTokens(Tokenizer(engine.model()), {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()});
+
+  // A block that the window's end cuts through starts at 2,044, and from 2,060 on the ring has been written over.
+  double worst = 0;
+  uint32_t anchors = 0;
+  engine.reset();
+  for (const uint32_t position : {20u, 45u, 400u, 2044u, 2060u, 2100u}) {
+    if (position >= tokens.size()) throw std::runtime_error("the text is too short");
+    while (draft.contextLength() < position) {
+      const uint32_t at = draft.contextLength(), rows = std::min(kRows, position - at);
+      engine.forward(&tokens[at], rows);
+      engine.accept(rows);
+      reference.addContext(at, reinterpret_cast<const float *>(engine.s.captures.host), rows);
+      addContext(engine.gpu(), draft, engine.s.captures, rows);
+    }
+    const uint32_t anchor = tokens[position];
+    const DraftModel::Lattice lattice = propose(engine.gpu(), draft, anchor);
+    reference.propose(anchor);
+    double logitGap = 0, logitTop = 0, edgeGap = 0, edgeTop = 0;
+    for (uint32_t p = 0; p < P; ++p)
+      for (uint32_t c = 0; c < C; ++c) {
+        // The token's own logit, and that of the token the reference ranks here: no better one may be missing.
+        const uint32_t token = lattice.ids[p][c];
+        const double logit = lattice.logits[p][c], ranked = reference.top16Logits[p][c];
+        logitTop = std::max(logitTop, std::fabs(ranked));
+        logitGap = std::max({logitGap, gap(logit, reference.logit(p, token)), gap(logit, ranked)});
+        for (uint32_t i = 0; i < (p ? C : 1u); ++i) {
+          const double edge = reference.edge(p, p ? lattice.ids[p - 1][i] : anchor, token);
+          edgeTop = std::max(edgeTop, std::fabs(edge));
+          edgeGap = std::max(edgeGap, gap(lattice.edges[p][i][c], edge));
+        }
+      }
+    logitGap /= logitTop, edgeGap /= edgeTop;
+    std::printf("position %4u: logits off by up to %.2f%% of the largest, edges by %.2f%%\n", position, logitGap * 100,
+                edgeGap * 100);
+    worst = std::max({worst, logitGap, edgeGap});
+    ++anchors;
+  }
+  const bool ok = worst <= kReferenceLimit;
+  std::printf("%u lattices against the CPU reference: worst %.2f%% (limit %.0f%%)  %s\n", anchors, worst * 100,
+              kReferenceLimit * 100, ok ? "ok" : "FAILED");
+  return ok ? 0 : 1;
+}
+
+// Q4DL: prompt length, token count, then per anchor a: a and its lattice, as `gorilla-alloy ref-draft-dump` writes them.
+int dump(Gpu &gpu, const GgufModel &model, const Safetensors &weights, const char *targetPath, const char *outPath) {
+  std::ifstream in(targetPath, std::ios::binary);
+  uint32_t header[3] = {};
+  in.read(reinterpret_cast<char *>(header), sizeof header);
+  if (header[0] != 0x44543451 && header[0] != 0x45543451) throw std::runtime_error("not a target dump");
+  const uint32_t prompt = header[1], total = header[2];
+  std::vector<uint32_t> tokens(total);
+  in.read(reinterpret_cast<char *>(tokens.data()), std::streamsize(total) * 4);
+
+  DraftModel draft(gpu, weights, model, true);
+  const BufView captures = gpu.alloc(W * 4, "captures");
+  std::ofstream out(outPath, std::ios::binary);
+  header[0] = 0x4C443451;
+  out.write(reinterpret_cast<const char *>(header), sizeof header);
+  for (uint32_t a = 0; a + 1 < total; ++a) {
+    if (a >= prompt) {
+      const DraftModel::Lattice lattice = propose(gpu, draft, tokens[a]);
+      out.write(reinterpret_cast<const char *>(&a), sizeof a);
+      out.write(reinterpret_cast<const char *>(&lattice), sizeof lattice);
+    }
+    in.read(reinterpret_cast<char *>(captures.host), W * 4);
+    addContext(gpu, draft, captures, 1);
+  }
+  if (!in || !out.flush()) throw std::runtime_error("a short target dump, or no room for the lattices");
+  return 0;
 }
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc < 6) {
-    std::fprintf(stderr, "usage: draft_check GGUF METALLIB DRAFT TARGET_DUMP DRAFT_DUMP [ANCHORS]\n");
+  const std::string mode = argc > 4 ? argv[4] : "";
+  if (argc != (mode.empty() ? 4 : mode == "--reference" ? 6 : mode == "--dump" ? 7 : 0)) {
+    std::fprintf(stderr, "usage: draft_check GGUF METALLIB DRAFT [--reference TEXT | --dump TARGET_DUMP OUT]\n");
     return 2;
   }
-  int count = 8;
-  bool fourBit = false;
-  const char *dumpPath = nullptr;
-  for (int i = 6; i < argc; ++i) {
-    const std::string a = argv[i];
-    if (a == "--four-bit")
-      fourBit = true;
-    else if (a == "--dump" && i + 1 < argc)
-      dumpPath = argv[++i];
-    else
-      count = std::atoi(argv[i]);
+  try {
+    const Safetensors weights(argv[3]);
+    if (mode == "--reference") return againstReference(argv[1], argv[2], weights, argv[5]);
+    const GgufModel model(argv[1]);
+    Gpu gpu(argv[2]);
+    if (mode == "--dump") return dump(gpu, model, weights, argv[5], argv[6]);
+    return headStart(gpu, model, weights);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "draft_check: %s\n", e.what());
+    return 1;
   }
-  FILE *tf = std::fopen(argv[4], "rb");
-  if (!tf) throw std::runtime_error("cannot open target dump");
-  uint32_t th[3];
-  readAll(tf, th, 3, "target header");
-  if (th[0] != 0x44543451 && th[0] != 0x45543451) throw std::runtime_error("not a target dump");
-  const uint32_t prompt = th[1], total = th[2];
-  std::vector<uint32_t> tokens(total);
-  std::vector<float> caps(uint64_t(total - 1) * W);
-  readAll(tf, tokens.data(), total, "tokens");
-  readAll(tf, caps.data(), caps.size(), "captures");
-  std::fclose(tf);
-
-  FILE *df = std::fopen(argv[5], "rb");
-  if (!df) throw std::runtime_error("cannot open draft dump");
-  uint32_t dh[3];
-  readAll(df, dh, 3, "draft header");
-  if (dh[0] != 0x4C443451 || dh[1] != prompt || dh[2] != total) throw std::runtime_error("draft dump mismatch");
-  std::map<uint32_t, DraftModel::Lattice> ref;
-  for (;;) {
-    uint32_t a;
-    if (std::fread(&a, 4, 1, df) != 1) break;
-    DraftModel::Lattice l;
-    readAll(df, &l.ids[0][0], P * C, "ids");
-    readAll(df, &l.logits[0][0], P * C, "logits");
-    readAll(df, &l.edges[0][0][0], P * C * C, "edges");
-    ref[a] = l;
-  }
-  std::fclose(df);
-
-  GgufModel model(argv[1]);
-  Gpu gpu(argv[2]);
-  Safetensors weights(argv[3]);
-  DraftModel draft(gpu, weights, model, fourBit);
-  FILE *dump = dumpPath ? std::fopen(dumpPath, "wb") : nullptr;
-  if (dumpPath && !dump) throw std::runtime_error("cannot write the lattice dump");
-  if (dump) {
-    const uint32_t header[3] = {0x4C443451, prompt, total};
-    std::fwrite(header, 4, 3, dump);
-    count = int(total - prompt);
-  }
-  BufView capBuf = gpu.alloc(uint64_t(DraftModel::kMaxContextRows) * W * 4, "captures");
-  const auto addContext = [&](uint32_t from, uint32_t rows) {
-    std::memcpy(capBuf.host, &caps[uint64_t(from) * W], uint64_t(rows) * W * 4);
-    Encoder enc(gpu);
-    draft.addContext(enc, capBuf, rows);
-    enc.finish();
-  };
-  for (uint32_t p = 0; p < prompt; p += DraftModel::kMaxContextRows)
-    addContext(p, std::min(DraftModel::kMaxContextRows, prompt - p));
-
-  int bad = 0, checked = 0;
-  double worstLogit = 0, worstEdge = 0;
-  for (uint32_t a = prompt; a < prompt + uint32_t(count) && a + 1 < total; ++a) {
-    const auto it = ref.find(a);
-    if (it == ref.end() && !dump) {
-      std::printf("anchor %u: not in the draft dump yet\n", a);
-      break;
-    }
-    Encoder enc(gpu);
-    draft.propose(enc, tokens[a]);
-    const double seconds = enc.finish();
-    const DraftModel::Lattice g = draft.lattice();
-    if (dump) {
-      std::fwrite(&a, 4, 1, dump);
-      std::fwrite(g.ids, 4, P * C, dump);
-      std::fwrite(g.logits, 4, P * C, dump);
-      std::fwrite(g.edges, 4, P * C * C, dump);
-    }
-    if (it == ref.end()) {
-      addContext(a, 1);
-      continue;
-    }
-    const DraftModel::Lattice &c = it->second;
-    int top1 = 0, overlap = 0;
-    double logitDiff = 0, logitScale = 0, edgeDiff = 0, edgeScale = 0;
-    for (uint32_t p = 0; p < P; ++p) {
-      top1 += g.ids[p][0] == c.ids[p][0];
-      std::map<uint32_t, uint32_t> where;
-      for (uint32_t i = 0; i < C; ++i) where[c.ids[p][i]] = i;
-      for (uint32_t i = 0; i < C; ++i) {
-        logitScale = std::max(logitScale, double(std::fabs(c.logits[p][i])));
-        const auto w = where.find(g.ids[p][i]);
-        if (w == where.end()) continue;
-        ++overlap;
-        logitDiff = std::max(logitDiff, double(std::fabs(g.logits[p][i] - c.logits[p][w->second])));
-      }
-      // Edges by token pair: GPU (pred i, cand j) against the CPU's same tokens.
-      for (uint32_t i = 0; i < (p ? C : 1u); ++i)
-        for (uint32_t j = 0; j < C; ++j) {
-          const auto wj = where.find(g.ids[p][j]);
-          uint32_t ci = 0;
-          if (p) {
-            const uint32_t pred = g.ids[p - 1][i];
-            const auto *row = c.ids[p - 1];
-            const auto *hit = std::find(row, row + C, pred);
-            if (hit == row + C) continue;
-            ci = uint32_t(hit - row);
-          }
-          if (wj == where.end()) continue;
-          const float ce = c.edges[p][ci][wj->second];
-          edgeScale = std::max(edgeScale, double(std::fabs(ce)));
-          edgeDiff = std::max(edgeDiff, double(std::fabs(g.edges[p][i][j] - ce)));
-        }
-    }
-    const double lrel = logitDiff / std::max(logitScale, 1e-9), erel = edgeDiff / std::max(edgeScale, 1e-9);
-    worstLogit = std::max(worstLogit, lrel);
-    worstEdge = std::max(worstEdge, erel);
-    const bool ok = top1 >= int(P) - 1 && overlap >= int(P * C) - 4 && lrel < 2e-3 && erel < 2e-3;
-    bad += !ok;
-    ++checked;
-    std::printf("anchor %u: top-1 %d/%u, top-16 overlap %d/%u, logit diff %.2e of max, edge diff %.2e of max, "
-                "%.2f ms GPU%s\n",
-                a, top1, P, overlap, P * C, lrel, erel, seconds * 1e3, ok ? "" : "  MISMATCH");
-    addContext(a, 1);
-  }
-  if (dump) std::fclose(dump);
-  std::printf("%d of %d anchors match; worst logit diff %.2e, worst edge diff %.2e (of each lattice's max)\n",
-              checked - bad, checked, worstLogit, worstEdge);
-  return bad ? 1 : 0;
 }

@@ -57,20 +57,6 @@ void matvec(const Tensor &t, uint64_t first, uint64_t count, const float *x, flo
   for (auto &th : pool) th.join();
 }
 
-void matmat(const Tensor &t, uint64_t first, uint64_t count, const float *X, uint32_t nx, float *Y) {
-  const uint32_t K = uint32_t(t.dims[0]);
-  auto work = [&](uint64_t a, uint64_t b) {
-    Vec row(K);
-    for (uint64_t n = a; n < b; ++n) {
-      dequantizeRow(t, first + n, row.data());
-      for (uint32_t j = 0; j < nx; ++j) Y[j * count + n] = float(dot(row.data(), X + uint64_t(j) * K, K));
-    }
-  };
-  std::vector<std::thread> pool;
-  for (unsigned i = 0; i < kThreads; ++i) pool.emplace_back(work, count * i / kThreads, count * (i + 1) / kThreads);
-  for (auto &th : pool) th.join();
-}
-
 Model::Model(const GgufModel &m) : m_(m) {
   requireModelShapes(m);
   const auto mult = m.metaUs("qwen4exp.ple.layer_multipliers");

@@ -44,6 +44,37 @@ void rope(float *x, uint32_t pos) {
 float silu(float x) { return x / (1.f + std::exp(-x)); }
 
 const uint32_t kStops[] = {248044, 248046};
+
+// Affine 4-bit codes in groups of G weights, each group with an FP16 step and offset.
+void quantize(float *w, uint64_t K, uint32_t G) {
+  for (float *g = w; g < w + K; g += G) {
+    const auto [mn, mx] = std::minmax_element(g, g + G);
+    const float low = *mn, step = std::max((*mx - low) / 15.f, 1e-7f), inv = 1.f / step;
+    for (uint32_t i = 0; i < G; ++i)
+      g[i] = std::clamp(std::round((g[i] - low) * inv), 0.f, 15.f) * float(_Float16(step)) + float(_Float16(low));
+  }
+}
+
+// Y[j][n] = row n . X[j], for the N rows of K weights that load(n, row) fills in.
+std::vector<float> product(uint64_t N, uint64_t K, const float *X, uint32_t nx, const auto &load) {
+  std::vector<float> Y(nx * N);
+  auto work = [&](uint64_t a, uint64_t b) {
+    std::vector<float> row(K);
+    for (uint64_t n = a; n < b; ++n) {
+      load(n, row.data());
+      for (uint32_t j = 0; j < nx; ++j) {
+        double s = 0;
+        for (uint64_t k = 0; k < K; ++k) s += double(row[k]) * X[j * K + k];
+        Y[j * N + n] = float(s);
+      }
+    }
+  };
+  const unsigned threads = std::max(4u, std::thread::hardware_concurrency());
+  std::vector<std::thread> pool;
+  for (unsigned i = 0; i < threads; ++i) pool.emplace_back(work, N * i / threads, N * (i + 1) / threads);
+  for (auto &t : pool) t.join();
+  return Y;
+}
 } // namespace
 
 Draft::Draft(const Safetensors &weights, const GgufModel &target) : w_(weights), target_(target) {
@@ -60,45 +91,34 @@ std::vector<float> Draft::vec(const std::string &name, const std::vector<uint64_
 // Y[j][n] = W[n] . X[j] for a BF16 [N, K] weight.
 std::vector<float> Draft::mv(const std::string &name, uint64_t N, uint64_t K, const float *X, uint32_t nx) const {
   const auto &e = w_.tensor(name, {N, K});
-  std::vector<float> Y(nx * N);
-  auto work = [&](uint64_t a, uint64_t b) {
-    std::vector<float> row(K);
-    for (uint64_t n = a; n < b; ++n) {
-      for (uint64_t k = 0; k < K; ++k) row[k] = bf16(e.data, n * K + k);
-      for (uint32_t j = 0; j < nx; ++j) {
-        double s = 0;
-        for (uint64_t k = 0; k < K; ++k) s += double(row[k]) * X[j * K + k];
-        Y[j * N + n] = float(s);
-      }
-    }
-  };
-  std::vector<std::thread> pool;
-  for (unsigned i = 0; i < 4; ++i) pool.emplace_back(work, N * i / 4, N * (i + 1) / 4);
-  for (auto &t : pool) t.join();
-  return Y;
+  return product(N, K, X, nx, [&](uint64_t n, float *row) {
+    for (uint64_t k = 0; k < K; ++k) row[k] = bf16(e.data, n * K + k);
+    if (fourBit) quantize(row, K, 64);
+  });
 }
 
-// A context row's K and V for one layer, from hc (no input norm, no conv).
-void Draft::kv(uint32_t L, const float *hc, uint32_t pos, float *k, float *v) const {
+// The context rows' K and V for one layer, from hc (no input norm, no conv).
+void Draft::kv(uint32_t L, const float *hc, uint32_t pos, uint32_t rows, float *k, float *v) const {
   const std::string b = "layers." + std::to_string(L) + ".self_attn.";
-  const auto K = mv(b + "k_proj.weight", kKv, H, hc, 1), V = mv(b + "v_proj.weight", kKv, H, hc, 1);
+  const auto K = mv(b + "k_proj.weight", kKv, H, hc, rows), V = mv(b + "v_proj.weight", kKv, H, hc, rows);
   const auto kn = vec(b + "k_norm.weight", {kDim});
-  for (uint32_t h = 0; h < kKvHeads; ++h) {
+  for (uint32_t h = 0; h < rows * kKvHeads; ++h) {
     rms(&K[h * kDim], kn.data(), kDim, k + h * kDim);
-    rope(k + h * kDim, pos);
+    rope(k + h * kDim, pos + h / kKvHeads);
   }
   std::copy(V.begin(), V.end(), v);
 }
 
-void Draft::addContext(uint32_t pos, const float *captures) {
+void Draft::addContext(uint32_t pos, const float *captures, uint32_t rows) {
   if (pos != contextLength()) throw std::runtime_error("draft context out of order");
-  const auto f = mv("fc.weight", H, 5 * H, captures, 1);
-  std::vector<float> hc(H);
-  rms(f.data(), vec("hidden_norm.weight", {H}).data(), H, hc.data());
+  const auto f = mv("fc.weight", H, 5 * H, captures, rows);
+  const auto norm = vec("hidden_norm.weight", {H});
+  std::vector<float> hc(rows * H);
+  for (uint32_t r = 0; r < rows; ++r) rms(&f[r * H], norm.data(), H, &hc[r * H]);
   for (uint32_t L = 0; L < kLayers; ++L) {
-    k_[L].resize((pos + 1) * 256);
-    v_[L].resize((pos + 1) * 256);
-    kv(L, hc.data(), pos, &k_[L][pos * 256], &v_[L][pos * 256]);
+    k_[L].resize((pos + rows) * 256);
+    v_[L].resize((pos + rows) * 256);
+    kv(L, hc.data(), pos, rows, &k_[L][pos * 256], &v_[L][pos * 256]);
   }
 }
 
@@ -216,16 +236,19 @@ std::vector<uint32_t> Draft::propose(uint32_t anchor) {
   for (uint32_t p = 0; p < P; ++p) rms(&h[(p + 1) * H], fn.data(), H, &normed[p * H]);
   const Tensor &head = target_.tensor("output.weight");
   const uint64_t V = head.dims[1];
-  std::vector<float> logits(P * V, -INFINITY);
+  logits_.assign(P * V, -INFINITY);
+  const auto score = [&](uint64_t first, uint64_t count) {
+    const auto part = product(count, H, normed.data(), P, [&](uint64_t n, float *row) {
+      dequantizeRow(head, first + n, row);
+      if (fourBit) quantize(row, H, 32);
+    });
+    for (uint32_t p = 0; p < P; ++p) std::copy_n(&part[p * count], count, &logits_[p * V + first]);
+  };
   if (narrow) {
-    constexpr uint64_t kLow = 95744, kHigh = 248000;
-    std::vector<float> part(P * std::max(kLow, V - kHigh));
-    matmat(head, 0, kLow, normed.data(), P, part.data());
-    for (uint32_t p = 0; p < P; ++p) std::copy_n(&part[p * kLow], kLow, &logits[p * V]);
-    matmat(head, kHigh, V - kHigh, normed.data(), P, part.data());
-    for (uint32_t p = 0; p < P; ++p) std::copy_n(&part[p * (V - kHigh)], V - kHigh, &logits[p * V + kHigh]);
+    score(0, 95744);
+    score(248000, V - 248000);
   } else {
-    matmat(head, 0, V, normed.data(), P, logits.data());
+    score(0, V);
   }
   sel_ = mv("candidate_selector.hidden_projection.weight", kSel, H, normed.data(), P);
   top16.assign(P, {});
@@ -235,7 +258,7 @@ std::vector<uint32_t> Draft::propose(uint32_t anchor) {
   bool open = true;
   uint32_t prev = anchor;
   for (uint32_t p = 0; p < P; ++p) {
-    const float *lg = &logits[p * V];
+    const float *lg = &logits_[p * V];
     std::vector<uint32_t> cand(V);
     for (uint32_t i = 0; i < V; ++i) cand[i] = i;
     std::partial_sort(cand.begin(), cand.begin() + 16, cand.end(),
