@@ -33,7 +33,7 @@ Why use it:
 - **Fast local generation:** **256.5 tok/s** on an M5 Pro over six short prompts with greedy decoding, against 259.2 tok/s for Splash 1.9.0. [Benchmarks](#benchmarks) says how both were measured.
 - **Near-instant warm startup:** The first run builds a page-aligned disk cache. With it, the server is ready after **~1.25 s**, its first request gets its first token after **48.8 ms**, and the process uses **95% less anonymous RAM**.
 - **Long context without slowing down:** Attention reads every token up to 2,048 tokens and switches to sparse QSA attention beyond that, so a step takes only 1% longer at 32K tokens than at 2K. The context is 32K tokens by default, and `--max-context` is tested up to 128K (`131072`).
-- **Drop-in OpenAI-compatible server:** `gorilla-alloy serve` exposes `/v1/chat/completions` (streaming SSE and non-streaming) with **multi-turn prefix reuse**, cutting follow-up prompt latency by **6.6×–19.4×**.
+- **Drop-in OpenAI-compatible server:** `gorilla-alloy serve` exposes `/v1/chat/completions` (streaming SSE and non-streaming) with **multi-turn prefix reuse**, which gives the first token of a follow-up message **6.6 to 19.4 times as fast**.
 - **Exact outputs, not approximations:** Target weights are never re-quantized on disk, speculative decoding matches greedy output token-for-token, and stochastic sampling preserves the exact target distribution.
 
 ---
@@ -91,7 +91,7 @@ Every layer of the engine is shaped around how Apple Silicon works:
 - **Metal 4 `matmul2d` hardware tensor ops:** Dense projections, hyper-connections, the LM head, routed + shared experts, the draft model, and chunked prefill all run directly on Metal 4 cooperative-tensor matrix units.
 - **Fewer GPU dispatches (less overhead):** In each MoE layer, one dispatch (`moe_m2d_chain_*`) runs the routed experts together with the shared expert, and another (`moe_router_route_group_m2d_r8` or `_r16`) runs the exact `BF16` to `FP32` router and picks the experts. In each of the 30 GDN layers, a single fused `fp32` dispatch (`gdn_fused_r8` or `_r16`) does everything between the input and output projections.
 - **Fast short and long prompt reading (prefill):** Prompts of 33 tokens or more are read in chunks of up to 2,048 tokens. The stages of a chunk share one scratch arena, which keeps the scratch memory at **345 MiB** (444 MiB less than with separate buffers), and layer 39 runs its experts for the last token only. Chunks of up to 512 tokens use the kernels `prefill_hc_down_ksplit_*` and `prefill_moe_router_16x32`, which are faster at that size. A prompt of 48 tokens is read in **~55 ms**, and prompts of 2K tokens at **~2,700 tok/s**.
-- **Zero-dependency HTTP server with live multi-turn memory:** `gorilla-alloy serve` runs directly on POSIX sockets and keeps the live KV, GDN, and draft ring state synced across turns (including `max_tokens` cutoffs) plus a prompt snapshot fallback, cutting repeat-context TTFT by **6.6×–19.4×**.
+- **Zero-dependency HTTP server with live multi-turn memory:** `gorilla-alloy serve` runs directly on POSIX sockets and keeps the live KV, GDN, and draft ring state synced across turns (including `max_tokens` cutoffs) plus a prompt snapshot fallback, which gives the first token of a follow-up message **6.6 to 19.4 times as fast**.
 
 ---
 
@@ -183,7 +183,7 @@ make install
 # Build distributable macOS DMG and arm64 tarball in dist/
 make dmg release-tarball
 
-# Fast regression suite (~25–35s). It compares decoded weights with ggml's, so it needs `brew install ggml`
+# Fast regression suite (25 to 35 s). It compares decoded weights with ggml's, so it needs `brew install ggml`
 make test
 
 # Full verification suite (adds layer_check bits:0..39, 0..39 and head, pinned_check
@@ -229,10 +229,10 @@ build/gorilla-alloy serve --host 127.0.0.1 --port 8123 \
 
 Endpoints:
 
-- `GET /health` — liveness (`200 {"status":"ok"}`)
-- `GET /ready` — readiness (`503` while loading/warming up, `200 {"ready":true}` when ready)
-- `GET /v1/models` — loaded model ID
-- `POST /v1/chat/completions` — OpenAI chat completions (non-streaming and SSE `stream: true`), supporting `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`, `max_tokens` (or `max_completion_tokens`), `reasoning_effort`, and `chat_template_kwargs.enable_thinking`, returning `usage`, `timings` (including real `cache_n` and `prompt_n`), and `metrics.speculation`. With `reasoning_effort` set to `low`, `high` or `xhigh` (default `off`), the model's reasoning comes as `reasoning_content` beside `content`, in the message and in the stream's deltas.
+- `GET /health`: liveness (`200 {"status":"ok"}`)
+- `GET /ready`: readiness (`503` while loading/warming up, `200 {"ready":true}` when ready)
+- `GET /v1/models`: loaded model ID
+- `POST /v1/chat/completions`: OpenAI chat completions (non-streaming and SSE `stream: true`), supporting `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`, `max_tokens` (or `max_completion_tokens`), `reasoning_effort`, and `chat_template_kwargs.enable_thinking`, returning `usage`, `timings` (including real `cache_n` and `prompt_n`), and `metrics.speculation`. With `reasoning_effort` set to `low`, `high` or `xhigh` (default `off`), the model's reasoning comes as `reasoning_content` beside `content`, in the message and in the stream's deltas.
 
 A request stops when its client disconnects. Closing only the sending side, as `nc` does after piped input, counts as disconnecting.
 
@@ -262,12 +262,12 @@ Accepted by every command:
 
 | Flag | Environment | Default | Description |
 | --- | --- | --- | --- |
-| `--model PATH` | — | in the Hugging Face cache | The target's GGUF file, the first one if there are several |
-| `--draft PATH` | — | in the Hugging Face cache | The draft's safetensors file |
+| `--model PATH` | none | in the Hugging Face cache | The target's GGUF file, the first one if there are several |
+| `--draft PATH` | none | in the Hugging Face cache | The draft's safetensors file |
 | `--max-context N` | `Q4E_MAX_CONTEXT` | `32768` | Maximum KV cache / QSA context length (tested up to `131072`) |
 | `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache (13.9 GB). A cache there is deleted 30 days after it was last opened, or after it was written if only v0.1.0 opens it |
 | `--no-cache` | `GORILLA_ALLOY_NO_CACHE=1` | off | Disable the persistent repack cache and repack in memory |
-| `--cors-origin ORIGIN` | — | none | `serve` only: the web page origin that may use the server, or `*` for all |
+| `--cors-origin ORIGIN` | none | none | `serve` only: the web page origin that may use the server, or `*` for all |
 
 `--` ends these flags, so `gorilla-alloy greedy -- --model` takes `--model` as its prompt.
 
@@ -279,20 +279,20 @@ The cache variables also work under their older names: `MAC_ALLOY_CACHE_DIR`, `Q
 
 ## How correctness is verified
 
-The original GGUF weights (Ora 3.5 bpw) are never re-quantized on disk and are decoded losslessly. Metal 4 `matmul2d` kernels round decoded weights to `half` (FP16) in the right-hand cooperative tensor before multiplying against `bfloat` activations with `float` accumulation (matching Splash and llama.cpp's Metal backend). The MoE router (`ffn_gate_inp`) and QSA indexer projections stay exact `BF16 -> FP32`, and the GDN recurrent state `S` stays `fp32`.
+The original GGUF weights (Ora 3.5 bpw) are never re-quantized on disk and are decoded losslessly. Metal 4 `matmul2d` kernels round decoded weights to `half` (FP16) in the right-hand cooperative tensor before multiplying against `bfloat` activations with `float` accumulation (matching Splash and llama.cpp's Metal backend). The MoE router (`ffn_gate_inp`) and QSA indexer projections are converted exactly from `BF16` to `FP32`, and the GDN recurrent state `S` stays `fp32`.
 
 Every optimization is gated against automated tests:
 
-- **`make test`** — tokenizer, prompt lookup (6,000 cases), malformed model files, the server's JSON, UTF-8 and HTTP code, the CPU sampler, weight packing, the command line, each start-up check refusing a shader library built for macOS 26.0, dequantization, GPU matmul, `Q5_K`/`Q6_K` decode diff, ANE, chunked prefill, the draft's head start, exact sampling, and `spec == greedy`.
-- **`layer_check bits:0..39` & `LAYER_CHECK_LONG=3000/8000`** — confirms batch/tree invariance and sparse QSA parity.
-- **`layer_check 0..39` and `layer_check head`** — compares every block of a layer, and the head, with the CPU reference. A row fails when one element is off by more than 2% of the row's largest value, or when the row's relative L2 error is over the limit for its kind of block: 1.9% for attention, 0.95% for GDN, 0.85% for MoE, 0.12% for the head's logits and 0.4% for the rest. The limits are 16% to 22% above the worst that correct kernels reach. They hold for the default steps, not with `LAYER_CHECK_LONG`.
-- **`pinned_check`** — steps the whole model on the GPU and on the CPU reference, which takes the GPU's experts, through a text file or a target dump. It fails when a capture's relative L2 error is over 6.5%, when the logits' is over 4.5%, or when the top token differs. On the first 30 positions of `LICENSE`, which `make test-full` reads, a correct build reaches 5.2% and 3.8%.
-- **`prefill_check`** — reads a prompt in chunks and in steps of 16 rows, with the same experts at every layer, and fails if the logits, the GDN state, the cached keys and values or the attention index differ by more than rounding explains. `make test` reads 128 tokens in two chunks; `make test-full` reads this repository's license in chunks of 2,048 tokens, which includes sparse attention.
-- **`draft_check`** — checks what the draft proposes, which a reply never shows: a poor proposal only costs speed. `make test` runs 80 random verify steps and fails unless the head start, where the GPU itself finds the accepted rows and goes on from them, gives the same proposals, bit for bit, as adding the same rows from the CPU. It also fails unless the draft reports an error when a reply takes other rows than the GPU found. `make test-full` compares the proposals at 6 positions of `LICENSE` with the CPU reference, which holds the same 4-bit weights, and fails when a value is off by more than 3% of the largest. A correct build reaches 1.4%.
-- **`sample_check`** — chi-square + TV distance tests of the GPU sampler against the CPU reference, and speculation against plain decoding token for token, greedy and seeded, on three prompts.
-- **`cache_test`** — verifies 655/655 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus a clean fallback when a cache is cut short or its index is damaged. The weights in a cache are not checked when it is opened, so delete the file if you suspect it.
-- **`tools/server_test.py`** — end-to-end checks of the server: exact `T=0` match, SSE streaming, sampling determinism, stop sequences, reasoning apart from the answer, multi-turn live prefix reuse (including `max_tokens` cutoffs and stop sequences), web pages refused unless allowed, clients that stop reading or leave, GPU errors, a lack of threads, and shutdown on SIGTERM.
-- **CI** — builds the engine, the kernels, every check and the DMG on each pull request with warnings as errors, and runs the tests of prompt lookup, malformed model files, the server's JSON, UTF-8 and HTTP code, the CPU sampler, dequantization, weight packing, the command line, cache files and the DMG's installer. On Linux it runs the model-free C++ tests with AddressSanitizer and UndefinedBehaviorSanitizer, and clang-tidy over the `.cpp` files in `src` and `tools`. The other checks need the model and a Metal 4 GPU, so run `make test` locally.
+- **`make test`:** tokenizer, prompt lookup (6,000 cases), malformed model files, the server's JSON, UTF-8 and HTTP code, the CPU sampler, weight packing, the command line, each start-up check refusing a shader library built for macOS 26.0, dequantization, GPU matmul, `Q5_K`/`Q6_K` decode diff, ANE, chunked prefill, the draft's head start, exact sampling, and `spec == greedy`.
+- **`layer_check bits:0..39` & `LAYER_CHECK_LONG=3000/8000`:** confirms batch/tree invariance and sparse QSA parity.
+- **`layer_check 0..39` and `layer_check head`:** compares every block of a layer, and the head, with the CPU reference. A row fails when one element is off by more than 2% of the row's largest value, or when the row's relative L2 error is over the limit for its kind of block: 1.9% for attention, 0.95% for GDN, 0.85% for MoE, 0.12% for the head's logits and 0.4% for the rest. The limits are 16% to 22% above the worst that correct kernels reach. They hold for the default steps, not with `LAYER_CHECK_LONG`.
+- **`pinned_check`:** steps the whole model on the GPU and on the CPU reference, which takes the GPU's experts, through a text file or a target dump. It fails when a capture's relative L2 error is over 6.5%, when the logits' is over 4.5%, or when the top token differs. On the first 30 positions of `LICENSE`, which `make test-full` reads, a correct build reaches 5.2% and 3.8%.
+- **`prefill_check`:** reads a prompt in chunks and in steps of 16 rows, with the same experts at every layer, and fails if the logits, the GDN state, the cached keys and values or the attention index differ by more than rounding explains. `make test` reads 128 tokens in two chunks; `make test-full` reads this repository's license in chunks of 2,048 tokens, which includes sparse attention.
+- **`draft_check`:** checks what the draft proposes, which a reply never shows: a poor proposal only costs speed. `make test` runs 80 random verify steps and fails unless the head start, where the GPU itself finds the accepted rows and goes on from them, gives the same proposals, bit for bit, as adding the same rows from the CPU. It also fails unless the draft reports an error when a reply takes other rows than the GPU found. `make test-full` compares the proposals at 6 positions of `LICENSE` with the CPU reference, which holds the same 4-bit weights, and fails when a value is off by more than 3% of the largest. A correct build reaches 1.4%.
+- **`sample_check`:** chi-square + TV distance tests of the GPU sampler against the CPU reference, and speculation against plain decoding token for token, greedy and seeded, on three prompts.
+- **`cache_test`:** verifies 655/655 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus a clean fallback when a cache is cut short or its index is damaged. The weights in a cache are not checked when it is opened, so delete the file if you suspect it.
+- **`tools/server_test.py`:** end-to-end checks of the server: exact `T=0` match, SSE streaming, sampling determinism, stop sequences, reasoning apart from the answer, multi-turn live prefix reuse (including `max_tokens` cutoffs and stop sequences), web pages refused unless allowed, clients that stop reading or leave, GPU errors, a lack of threads, and shutdown on SIGTERM.
+- **CI:** builds the engine, the kernels, every check and the DMG on each pull request with warnings as errors, and runs the tests of prompt lookup, malformed model files, the server's JSON, UTF-8 and HTTP code, the CPU sampler, dequantization, weight packing, the command line, cache files and the DMG's installer. On Linux it runs the model-free C++ tests with AddressSanitizer and UndefinedBehaviorSanitizer, and clang-tidy over the `.cpp` files in `src` and `tools`. The other checks need the model and a Metal 4 GPU, so run `make test` locally.
 
 See [docs/design.md](docs/design.md) for the deep-dive architecture, [docs/results.md](docs/results.md) for the full benchmark and kernel history, and [docs/GLOSSARY.md](docs/GLOSSARY.md) for the words of speculative decoding.
 
