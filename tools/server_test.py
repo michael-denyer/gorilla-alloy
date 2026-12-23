@@ -17,7 +17,8 @@ Verifies:
   7. Sampling determinism: temperature=0.7 + seed=42 produces identical output
      across two requests (and differs from a different seed).
   8. Stop sequences (string and array, non-streaming and streaming) truncate
-     before the stop string with finish_reason="stop", and the next turn reuses the cache.
+     before the stop string with finish_reason="stop", the reply still reports its draft
+     statistics, and the next turn reuses the cache.
   9. max_tokens enforcement with finish_reason="length", replies that stay valid
      UTF-8 when the limit cuts a character, and reasoning apart from the answer.
  10. A client that stops reading its stream, or leaves, does not hold up the others.
@@ -219,6 +220,13 @@ def check_quoted_turn_markers(base):
             turns = [{"role": role, "content": text}, {"role": "user", "content": "Say hi."}]
             sizes.append(chat(base, "", messages=turns, max_tokens=1)["usage"]["prompt_tokens"])
         assert sizes[0] - sizes[1] > 2, f"{role}: read as markers, prompts of {sizes} tokens"
+
+
+def check_statistics(reply):
+    """The verify steps account for every token after the first. The last one may go on past a stop string."""
+    timings, tokens = reply["timings"], reply["usage"]["completion_tokens"]
+    beyond = 1 + timings["cycles"] + timings["draft_n_accepted"] - tokens
+    assert 0 <= beyond < 16 and timings["draft_n"] >= timings["draft_n_accepted"], f"{tokens} tokens, but {timings}"
 
 
 def check_stop_keeps_cache(base):
@@ -700,6 +708,8 @@ def main():
         assert "5" not in sse_stop_text and sse_stop_text == text_s, (
             f"SSE stop mismatch: {sse_stop_text!r} vs {text_s!r}"
         )
+        for reply in (r_s, sse_stop_chunks[-1]):
+            check_statistics(reply)
         check_stop_keeps_cache(base)
         print(f"      stop='5' truncated cleanly to {text_s!r}, and the next turn reused the cache", flush=True)
 
