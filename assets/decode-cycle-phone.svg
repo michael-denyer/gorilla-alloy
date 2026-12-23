@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="812" viewBox="0 0 360 812" role="img" aria-labelledby="title">
+  <title id="title">One decode cycle of gorilla-alloy</title>
+  <style>
+    :root { --card: #f7f4ef; --line: #ded6c9; --panel: #fffefb; --ink: #1c1917; --soft: #57534e;
+            --slate: #475569; --slate-bg: #e8ecf0; --orange: #c2591a; --orange-bg: #fae9dc; --teal: #0f766e; --teal-bg: #dcefec; --teal-dim: #b4d6d1 }
+    @media (prefers-color-scheme: dark) {
+      :root { --card: #15191e; --line: #333c46; --panel: #1c2127; --ink: #f3f0ea; --soft: #b3aca3;
+              --slate: #8fa0b8; --slate-bg: #262f3a; --orange: #ea8544; --orange-bg: #3b2619; --teal: #45b8ab; --teal-bg: #16302e; --teal-dim: #2a5450 }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; font-size: 14px; fill: var(--ink) }
+    .h1 { font-size: 19px; font-weight: 700 } .h2 { font-size: 16px; font-weight: 700 } .b { font-weight: 600 } .small { font-size: 13px }
+    .soft { fill: var(--soft) } .mid { text-anchor: middle } .end { text-anchor: end }
+    .slate { fill: var(--slate) } .orange { fill: var(--orange) } .teal { fill: var(--teal) }
+    .panel { fill: var(--panel); stroke: var(--line) } .arrow { stroke: var(--soft); stroke-width: 1.5; fill: none; marker-end: url(#tip) }
+  </style>
+  <defs>
+    <marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0.5 7 4 0 7.5z" class="soft"/></marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="359" height="811" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="16" y="38" class="h1">How one decode cycle works</text>
+  <text x="16" y="63" class="soft">A small draft model guesses the next</text><text x="16" y="82" class="soft">tokens, and the 35B model checks all</text><text x="16" y="101" class="soft">guesses in one step.</text>
+
+  <!-- The tree of one real cycle: the last token, then the 7 guesses, each below the token it follows -->
+  <rect x="16" y="118" width="328" height="392" rx="8" class="panel"/>
+  <text x="30" y="145" class="h2">One cycle of a real reply</text>
+  <text x="30" y="172" class="soft">... to a data file, the</text>
+  <rect x="30" y="184" width="100" height="30" rx="6" fill="var(--slate-bg)"/><text x="80" y="204" class="mid">description</text>
+  <path d="M80 214v13" class="arrow"/><path d="M80 260v13" class="arrow"/><path d="M80 306v13" class="arrow"/>
+  <path d="M80 352v13" class="arrow"/><path d="M80 398v13" class="arrow"/>
+  <g stroke-dasharray="3 3">
+    <path d="M110 245h80q6 0 6 6v22" class="arrow"/><path d="M196 306v13" class="arrow"/><path d="M110 383h80q6 0 6 6v22" class="arrow"/>
+  </g>
+  <g fill="var(--teal-bg)" stroke="var(--teal)">
+    <rect x="50" y="230" width="60" height="30" rx="6"/><rect x="50" y="276" width="60" height="30" rx="6"/>
+    <rect x="44" y="322" width="72" height="30" rx="6"/><rect x="50" y="368" width="60" height="30" rx="6"/>
+  </g>
+  <text x="80" y="250" class="mid b">of</text><text x="80" y="296" class="mid b">that</text>
+  <text x="80" y="342" class="mid b">change</text><text x="80" y="388" class="mid b">must</text>
+  <rect x="50" y="414" width="60" height="30" rx="6" fill="var(--orange-bg)" stroke="var(--orange)"/><text x="80" y="434" class="mid b">first</text>
+  <g fill="none" stroke="var(--soft)" stroke-dasharray="3 3">
+    <rect x="166" y="276" width="60" height="30" rx="6"/><rect x="160" y="322" width="72" height="30" rx="6"/><rect x="166" y="414" width="60" height="30" rx="6"/>
+  </g>
+  <text x="196" y="296" class="mid soft">the</text><text x="196" y="342" class="mid soft">change</text><text x="196" y="434" class="mid soft">be</text>
+  <rect x="30" y="457" width="14" height="14" rx="3" fill="var(--teal-bg)" stroke="var(--teal)"/><text x="50" y="469">right, kept</text>
+  <rect x="150" y="457" width="14" height="14" rx="3" fill="none" stroke="var(--soft)" stroke-dasharray="3 3"/><text x="170" y="469">wrong, dropped</text>
+  <rect x="30" y="481" width="14" height="14" rx="3" fill="var(--orange-bg)" stroke="var(--orange)"/><text x="50" y="493">the 35B model's own next token</text>
+
+  <text x="16" y="541" class="h2">1. Guess</text>
+  <text x="16" y="562">The draft model and phrases from the text</text><text x="16" y="581">so far give 7 guesses.</text>
+  <text x="16" y="612" class="h2">2. Check</text>
+  <text x="16" y="633">The 35B model reads the last token and the</text><text x="16" y="652">7 guesses in one GPU step.</text>
+  <text x="16" y="683" class="h2">3. Keep</text>
+  <text x="16" y="704">The right guesses stay, and the 35B model</text><text x="16" y="723">adds a token. Here: 5 tokens.</text>
+
+  <!-- 1.48 and 18.15 ms, to scale over 328 px -->
+  <rect x="16" y="742" width="24" height="12" fill="var(--teal)"/><rect x="42" y="742" width="302" height="12" fill="var(--orange)"/>
+  <text x="16" y="775" class="teal b">1.5 ms</text><text x="70" y="775" class="orange b">18.2 ms for the check</text>
+  <text x="16" y="795" class="soft">average on an M5 Pro: 4.5 tokens in 19.6 ms</text>
+</svg>

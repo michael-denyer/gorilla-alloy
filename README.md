@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.png" width="560" alt="gorilla-alloy — bare-metal Metal 4 inference for Apple Silicon">
+  <img src="assets/logo.png" width="560" alt="gorilla-alloy: forged Metal 4 inference, Apple Silicon. Beside the name, the head of a gorilla made of metal plates.">
 </p>
 
 <p align="center"><a href="https://github.com/michael-denyer/gorilla-alloy/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-C2591A" alt=""></a>&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0F766E" alt=""></a>&nbsp;<img src="https://img.shields.io/badge/Apple_Silicon-Metal_4-1C1917?logo=apple&logoColor=white" alt="">&nbsp;<img src="https://img.shields.io/badge/C%2B%2B20_%2F_Obj--C%2B%2B-0_runtime_deps-475569" alt=""></p>
@@ -17,17 +17,20 @@
 
 ## What is gorilla-alloy?
 
-![What gorilla-alloy does: ask via CLI or OpenAI API, gorilla-alloy runs Qwen4-35B-A3B natively on your Mac's GPU with Metal 4, and returns fast exact local answers at 270 tok/s with zero runtime dependencies](assets/overview.png)
+<picture>
+  <source media="(max-width: 767px)" srcset="assets/overview-phone.svg">
+  <img src="assets/overview.svg" alt="What gorilla-alloy does. You ask in the terminal, or an app asks over OpenAI's API. gorilla-alloy, one program with its own Metal 4 shaders, runs the model on the Mac's GPU and needs no llama.cpp, MLX or Python. The answer streams as it is written. Four figures: 256 tokens per second on six short prompts on an M5 Pro, 1.25 seconds until the server is ready once the cache exists, 32K tokens of context by default, and 28 GB of model files.">
+</picture>
 
-**gorilla-alloy** runs the 35-billion-parameter **Qwen4-35B-A3B** language model (`oracomputing/Qwen4-35B-A3B-Ora-GGUF`, 3.5-bit GGUF) locally on your Apple Silicon Mac at **over 270 tokens per second**.
+**gorilla-alloy** runs the 35-billion-parameter **Qwen4-35B-A3B** language model (`oracomputing/Qwen4-35B-A3B-Ora-GGUF`, 3.5-bit GGUF) locally on your Apple Silicon Mac. On an M5 Pro it writes about **256 tokens per second**.
 
-It is written directly in C++20, Objective-C++, and hand-tuned **Metal 4** GPU shaders. Nothing from llama.cpp, MLX, PyTorch, or Python runs during inference — just one native binary and its compiled Metal shader library.
+It is written directly in C++20, Objective-C++, and hand-tuned **Metal 4** GPU shaders. At run time it needs no llama.cpp, MLX, PyTorch, or Python, only one native binary and its compiled Metal shader library.
 
 Why use it:
 
-- **Fast local generation:** **270.3 tok/s** median on an M5 Pro (6-prompt greedy benchmark), beating Splash 1.9.0 on 6 out of 6 prompts.
-- **Near-instant warm startup:** After the first run builds a page-aligned disk cache, warm CLI startup takes **~0.59 s** (and the server is ready in **~1.25 s** with a **48.8 ms** first-request TTFT) while using **95% less anonymous RAM**.
-- **Long context without slowing down:** Dense attention up to 2,048 tokens, switching seamlessly to sparse QSA attention past 2,048 tokens for **32K+** conversations (up to `131,072` via `--max-context`).
+- **Fast local generation:** **256.5 tok/s** on an M5 Pro over six short prompts with greedy decoding, against 259.2 tok/s for Splash 1.9.0. [Benchmarks](#benchmarks) says how both were measured.
+- **Near-instant warm startup:** The first run builds a page-aligned disk cache. With it, the server is ready after **~1.25 s**, its first request gets its first token after **48.8 ms**, and the process uses **95% less anonymous RAM**.
+- **Long context without slowing down:** Attention reads every token up to 2,048 tokens and switches to sparse QSA attention beyond that, so a step takes only 1% longer at 32K tokens than at 2K. The context is 32K tokens by default, and `--max-context` is tested up to 128K (`131072`).
 - **Drop-in OpenAI-compatible server:** `gorilla-alloy serve` exposes `/v1/chat/completions` (streaming SSE and non-streaming) with **multi-turn prefix reuse**, cutting follow-up prompt latency by **6.6×–19.4×**.
 - **Exact outputs, not approximations:** Target weights are never re-quantized on disk, speculative decoding matches greedy output token-for-token, and stochastic sampling preserves the exact target distribution.
 
@@ -42,23 +45,26 @@ Why use it:
   <img src="assets/model.svg" alt="How Qwen4-35B-A3B is built. Each token goes through 40 layers. Every layer first looks back at the text, with GDN in 30 layers and attention in 10, and then asks 8 of 256 experts and 1 shared expert. Layer 1 also looks up the last 2 and 3 tokens in a separate n-gram table.">
 </picture>
 
-Qwen4-35B-A3B has 35 billion parameters in total, but it only wakes up about **3 billion** of them for each token it writes:
+Qwen4-35B-A3B has 35 billion parameters and, beside them, an n-gram table of 20 billion values. Only about **3 billion** of the parameters work on each token it writes:
 
-- **Mixture of Experts (MoE):** Every layer contains 256 small "specialist" neural networks (experts). For each token, a router picks the **8 best specialists** plus **1 always-on shared expert**. You get the knowledge of a large model at the memory cost of a small one.
-- **Mostly linear memory (GDN) instead of full attention:** 30 of the 40 layers are **Gated Delta Net (GDN)** layers that keep a compact, fixed-size `fp32` running summary instead of re-reading every past token. The other 10 layers use full attention up to 2,048 tokens and switch to **QSA sparse attention** past that point — reading only the 512 most relevant blocks of 4 tokens, so 32K+ context stays fast.
-- **Losslessly repacked 3.5-bit weights:** The original `~15.5 GB` GGUF download is rearranged once (with zero loss of precision) into GPU-friendly tile-of-64 planes (`12.95 GB`) stored at `~/.cache/gorilla-alloy/`.
+- **Mixture of Experts (MoE):** Every layer contains 256 small "specialist" neural networks (experts). For each token, a router picks the **8 best specialists** plus **1 always-on shared expert**. You get the knowledge of a large model for the computing work of a small one. It saves work, not memory: all 256 experts stay in memory.
+- **Mostly linear memory (GDN) instead of full attention:** 30 of the 40 layers are **Gated Delta Net (GDN)** layers that keep a compact, fixed-size `fp32` running summary instead of re-reading every past token. The other 10 layers use full attention up to 2,048 tokens and switch to **QSA sparse attention** past that point. QSA reads only the 512 most relevant blocks of 4 tokens, so 32K+ context stays fast.
+- **Losslessly repacked 3.5-bit weights:** The target model comes as two GGUF files, one with 15.5 GB of weights and one with the n-gram table (11.5 GB). The first run rearranges the weights once, with zero loss of precision, into GPU-friendly tiles of 64 and stores them as a cache of 13.9 GB in `~/.cache/gorilla-alloy/`. The n-gram table is read where it is.
 
 ---
 
-### 2. Why it generates 4+ words at once (speculative decoding)
+### 2. Why it writes several tokens at once (speculative decoding)
 
-![How one decode cycle works in gorilla-alloy: a tiny 4-bit DFlash2 drafter and prompt lookup cache guess ahead in 1.4 ms, the 35B target model checks all 8 tree positions in one 16.8 ms GPU pass, and every exact match is kept for 270.3 tok/s median](assets/diagram-speculative-decoding.png)
+<picture>
+  <source media="(max-width: 767px)" srcset="assets/decode-cycle-phone.svg">
+  <img src="assets/decode-cycle.svg" alt="How one decode cycle works, shown on a real one. After the words 'to a data file, the description', the draft model proposes a small tree of 7 guesses. The 35B model checks them in one step. It agrees with 'of that change must', drops the branches 'the change' and 'be', and adds its own next token 'first', so this cycle writes 5 tokens. On average on an M5 Pro, guessing takes 1.5 ms and the check 18.2 ms, for 4.5 tokens.">
+</picture>
 
 Writing one token at a time forces the GPU to re-read gigabytes of weights for every single word. **Speculative decoding** breaks that bottleneck without changing the model's answer:
 
-1. **Guess ahead (`1.4 ms`, overlapped in the background):** A tiny 4-bit **DFlash2** draft model (paired with a **prompt lookup cache** that spots repeated phrases or code from your prompt) sketches a small branching tree of up to **7 candidate next tokens** while the main model is still finishing the previous GPU pass.
-2. **Check all guesses at once (`16.8 ms`):** The 35B target model verifies **all 8 tree positions in one parallel Metal 4 forward pass** — reading the expert weights once instead of eight times.
-3. **Keep every exact match:** We walk down the branch and keep every token the 35B model agrees with, plus one bonus token it produces naturally. On real prompts that averages **3.6–4.9 tokens per cycle** — completely identical output to slow one-token-at-a-time decoding, just much faster.
+1. **Guess ahead (`1.5 ms`):** A tiny 4-bit **DFlash2** draft model guesses the next tokens, and a **prompt lookup** spots phrases or code that the text has used before. The best guesses of both form a small branching tree of up to **7 candidate next tokens**. At temperature 0, the GPU starts the draft's pass right behind the check before it, without waiting for the CPU.
+2. **Check all guesses at once (`18.2 ms`):** The 35B target model checks **all 8 tree positions**, the last token and the 7 guesses, **in one Metal 4 step**. The step reads the dense weights once instead of eight times, and an expert that several positions need only once.
+3. **Keep every right guess:** The engine walks down the tree and keeps every token that the 35B model agrees with, plus one more that the 35B model adds itself. The six benchmark prompts average between **2.7 and 5.9 tokens per cycle**, and 4.5 over all. The output is the same as that of slow one-token-at-a-time decoding.
 
 When you enable `temperature > 0`, **exact tree sampling** draws every token from the target's own distribution with a deterministic `SplitMix64` RNG, and follows the tree for as long as it holds the drawn tokens. A seed gives the same text with or without speculation.
 
@@ -66,14 +72,17 @@ When you enable `temperature > 0`, **exact tree sampling** draws every token fro
 
 ### 3. Built for Apple Silicon's GPU and unified memory
 
-![Inside gorilla-alloy on Apple Silicon Metal 4: zero-copy mmap repack cache, Metal 4 matmul2d compute shaders with chained MoE and single-dispatch GDN, and zero-dependency OpenAI HTTP/SSE server with multi-turn prefix reuse](assets/diagram-engine-architecture.png)
+<picture>
+  <source media="(max-width: 767px)" srcset="assets/engine-phone.svg">
+  <img src="assets/engine.svg" alt="From the model files to the GPU. The first start rearranges 27.0 GB of model files, without changing a value, into a cache of 13.9 GB. Both are mapped into unified memory with mmap, where the CPU and the GPU use the same pages, so the program needs 0.63 GiB of memory of its own instead of 13.60 GiB. The CPU runs the command line and the HTTP server, builds the tree of guesses for each step and keeps the last chat. The GPU does the matrix products with Metal 4's matmul2d and runs all experts of a layer in one dispatch. Its attention reads every token up to 2,048 and then the 512 best blocks, and it reads prompts in pieces of up to 2,048 tokens.">
+</picture>
 
 Every layer of the engine is shaped around how Apple Silicon works:
 
-- **Zero-copy unified memory cache:** Because Apple Silicon shares RAM between CPU and GPU, the 16 KB page-aligned repack cache (`$HOME/.cache/gorilla-alloy/repack-v1-<hash>.bin`) is mapped straight into memory with `mmap` and handed directly to Metal via `newBufferWithBytesNoCopy` — no copying, **95.4% less anonymous RAM** (`13.60 -> 0.63 GiB`), and ~0.6 s warm startup.
+- **Zero-copy unified memory cache:** Because Apple Silicon shares RAM between CPU and GPU, the 16 KB page-aligned repack cache (`$HOME/.cache/gorilla-alloy/repack-v1-<hash>.bin`) is mapped straight into memory with `mmap` and handed directly to Metal via `newBufferWithBytesNoCopy`. Nothing is copied, and the program needs **0.63 GiB of anonymous RAM instead of 13.60 GiB** (95.4% less).
 - **Metal 4 `matmul2d` hardware tensor ops:** Dense projections, hyper-connections, the LM head, routed + shared experts, the draft model, and chunked prefill all run directly on Metal 4 cooperative-tensor matrix units.
-- **Fewer GPU dispatches (less overhead):** Each MoE layer folds the shared expert into the routed expert kernel (`moe_m2d_chained`) and fuses the exact `BF16 -> FP32` router. Each of the 30 GDN layers runs in a single fused `fp32` dispatch (`gdn_fused_r8` / `r16`).
-- **Fast short and long prompt reading (prefill):** Prompts of 33+ tokens use chunked prefill (up to 2,048 tokens/chunk) with an aliased **345 MiB** scratch arena (`-444 MiB` vs unaliased), `Layer 39` last-token-only FFN/MoE, and small-batch `hc_down_ksplit` + exact `BF16 -> FP32` `moe_router_16x32` kernels (`rows <= 512`) so short prompts start in **~55 ms** and 2K prompts fly at **~2,700 tok/s**.
+- **Fewer GPU dispatches (less overhead):** In each MoE layer, one dispatch (`moe_m2d_chain_*`) runs the routed experts together with the shared expert, and another (`moe_router_route_group_m2d_r8` or `_r16`) runs the exact `BF16` to `FP32` router and picks the experts. In each of the 30 GDN layers, a single fused `fp32` dispatch (`gdn_fused_r8` or `_r16`) does everything between the input and output projections.
+- **Fast short and long prompt reading (prefill):** Prompts of 33 tokens or more are read in chunks of up to 2,048 tokens. The stages of a chunk share one scratch arena, which keeps the scratch memory at **345 MiB** (444 MiB less than with separate buffers), and layer 39 runs its experts for the last token only. Chunks of up to 512 tokens use the kernels `prefill_hc_down_ksplit_*` and `prefill_moe_router_16x32`, which are faster at that size. Short prompts start in **~55 ms**, and 2K prompts are read at **~2,700 tok/s**.
 - **Zero-dependency HTTP server with live multi-turn memory:** `gorilla-alloy serve` runs directly on POSIX sockets and keeps the live KV, GDN, and draft ring state synced across turns (including `max_tokens` cutoffs) plus a prompt snapshot fallback, cutting repeat-context TTFT by **6.6×–19.4×**.
 
 ---
@@ -162,7 +171,7 @@ make install
 # Build distributable macOS DMG and arm64 tarball in dist/
 make dmg release-tarball
 
-# Fast regression suite (~25–35s)
+# Fast regression suite (~25–35s). It compares decoded weights with ggml's, so it needs `brew install ggml`
 make test
 
 # Full verification suite (adds layer_check bits:0..39, 0..39 and head, pinned_check
@@ -182,8 +191,8 @@ build/gorilla-alloy greedy "Explain why the sky is blue in two sentences." 128
 build/gorilla-alloy greedy "Write a haiku about Metal shaders." 64 \
   --temperature 0.7 --top-k 40 --top-p 0.9 --seed 42
 
-# Speculative decode of 256 tokens, with the defaults of the server: a tree of 7 draft rows and up to 15 lookup
-# rows (`spec PROMPT 256 7 15` in full)
+# Speculative decode of 256 tokens, with the defaults of the server: a tree of 7 rows, any of which the prompt
+# lookup may fill (`spec PROMPT 256 7 15` in full)
 build/gorilla-alloy spec "Write a C++20 LRU cache." 256
 
 # Sampled speculative decode (same text as the greedy command with the same flags)
@@ -211,7 +220,7 @@ Endpoints:
 - `GET /health` — liveness (`200 {"status":"ok"}`)
 - `GET /ready` — readiness (`503` while loading/warming up, `200 {"ready":true}` when ready)
 - `GET /v1/models` — loaded model ID
-- `POST /v1/chat/completions` — OpenAI chat completions (non-streaming and SSE `stream: true`), supporting `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`, `max_tokens`, `reasoning_effort`, and `chat_template_kwargs.enable_thinking`, returning `usage`, `timings` (including real `cache_n` and `prompt_n`), and `metrics.speculation`. With `reasoning_effort` set to `low`, `high` or `xhigh` (default `off`), the model's reasoning comes as `reasoning_content` beside `content`, in the message and in the stream's deltas.
+- `POST /v1/chat/completions` — OpenAI chat completions (non-streaming and SSE `stream: true`), supporting `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `stop`, `max_tokens` (or `max_completion_tokens`), `reasoning_effort`, and `chat_template_kwargs.enable_thinking`, returning `usage`, `timings` (including real `cache_n` and `prompt_n`), and `metrics.speculation`. With `reasoning_effort` set to `low`, `high` or `xhigh` (default `off`), the model's reasoning comes as `reasoning_content` beside `content`, in the message and in the stream's deltas.
 
 A request stops when its client disconnects. Closing only the sending side, as `nc` does after piped input, counts as disconnecting.
 
@@ -243,14 +252,16 @@ Accepted by every command:
 | --- | --- | --- | --- |
 | `--model PATH` | — | in the Hugging Face cache | The target's GGUF file, the first one if there are several |
 | `--draft PATH` | — | in the Hugging Face cache | The draft's safetensors file |
-| `--max-context N` | — | `32768` | Maximum KV cache / QSA context length (tested up to `131072`) |
-| `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache (13 GB). A cache there is deleted 30 days after it was last opened, or after it was written if only v0.1.0 opens it |
+| `--max-context N` | `Q4E_MAX_CONTEXT` | `32768` | Maximum KV cache / QSA context length (tested up to `131072`) |
+| `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache (13.9 GB). A cache there is deleted 30 days after it was last opened, or after it was written if only v0.1.0 opens it |
 | `--no-cache` | `GORILLA_ALLOY_NO_CACHE=1` | off | Disable the persistent repack cache and repack in memory |
 | `--cors-origin ORIGIN` | — | none | `serve` only: the web page origin that may use the server, or `*` for all |
 
 `--` ends these flags, so `gorilla-alloy greedy -- --model` takes `--model` as its prompt.
 
-*(Legacy `MAC_ALLOY_*` and `Q4E_*` environment variables are still accepted as fallbacks.)*
+The program looks for its shader library `gorilla-alloy.metallib` beside itself, in `../share/gorilla-alloy` and in `../Resources`. `GORILLA_ALLOY_METALLIB` names another one.
+
+The cache variables also work under their older names: `MAC_ALLOY_CACHE_DIR`, `Q4E_CACHE_DIR`, `MAC_ALLOY_NO_CACHE`, and `Q4E_NO_CACHE`.
 
 ---
 
