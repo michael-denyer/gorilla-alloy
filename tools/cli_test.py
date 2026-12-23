@@ -51,7 +51,7 @@ def quickstart() -> list[str]:
 
 
 def unlisted() -> list[str]:
-    """The commands and flags that src/main.mm takes and --help leaves out."""
+    """The commands and flags that src/main.mm takes and --help leaves out, apart from second names such as -h."""
     with open(os.path.join(os.path.dirname(__file__), "../src/main.mm")) as source:
         taken = re.findall(r'if \((cmd|flag) == "([a-z-]+)"', source.read())
     if not taken:
