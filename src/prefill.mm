@@ -6,7 +6,6 @@
 #include "types.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -110,25 +109,11 @@ void dispatchTriple(Encoder &enc, const PlaneViews &w0, BufView y0, uint32_t y0S
   dispatchDense(enc, w2, xBf, y2, rows, xStride, y2Stride);
 }
 
-bool envIs1(const char *name) {
-  const char *v = std::getenv(name);
-  return v && v[0] == '1';
-}
-
 } // namespace
 
 bool Prefill::enabled(const Engine &eng) {
-  if (envIs1("Q4E_NO_PREFILL")) return false;
   if (eng.layers.size() != Engine::kLayers) return false;
   return eng.layers[0].routerBf16.buffer != nil;
-}
-
-uint32_t Prefill::defaultChunkSize() {
-  if (const char *v = std::getenv("Q4E_PREFILL_CHUNK")) {
-    const int n = std::atoi(v);
-    if (n >= 1 && n <= int(kMaxChunk)) return uint32_t(n);
-  }
-  return kMaxChunk;
 }
 
 Prefill::Prefill(Engine &eng) : eng_(eng) {
@@ -520,7 +505,7 @@ std::optional<uint32_t> Prefill::ingest(const uint32_t *tokens, uint32_t count, 
   if (eng_.fold() != 0) throw std::runtime_error("prefill: expects fold() == 0");
   if (startPos >= count) throw std::runtime_error("prefill: startPos must be < count");
   if (count > eng_.maxContext()) throw std::runtime_error("prefill: prompt exceeds max context");
-  if (chunkSize == 0) chunkSize = defaultChunkSize();
+  if (chunkSize == 0) chunkSize = kMaxChunk;
   chunkSize = std::max<uint32_t>(1u, std::min<uint32_t>(chunkSize, kMaxChunk));
 
   ensureTokens(count);

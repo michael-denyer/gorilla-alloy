@@ -2,25 +2,12 @@
 #include "encoder.hpp"
 #include "types.h"
 
-#include <cstdlib>
-#include <cstring>
 #include <stdexcept>
 
 namespace q4e {
 
 namespace {
 MTLSize size(NSUInteger x, NSUInteger y = 1) { return MTLSizeMake(x, y, 1); }
-
-bool denseFusedEnabled() {
-  static const bool noFuse = std::getenv("Q4E_NO_FUSE") && std::getenv("Q4E_NO_FUSE")[0] == '1';
-  return !noFuse;
-}
-
-bool denseM2dXbfReady() {
-  static const bool noFuseMix = std::getenv("Q4E_NO_FUSE_MIX") && std::getenv("Q4E_NO_FUSE_MIX")[0] == '1';
-  static const bool noSingle = std::getenv("Q4E_NO_SINGLE_SPLIT") && std::getenv("Q4E_NO_SINGLE_SPLIT")[0] == '1';
-  return !noFuseMix && !noSingle;
-}
 
 uint32_t denseM2dSplits(uint32_t K, uint32_t N) {
   if (K == 8192 && N == 256) return 4;
@@ -52,7 +39,7 @@ void denseM2dSingle(Engine &eng, Encoder &enc, const Weight &w, BufView xBf, Buf
 }
 
 void denseM2dPair(Encoder &enc, const Weight &w0, BufView y0, uint32_t y0Stride, bool r0, const Weight &w1, BufView y1,
-                  uint32_t y1Stride, bool r1, BufView xBf, BufView xF32, bool useBf, uint32_t rows, uint32_t xStride) {
+                  uint32_t y1Stride, bool r1, BufView xBf, BufView xF32, uint32_t rows, uint32_t xStride) {
   MultiM2dArgs a{};
   a.K = w0.K;
   a.rows = rows;
@@ -69,13 +56,13 @@ void denseM2dPair(Encoder &enc, const Weight &w0, BufView y0, uint32_t y0Stride,
   a.metaOff[1] = w1.m2d.metaOff;
   const uint32_t tgs = w0.N / 32 + w1.N / 32;
   const std::string k = "dense_m2d_pair_" + std::to_string(uint32_t(w0.t->type)) + "_" +
-                        std::to_string(uint32_t(w1.t->type)) + (useBf ? "_bf" : "_f32") + (rows <= 8 ? "_r8" : "_r16");
-  enc.dispatch(k, {w0.m2d.buf, y0, w1.m2d.buf, y1, useBf ? xBf : xF32, xF32}, size(tgs), size(256), &a, sizeof a);
+                        std::to_string(uint32_t(w1.t->type)) + (rows <= 8 ? "_bf_r8" : "_bf_r16");
+  enc.dispatch(k, {w0.m2d.buf, y0, w1.m2d.buf, y1, xBf, xF32}, size(tgs), size(256), &a, sizeof a);
 }
 
 void denseM2dTriple(Encoder &enc, const Weight &w0, BufView y0, uint32_t y0Stride, bool r0, const Weight &w1,
                     BufView y1, uint32_t y1Stride, bool r1, const Weight &w2, BufView y2, uint32_t y2Stride, bool r2,
-                    BufView xBf, BufView xF32, bool useBf, uint32_t rows, uint32_t xStride) {
+                    BufView xBf, BufView xF32, uint32_t rows, uint32_t xStride) {
   MultiM2dArgs a{};
   a.K = w0.K;
   a.rows = rows;
@@ -98,15 +85,14 @@ void denseM2dTriple(Encoder &enc, const Weight &w0, BufView y0, uint32_t y0Strid
   const uint32_t tgs = w0.N / 32 + w1.N / 32 + w2.N / 32;
   const std::string k = "dense_m2d_triple_" + std::to_string(uint32_t(w0.t->type)) + "_" +
                         std::to_string(uint32_t(w1.t->type)) + "_" + std::to_string(uint32_t(w2.t->type)) +
-                        (useBf ? "_bf" : "_f32") + (rows <= 8 ? "_r8" : "_r16");
-  enc.dispatch(k, {w0.m2d.buf, y0, w1.m2d.buf, y1, w2.m2d.buf, y2, useBf ? xBf : xF32, xF32}, size(tgs), size(256),
-               &a, sizeof a);
+                        (rows <= 8 ? "_bf_r8" : "_bf_r16");
+  enc.dispatch(k, {w0.m2d.buf, y0, w1.m2d.buf, y1, w2.m2d.buf, y2, xBf, xF32}, size(tgs), size(256), &a, sizeof a);
 }
 
 void denseMatmul(Engine &eng, Encoder &enc, const Weight &w, BufView x, BufView y, uint32_t rows, uint32_t xStride,
                  uint32_t yStride, uint32_t round) {
   BufView xBf{};
-  if (denseM2dXbfReady() && x.buffer == eng.s.x.buffer && x.offset == eng.s.x.offset)
+  if (x.buffer == eng.s.x.buffer && x.offset == eng.s.x.offset)
     xBf = eng.s.xBf16;
   else if (x.buffer == eng.s.hOut.buffer && x.offset == eng.s.hOut.offset)
     xBf = eng.s.hOutBf16;
@@ -394,66 +380,50 @@ void Engine::blocks(Encoder &enc, uint32_t L, uint32_t rows) {
   if (L == 0) enc.dispatchThreads("hc_combine", {s.streams, s.branch, s.w1}, size(2048, rows), size(256));
 }
 
-// Mix into s.x; with combine, s.branch * wPrev is added into the streams first.
+// Mix into s.x and s.xBf16; with combine, s.branch * wPrev is added into the streams first.
 void Engine::mix(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combine, BufView wPrev, BufView wNew) {
   const HcNormArgs a{combine, h.inject.buffer != nil};
   const char *hcKern = (h.inject.buffer && h.down.t->type == GgmlType::Q8_0) ? "hc_norm_q8_1bwl" : "hc_norm_f32_1bwl";
   enc.dispatch(hcKern, {s.streams, h.norm, h.inject.buffer ? h.inject : s.n, s.n, wNew, s.branch, wPrev, s.nBf16},
                size(rows), size(1024), &a, sizeof a);
-  static const bool noSingle = std::getenv("Q4E_NO_SINGLE_SPLIT") && std::getenv("Q4E_NO_SINGLE_SPLIT")[0] == '1';
-  static const bool noFuseMix = std::getenv("Q4E_NO_FUSE_MIX") && std::getenv("Q4E_NO_FUSE_MIX")[0] == '1';
-  const uint32_t downType = uint32_t(h.down.t->type);
-  const uint32_t upType = uint32_t(h.up.t->type);
-  const bool m2dHcDown = !noSingle && rows <= 16 && h.down.m2d &&
-                         (downType == GGML_Q8_0 || downType == GGML_BF16) && h.down.K == 8192 && h.down.N == 256;
-  if (m2dHcDown) {
-    const uint32_t splits = denseM2dSplits(h.down.K, h.down.N);
-    DenseM2dArgs da{};
-    da.K = h.down.K;
-    da.N = h.down.N;
-    da.rows = rows;
-    da.xStride = 8192;
-    da.yStride = 256;
-    da.splits = splits;
-    da.p1Off = h.down.m2d.p1Off;
-    da.metaOff = h.down.m2d.metaOff;
-    const std::string dk = "dense_m2d_hc_down_low_" + std::to_string(downType) + (rows <= 8 ? "_r8" : "_r16");
-    enc.dispatch(dk, {h.down.m2d.buf, s.n, s.low, s.lowBf16, s.m2dPartials, s.m2dCounters},
-                 size(h.down.N / 32, splits), size(256), &da, sizeof da);
-  } else if (!noSingle && rows <= 16 && h.down.K % 128 == 0) {
-    denseMatmul(*this, enc, h.down, s.n, s.low, rows, 8192, 256, 2); // fuses hc_low
-  } else {
-    denseMatmul(*this, enc, h.down, s.n, s.low, rows, 8192, 256, 0);
-    enc.dispatchThreads("hc_low", {s.low}, size(rows * 256), size(256));
-  }
-  if (m2dHcDown && !noFuseMix && h.up.m2d && h.up.K == 256 && h.up.N == 8192 &&
-      (upType == GGML_Q8_0 || upType == GGML_BF16)) {
-    DenseM2dArgs ua{};
-    ua.K = h.up.K;
-    ua.N = h.up.N;
-    ua.rows = rows;
-    ua.xStride = 256;
-    ua.yStride = 2048;
-    ua.splits = 1;
-    ua.p1Off = h.up.m2d.p1Off;
-    ua.metaOff = h.up.m2d.metaOff;
-    const std::string uk = "dense_m2d_hc_up_mix_" + std::to_string(upType) + (rows <= 8 ? "_r8" : "_r16");
-    enc.dispatch(uk, {h.up.m2d.buf, s.lowBf16, s.n, s.x, s.xBf16}, size(64), size(256), &ua, sizeof ua);
-  } else {
-    denseMatmul(*this, enc, h.up, s.low, s.g, rows, 256, 8192, true);
-    enc.dispatchThreads("hc_mix", {s.n, s.g, s.x}, size(2048, rows), size(256));
-  }
+
+  const uint32_t splits = denseM2dSplits(h.down.K, h.down.N);
+  DenseM2dArgs da{};
+  da.K = h.down.K;
+  da.N = h.down.N;
+  da.rows = rows;
+  da.xStride = 8192;
+  da.yStride = 256;
+  da.splits = splits;
+  da.p1Off = h.down.m2d.p1Off;
+  da.metaOff = h.down.m2d.metaOff;
+  const std::string dk =
+      "dense_m2d_hc_down_low_" + std::to_string(uint32_t(h.down.t->type)) + (rows <= 8 ? "_r8" : "_r16");
+  enc.dispatch(dk, {h.down.m2d.buf, s.n, s.low, s.lowBf16, s.m2dPartials, s.m2dCounters}, size(h.down.N / 32, splits),
+               size(256), &da, sizeof da);
+
+  DenseM2dArgs ua{};
+  ua.K = h.up.K;
+  ua.N = h.up.N;
+  ua.rows = rows;
+  ua.xStride = 256;
+  ua.yStride = 2048;
+  ua.splits = 1;
+  ua.p1Off = h.up.m2d.p1Off;
+  ua.metaOff = h.up.m2d.metaOff;
+  const std::string uk =
+      "dense_m2d_hc_up_mix_" + std::to_string(uint32_t(h.up.t->type)) + (rows <= 8 ? "_r8" : "_r16");
+  enc.dispatch(uk, {h.up.m2d.buf, s.lowBf16, s.n, s.x, s.xBf16}, size(64), size(256), &ua, sizeof ua);
 }
 
 void Engine::gdn(Encoder &enc, uint32_t L, uint32_t rows) {
   const LayerWeights &w = layers[L];
   const LayerState &st = state[L];
   const BufView tape = st.tape[parity_], prev = st.tape[parity_ ^ 1];
-  if (denseFusedEnabled() && rows <= 16 && w.qkvGate.m2d && w.betaAlpha.m2d &&
+  if (rows <= 16 && w.qkvGate.m2d && w.betaAlpha.m2d &&
       w.qkvGate.K == 2048 && w.betaAlpha.K == 2048 && w.betaAlpha.t->type == GgmlType::Q8_0 &&
       (w.qkvGate.t->type == GgmlType::Q5_K || w.qkvGate.t->type == GgmlType::IQ4_XS)) {
-    denseM2dPair(enc, w.qkvGate, s.P, 12288, true, w.betaAlpha, s.BA, 64, true, s.xBf16, s.x, denseM2dXbfReady(),
-                 rows, 2048);
+    denseM2dPair(enc, w.qkvGate, s.P, 12288, true, w.betaAlpha, s.BA, 64, true, s.xBf16, s.x, rows, 2048);
   } else {
     denseMatmul(*this, enc, w.qkvGate, s.x, s.P, rows, 2048, 12288, true);
     denseMatmul(*this, enc, w.betaAlpha, s.x, s.BA, rows, 2048, 64, true);
@@ -478,10 +448,8 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
   const uint32_t qt = uint32_t(w.q.t->type), kt = uint32_t(w.k.t->type), vt = uint32_t(w.v.t->type);
   const bool qkvCombo = (qt == 13 && kt == 14 && vt == 8) || (qt == 23 && kt == 14 && vt == 8) ||
                         (qt == 23 && kt == 13 && vt == 14) || (qt == 23 && kt == 14 && vt == 14);
-  if (denseFusedEnabled() && rows <= 16 && qkvCombo && w.q.m2d && w.k.m2d && w.v.m2d &&
-      w.q.K == 2048) {
-    denseM2dTriple(enc, w.q, s.Q, 8192, true, w.k, s.K, 512, true, w.v, s.V, 512, true, s.xBf16, s.x,
-                   denseM2dXbfReady(), rows, 2048);
+  if (rows <= 16 && qkvCombo && w.q.m2d && w.k.m2d && w.v.m2d && w.q.K == 2048) {
+    denseM2dTriple(enc, w.q, s.Q, 8192, true, w.k, s.K, 512, true, w.v, s.V, 512, true, s.xBf16, s.x, rows, 2048);
   } else {
     denseMatmul(*this, enc, w.q, s.x, s.Q, rows, 2048, 8192, true);
     denseMatmul(*this, enc, w.k, s.x, s.K, rows, 2048, 512, true);
@@ -506,20 +474,11 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
 
   if (!sparse) {
     if (needQsa) {
-      static const bool useQsaM2d = !(std::getenv("Q4E_NO_QSA_M2D") && std::getenv("Q4E_NO_QSA_M2D")[0] == '1');
-      if (useQsaM2d && denseM2dXbfReady()) {
-        // Single-dispatch fused 8-way K-split N=32 matmul2d (tg 0..31) + previous-step commit (tg 32).
-        enc.dispatch(rows <= 8 ? "qsa_proj_k_commit_s8_r8" : "qsa_proj_k_commit_s8_r16",
-                     {w.qsaKProj.view, s.xBf16, s.attnPart, s.m2dCounters, qsaPendIn, qsaPendOut, qsaPrevTape,
-                      qsaCurTape, st.qsaIndex, w.qsaKNorm, invFreq},
-                     size(33), size(128), &step_, sizeof step_);
-      } else {
-        enc.dispatch(rows <= 8 ? "qsa_proj_k_r8" : "qsa_proj_k_r16", {w.qsaKProj.view, s.x, s.qsaK}, size(kQsaDim / 8),
-                     size(256), &rows, sizeof rows);
-        enc.dispatch("qsa_commit_dense",
-                     {qsaPendIn, qsaPendOut, qsaPrevTape, qsaCurTape, s.qsaK, st.qsaIndex, w.qsaKNorm, invFreq}, size(1),
-                     size(kQsaDim), &step_, sizeof step_);
-      }
+      // Single-dispatch fused 8-way K-split N=32 matmul2d (tg 0..31) + previous-step commit (tg 32).
+      enc.dispatch(rows <= 8 ? "qsa_proj_k_commit_s8_r8" : "qsa_proj_k_commit_s8_r16",
+                   {w.qsaKProj.view, s.xBf16, s.attnPart, s.m2dCounters, qsaPendIn, qsaPendOut, qsaPrevTape,
+                    qsaCurTape, st.qsaIndex, w.qsaKNorm, invFreq},
+                   size(33), size(128), &step_, sizeof step_);
     }
     // The deepest row's last token is at most position + maxDepth (< 2051 -> <= 33 splits).
     const uint32_t splits = (step_.position + maxDepth) / kAttnSplit + 1;
@@ -534,33 +493,13 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
                    sizeof step_);
     }
   } else {
-    static const bool useQsaM2d = !(std::getenv("Q4E_NO_QSA_M2D") && std::getenv("Q4E_NO_QSA_M2D")[0] == '1');
-    static const bool useQsaBfVec = std::getenv("Q4E_QSA_BFVEC") && std::getenv("Q4E_QSA_BFVEC")[0] == '1';
-    if (useQsaM2d && denseM2dXbfReady() && !useQsaBfVec) {
-      // 4-way K-split full N=32 matmul2d using s.attnPart as temp scratch, reduced in qsa_prep_commit_s4.
-      enc.dispatch(rows <= 8 ? "qsa_proj_qk_m2d_s4_r8" : "qsa_proj_qk_m2d_s4_r16",
-                   {w.qsaQProj.view, w.qsaKProj.view, s.xBf16, s.attnPart}, size(20, 4), size(256), &rows,
-                   sizeof rows);
-      enc.dispatch(rows <= 8 ? "qsa_prep_commit_s4_r8" : "qsa_prep_commit_s4_r16",
-                   {qsaPendIn, qsaPendOut, qsaPrevTape, qsaCurTape, s.attnPart, st.qsaIndex, s.qsaBlockKeys, s.qsaQBf,
-                    w.qsaKNorm, w.qsaQNorm, invFreq},
-                   size(1 + rows * kQsaHeads), size(kQsaDim), &step_, sizeof step_);
-    } else {
-      if (useQsaM2d && denseM2dXbfReady() && useQsaBfVec) {
-        enc.dispatch(rows <= 8 ? "qsa_proj_qk_bf_r8" : "qsa_proj_qk_bf_r16",
-                     {w.qsaQProj.view, w.qsaKProj.view, s.xBf16, s.qsaQ, s.qsaK},
-                     size(kQsaHeads * kQsaDim / 8 + kQsaDim / 8), size(256), &rows, sizeof rows);
-      } else {
-        enc.dispatch(rows <= 8 ? "qsa_proj_qk_r8" : "qsa_proj_qk_r16",
-                     {w.qsaQProj.view, w.qsaKProj.view, s.x, s.qsaQ, s.qsaK},
-                     size(kQsaHeads * kQsaDim / 8 + kQsaDim / 8), size(256), &rows, sizeof rows);
-      }
-      enc.dispatch("qsa_prep_commit",
-                   {qsaPendIn, qsaPendOut, qsaPrevTape, qsaCurTape, s.qsaK, s.qsaQ, st.qsaIndex, s.qsaBlockKeys,
-                    s.qsaQBf, w.qsaKNorm, w.qsaQNorm, invFreq},
-                   size(1 + rows * kQsaHeads), size(kQsaDim), &step_, sizeof step_);
-    }
-    static const uint32_t envBps = std::getenv("Q4E_QSA_BPS") ? uint32_t(std::atoi(std::getenv("Q4E_QSA_BPS"))) : 0;
+    // 4-way K-split full N=32 matmul2d using s.attnPart as temp scratch, reduced in qsa_prep_commit_s4.
+    enc.dispatch(rows <= 8 ? "qsa_proj_qk_m2d_s4_r8" : "qsa_proj_qk_m2d_s4_r16",
+                 {w.qsaQProj.view, w.qsaKProj.view, s.xBf16, s.attnPart}, size(20, 4), size(256), &rows, sizeof rows);
+    enc.dispatch(rows <= 8 ? "qsa_prep_commit_s4_r8" : "qsa_prep_commit_s4_r16",
+                 {qsaPendIn, qsaPendOut, qsaPrevTape, qsaCurTape, s.attnPart, st.qsaIndex, s.qsaBlockKeys, s.qsaQBf,
+                  w.qsaKNorm, w.qsaQNorm, invFreq},
+                 size(1 + rows * kQsaHeads), size(kQsaDim), &step_, sizeof step_);
     QsaStepArgs sa{};
     sa.step = step_;
     sa.qa.maxBlocks = maxQsaBlocks_;
@@ -569,7 +508,7 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
     sa.qa.maxComplete = (step_.position + maxDepth + 1) / kQsaBlock;
     sa.qa.scoreStride = maxQsaBlocks_;
     // Constant across row counts so tree rows stay bit-identical to chain rows.
-    sa.qa.blocksPerSplit = envBps ? envBps : 64u;
+    sa.qa.blocksPerSplit = 64;
     const uint32_t numHistTiles = (sa.qa.historyBlocks + 63) / 64;
     enc.dispatch(rows <= 8 ? "qsa_score_r8" : "qsa_score_r16",
                  {s.qsaQBf, st.qsaIndex, s.qsaBlockKeys, s.qsaScores}, size(numHistTiles + 1), size(256), &sa,
@@ -578,12 +517,7 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
                  sizeof sa);
     const uint32_t maxSelected = std::min<uint32_t>(sa.qa.maxComplete, kQsaTopBlocks) + 1;
     const uint32_t qsaSplits = (maxSelected + sa.qa.blocksPerSplit - 1) / sa.qa.blocksPerSplit;
-    const char *attnEnv = std::getenv("Q4E_QSA_ATTN");
-    const bool useB8 = attnEnv && std::strcmp(attnEnv, "b8") == 0;
-    const char *attnKern = !useQsaM2d ? "attn_decode_qsa_gqa8"
-                           : useB8    ? "attn_decode_qsa_m2d"
-                                      : "attn_decode_qsa_m2d_b16";
-    enc.dispatch(attnKern,
+    enc.dispatch("attn_decode_qsa_m2d_b16",
                  {s.qOut, st.kCodes, st.kScales, st.vCodes, st.vScales, s.qsaList, s.qsaCounts, s.attnPart},
                  MTLSizeMake(rows, 2, qsaSplits), size(256), &sa, sizeof sa);
     enc.dispatch("attn_combine_qsa_f4", {s.attnPart, s.Q, s.qsaCounts, s.gOut, s.gOutBf16}, size(rows, 16), size(32),

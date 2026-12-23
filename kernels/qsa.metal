@@ -23,75 +23,6 @@ inline float qsa_bf16r(float x) { return float(bfloat(x)); }
 
 inline float qsa_sigm(float x) { return 1.f / (1.f + fast::exp2(-1.44269504089f * x)); }
 
-// Exact BF16->FP32 matrix-vector / matrix-matrix projection for indexer weights.
-// One simdgroup computes one output column across all `rows` rows (<= 8 or <= 16).
-// Grid: (N / 8, 1), Threadgroup: 256 (8 simdgroups).
-template <uint MaxRows>
-inline void qsa_proj_bf16_impl(device const bfloat *W, device const float *x, device float *y, uint N, uint rows,
-                               uint tg, uint sg, uint lane) {
-  const uint col = tg * 8 + sg;
-  if (col >= N) return;
-  device const bfloat4 *w4 = reinterpret_cast<device const bfloat4 *>(W + ulong(col) * 2048);
-  float acc[MaxRows];
-  for (uint r = 0; r < MaxRows; ++r) acc[r] = 0.f;
-  for (uint k4 = lane; k4 < 512; k4 += 32) {
-    const float4 wv = float4(w4[k4]);
-    for (uint r = 0; r < rows; ++r) {
-      device const float4 *x4 = reinterpret_cast<device const float4 *>(x + ulong(r) * 2048);
-      const float4 xv = x4[k4];
-      acc[r] = fma(xv.x, wv.x, acc[r]);
-      acc[r] = fma(xv.y, wv.y, acc[r]);
-      acc[r] = fma(xv.z, wv.z, acc[r]);
-      acc[r] = fma(xv.w, wv.w, acc[r]);
-    }
-  }
-  for (uint r = 0; r < rows; ++r) {
-    const float sum = simd_sum(acc[r]);
-    if (lane == 0) y[ulong(r) * N + col] = sum;
-  }
-}
-
-kernel void qsa_proj_k_r8(device const bfloat *Wk [[buffer(0)]], device const float *x [[buffer(1)]],
-                          device float *kOut [[buffer(2)]], constant uint &rows [[buffer(3)]],
-                          uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                          uint lane [[thread_index_in_simdgroup]]) {
-  qsa_proj_bf16_impl<8>(Wk, x, kOut, kQsaDim, rows, tg, sg, lane);
-}
-
-kernel void qsa_proj_k_r16(device const bfloat *Wk [[buffer(0)]], device const float *x [[buffer(1)]],
-                           device float *kOut [[buffer(2)]], constant uint &rows [[buffer(3)]],
-                           uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]]) {
-  qsa_proj_bf16_impl<16>(Wk, x, kOut, kQsaDim, rows, tg, sg, lane);
-}
-
-// Fused Q (N=512) + K (N=128) exact BF16->FP32 projection in one dispatch.
-// Grid: (64 + 16, 1) = (80, 1), Threadgroup: 256.
-template <uint MaxRows>
-inline void qsa_proj_qk_impl(device const bfloat *Wq, device const bfloat *Wk, device const float *x,
-                             device float *qOut, device float *kOut, uint rows, uint tg, uint sg, uint lane) {
-  if (tg < 64)
-    qsa_proj_bf16_impl<MaxRows>(Wq, x, qOut, kQsaHeads * kQsaDim, rows, tg, sg, lane);
-  else
-    qsa_proj_bf16_impl<MaxRows>(Wk, x, kOut, kQsaDim, rows, tg - 64, sg, lane);
-}
-
-kernel void qsa_proj_qk_r8(device const bfloat *Wq [[buffer(0)]], device const bfloat *Wk [[buffer(1)]],
-                           device const float *x [[buffer(2)]], device float *qOut [[buffer(3)]],
-                           device float *kOut [[buffer(4)]], constant uint &rows [[buffer(5)]],
-                           uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]]) {
-  qsa_proj_qk_impl<8>(Wq, Wk, x, qOut, kOut, rows, tg, sg, lane);
-}
-
-kernel void qsa_proj_qk_r16(device const bfloat *Wq [[buffer(0)]], device const bfloat *Wk [[buffer(1)]],
-                            device const float *x [[buffer(2)]], device float *qOut [[buffer(3)]],
-                            device float *kOut [[buffer(4)]], constant uint &rows [[buffer(5)]],
-                            uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]]) {
-  qsa_proj_qk_impl<16>(Wq, Wk, x, qOut, kOut, rows, tg, sg, lane);
-}
-
 // 4-way K-split exact BF16->FP32 Q+K projection using full N=32 matmul2d tiles.
 // Grid: (20, 4) = 80 TGs (4 TGs/core on M5 Pro); writes deterministic partials
 // part[split][row][640] (0..511 Q, 512..639 K), reduced directly in qsa_prep_commit_s4.
@@ -144,57 +75,6 @@ kernel void qsa_proj_qk_m2d_s4_r16(device bfloat *Wq [[buffer(0)]], device bfloa
                                    uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float outTile[16 * 32];
   qsa_proj_qk_m2d_s4_impl<16>(Wq, Wk, xBf, part, rows, tg, tid, outTile);
-}
-
-// Fast exact BF16->FP32 Q+K projection reading bfloat4 W and bfloat4 xBf.
-// Each simdgroup computes 2 output columns, reusing each row's x vector across both columns.
-// Grid: (512/16 + 128/16, 1) = (40, 1) or 1 col/SG -> (80, 1) TGs.
-template <uint MaxRows>
-inline void qsa_proj_bf16_vec_impl(device const bfloat *W, device const bfloat *xBf, device float *y, uint N,
-                                   uint rows, uint tg, uint sg, uint lane) {
-  const uint col0 = tg * 8 + sg;
-  if (col0 >= N) return;
-  device const bfloat4 *w4 = reinterpret_cast<device const bfloat4 *>(W + ulong(col0) * 2048);
-  device const bfloat4 *xBase = reinterpret_cast<device const bfloat4 *>(xBf);
-  float acc[MaxRows];
-  for (uint r = 0; r < MaxRows; ++r) acc[r] = 0.f;
-  for (uint k4 = lane; k4 < 512; k4 += 32) {
-    const float4 wv = float4(w4[k4]);
-    for (uint r = 0; r < rows; ++r) {
-      const float4 xv = float4(xBase[ulong(r) * 512 + k4]);
-      acc[r] = fma(xv.x, wv.x, acc[r]);
-      acc[r] = fma(xv.y, wv.y, acc[r]);
-      acc[r] = fma(xv.z, wv.z, acc[r]);
-      acc[r] = fma(xv.w, wv.w, acc[r]);
-    }
-  }
-  for (uint r = 0; r < rows; ++r) {
-    const float sum = simd_sum(acc[r]);
-    if (lane == 0) y[ulong(r) * N + col0] = sum;
-  }
-}
-
-// Fast exact BF16->FP32 Q+K projection using bfloat4 W and bfloat4 xBf (1 SG/col, 80 TGs).
-kernel void qsa_proj_qk_bf_r8(device const bfloat *Wq [[buffer(0)]], device const bfloat *Wk [[buffer(1)]],
-                              device const bfloat *xBf [[buffer(2)]], device float *qOut [[buffer(3)]],
-                              device float *kOut [[buffer(4)]], constant uint &rows [[buffer(5)]],
-                              uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                              uint lane [[thread_index_in_simdgroup]]) {
-  if (tg < 64)
-    qsa_proj_bf16_vec_impl<8>(Wq, xBf, qOut, 512u, rows, tg, sg, lane);
-  else
-    qsa_proj_bf16_vec_impl<8>(Wk, xBf, kOut, 128u, rows, tg - 64, sg, lane);
-}
-
-kernel void qsa_proj_qk_bf_r16(device const bfloat *Wq [[buffer(0)]], device const bfloat *Wk [[buffer(1)]],
-                               device const bfloat *xBf [[buffer(2)]], device float *qOut [[buffer(3)]],
-                               device float *kOut [[buffer(4)]], constant uint &rows [[buffer(5)]],
-                               uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                               uint lane [[thread_index_in_simdgroup]]) {
-  if (tg < 64)
-    qsa_proj_bf16_vec_impl<16>(Wq, xBf, qOut, 512u, rows, tg, sg, lane);
-  else
-    qsa_proj_bf16_vec_impl<16>(Wk, xBf, kOut, 128u, rows, tg - 64, sg, lane);
 }
 
 // RMSNorm (128 dims, unrounded before RoPE), NeoX half-split RoPE on first 64 dims,
@@ -377,72 +257,6 @@ kernel void qsa_proj_k_commit_s8_r16(device bfloat *Wk [[buffer(0)]], device bfl
   threadgroup float rot[kQsaDim];
   qsa_proj_k_commit_s8_impl<16>(Wk, xBf, part, counters, pendingIn, pendingOut, prevTape, curTape, qsaIndex, kNorm,
                                 invFreq, step, tg, tid, sg, lane, outTile, arrival, sgSums, rot);
-}
-
-// Sparse-step commit + tape + current-step path-completed block keys + Q norm/RoPE.
-// Grid: (1 + rows * 4, 1), Threadgroup: 128 threads.
-// tg 0: commit accepted rows, write pendingOut + curTape, pool blocks completed by current step's rows.
-// tg 1..rows*4: RMSNorm + RoPE + bf16 store for each (row, qsaHead).
-kernel void qsa_prep_commit(device const bfloat *pendingIn [[buffer(0)]], device bfloat *pendingOut [[buffer(1)]],
-                            device const bfloat *prevTape [[buffer(2)]], device bfloat *curTape [[buffer(3)]],
-                            device const float *kCur [[buffer(4)]], device const float *qCur [[buffer(5)]],
-                            device bfloat *qsaIndex [[buffer(6)]], device bfloat *blockKeys [[buffer(7)]],
-                            device bfloat *qBfOut [[buffer(8)]], device const float *kNorm [[buffer(9)]],
-                            device const float *qNorm [[buffer(10)]], device const float *invFreq [[buffer(11)]],
-                            constant StepTree &step [[buffer(12)]], uint tg [[threadgroup_position_in_grid]],
-                            uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float sgSums[4];
-  threadgroup float rot[kQsaDim];
-  if (tg == 0) {
-    float pend[4];
-    for (uint s = 0; s < kQsaPending; ++s) pend[s] = float(pendingIn[s * kQsaDim + tid]);
-    pend[3] = 0.f;
-    const uint start = step.position - step.fold;
-    for (uint f = 0; f < step.fold; ++f) {
-      const uint pos = start + f;
-      const uint slot = pos % kQsaBlock;
-      pend[slot] = float(prevTape[ulong(step.folded[f]) * kQsaDim + tid]);
-      if (slot == kQsaBlock - 1) {
-        const float mean = (((pend[0] + pend[1]) + pend[2]) + pend[3]) * 0.25f;
-        qsa_norm_rope_store(mean, kNorm, invFreq, pos - 3, qsaIndex + ulong(pos / kQsaBlock) * kQsaDim, sgSums, rot,
-                            tid, sg, lane);
-        pend[0] = pend[1] = pend[2] = pend[3] = 0.f;
-      }
-    }
-    const uint openLen = step.position % kQsaBlock;
-    for (uint s = 0; s < kQsaPending; ++s)
-      pendingOut[s * kQsaDim + tid] = s < openLen ? bfloat(pend[s]) : bfloat(0.f);
-    for (uint r = 0; r < step.rows; ++r)
-      curTape[ulong(r) * kQsaDim + tid] = bfloat(kCur[ulong(r) * kQsaDim + tid]);
-    // Pool any block completed by a row of the current step, from its own path + committed pend[].
-    for (uint r = 0; r < step.rows; ++r) {
-      const uint last = step.position + step.depth[r];
-      if (last % kQsaBlock != kQsaBlock - 1) continue;
-      const uint blkFirst = last - 3;
-      float sum = 0.f;
-      for (uint t = 0; t < kQsaBlock; ++t) {
-        const uint p = blkFirst + t;
-        if (p < step.position) {
-          sum += float(bfloat(pend[t]));
-        } else {
-          const uint anc = step.path[r][p - step.position];
-          sum += float(bfloat(kCur[ulong(anc) * kQsaDim + tid]));
-        }
-      }
-      qsa_norm_rope_store(sum * 0.25f, kNorm, invFreq, blkFirst, blockKeys + ulong(r) * kQsaDim, sgSums, rot, tid, sg,
-                          lane);
-    }
-    return;
-  }
-  const uint idx = tg - 1;
-  const uint r = idx / kQsaHeads;
-  const uint h = idx % kQsaHeads;
-  if (r >= step.rows) return;
-  const uint pos = step.position + step.depth[r];
-  const float val = qCur[(ulong(r) * kQsaHeads + h) * kQsaDim + tid];
-  qsa_norm_rope_store(val, qNorm, invFreq, pos, qBfOut + (ulong(r) * kQsaHeads + h) * kQsaDim, sgSums, rot, tid, sg,
-                      lane);
 }
 
 // Sparse-step commit + tape + path-completed block keys + Q norm/RoPE reducing
@@ -897,121 +711,7 @@ kernel void qsa_select_compact(device const float *scores [[buffer(0)]], device 
   if (tid == 0) counts[r] = min(outOff, uint(kQsaMaxSelected));
 }
 
-// Sparse GQA-8 attention decode over each row's selected ascending block list.
-// 1 threadgroup = (row r, KV head kh, split s), 256 threads = 8 simdgroups.
-// Processes 2 blocks (8 tokens) per tile using the same char4 TG tile and online
-// softmax math as attn_decode_gqa8.
-kernel void attn_decode_qsa_gqa8(device const float *qIn [[buffer(0)]], device const char *kCodes [[buffer(1)]],
-                                 device const float *kScales [[buffer(2)]], device const char *vCodes [[buffer(3)]],
-                                 device const float *vScales [[buffer(4)]], device const uint *qsaList [[buffer(5)]],
-                                 device const uint *qsaCounts [[buffer(6)]], device float *part [[buffer(7)]],
-                                 constant QsaStepArgs &sa [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]],
-                                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  constant StepTree &step = sa.step;
-  constant QsaArgs &qa = sa.qa;
-  threadgroup char4 kTile[8 * 64];
-  threadgroup char4 vTile[8 * 64];
-  threadgroup float kSc[8];
-  threadgroup float vSc[8];
-
-  const uint r = tg.x, kh = tg.y, qh = kh * 8 + sg;
-  const uint bStart = tg.z * qa.blocksPerSplit;
-  const uint count = qsaCounts[r];
-  if (bStart >= count) return;
-  const uint bEnd = min(count, bStart + qa.blocksPerSplit);
-  const uint last = step.position + step.depth[r];
-  device const uint *rowList = qsaList + ulong(r) * kQsaMaxSelected;
-
-  const auto slotOf = [&](uint p) -> ulong {
-    return p < step.position ? p : step.position + step.path[r][p - step.position];
-  };
-
-  device const float4 *qr4 = reinterpret_cast<device const float4 *>(qIn + ulong(r) * 4096 + qh * 256);
-  const float4 q0 = qr4[lane * 2];
-  const float4 q1 = qr4[lane * 2 + 1];
-
-  float m = -INFINITY, l = 0.f;
-  float4 O0 = float4(0.f), O1 = float4(0.f);
-
-  for (uint bBase = bStart; bBase < bEnd; bBase += 2) {
-    const uint nBlk = min(2u, bEnd - bBase);
-    // Load up to 8 tokens (2 blocks * 4 tokens) cooperatively across the 8 simdgroups.
-    const uint blkIdx = bBase + (sg >> 2);
-    const uint inBlk = sg & 3u;
-    bool valid = false;
-    if ((sg >> 2) < nBlk) {
-      const uint tok = rowList[blkIdx] * kQsaBlock + inBlk;
-      if (tok <= last) {
-        valid = true;
-        const ulong slot = slotOf(tok);
-        const ulong kvOff = (slot * 2 + kh) * 64;
-        device const char4 *kc4 = reinterpret_cast<device const char4 *>(kCodes) + kvOff;
-        device const char4 *vc4 = reinterpret_cast<device const char4 *>(vCodes) + kvOff;
-        kTile[sg * 64 + lane * 2] = kc4[lane * 2];
-        kTile[sg * 64 + lane * 2 + 1] = kc4[lane * 2 + 1];
-        vTile[sg * 64 + lane * 2] = vc4[lane * 2];
-        vTile[sg * 64 + lane * 2 + 1] = vc4[lane * 2 + 1];
-        if (lane == 0) {
-          kSc[sg] = kScales[slot * 2 + kh] * 0.0625f;
-          vSc[sg] = vScales[slot * 2 + kh];
-        }
-      }
-    }
-    if (!valid && lane == 0) {
-      kSc[sg] = 0.f;
-      vSc[sg] = 0.f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Mask of active tokens within this 8-token tile (computed cheaply from rowList).
-    uint validMask = 0;
-    for (uint t = 0; t < nBlk * kQsaBlock; ++t) {
-      const uint tok = rowList[bBase + (t >> 2)] * kQsaBlock + (t & 3u);
-      if (tok <= last) validMask |= 1u << t;
-    }
-    if (validMask) {
-      float sc[8];
-      float tileMax = -INFINITY;
-      for (uint t = 0; t < nBlk * kQsaBlock; ++t) {
-        if ((validMask & (1u << t)) == 0) {
-          sc[t] = -INFINITY;
-          continue;
-        }
-        const char4 k0 = kTile[t * 64 + lane * 2];
-        const char4 k1 = kTile[t * 64 + lane * 2 + 1];
-        const float dd = dot(q0, float4(k0)) + dot(q1, float4(k1));
-        const float s = simd_sum(dd) * kSc[t];
-        sc[t] = s;
-        tileMax = max(tileMax, s);
-      }
-      const float mNew = max(m, tileMax);
-      const float rs = (mNew == -INFINITY || mNew == m) ? 1.f : fast::exp(m - mNew);
-      l *= rs;
-      O0 *= rs;
-      O1 *= rs;
-      for (uint t = 0; t < nBlk * kQsaBlock; ++t) {
-        if ((validMask & (1u << t)) == 0) continue;
-        const float p = fast::exp(sc[t] - mNew);
-        l += p;
-        const float pt = qsa_bf16r(p * vSc[t]);
-        const char4 v0 = vTile[t * 64 + lane * 2];
-        const char4 v1 = vTile[t * 64 + lane * 2 + 1];
-        O0 = fma(float4(v0), pt, O0);
-        O1 = fma(float4(v1), pt, O1);
-      }
-      m = mNew;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  device float *out = part + ((ulong(r) * 16 + qh) * kAttnMaxSplits + tg.z) * kAttnPart;
-  if (lane == 0) out[0] = m, out[1] = l;
-  device float4 *op4 = reinterpret_cast<device float4 *>(out + 2);
-  op4[lane * 2] = O0;
-  op4[lane * 2 + 1] = O1;
-}
-
-// Merges attn_decode_qsa_gqa8 splits in split order and writes gated gOut + gOutBf.
+// Merges attn_decode_qsa_m2d_b16 splits in split order and writes gated gOut + gOutBf.
 // Grid: (rows, 16), Threadgroup: 32.
 kernel void attn_combine_qsa_f4(device const float *part [[buffer(0)]], device const float *Q [[buffer(1)]],
                                 device const uint *qsaCounts [[buffer(2)]], device float *gOut [[buffer(3)]],
@@ -1049,31 +749,31 @@ kernel void attn_combine_qsa_f4(device const float *part [[buffer(0)]], device c
   outBf4[lane * 2 + 1] = b1;
 }
 
-// Sparse GQA-8 attention decode using Metal 4 matmul2d (M=8 query heads, N=32
-// tokens = 8 blocks per step, D=256). Stages int8 keys/values directly (8 KB),
-// overlapping the value gather with online softmax.
+// Sparse GQA-8 attention decode over each row's selected ascending block list, using
+// Metal 4 matmul2d (M=8 query heads, N=64 tokens = 16 blocks per step, D=256). Stages
+// int8 keys/values directly (16 KB), overlapping the value gather with online softmax.
 // Grid: (rows, 2, splits), Threadgroup: 256 (8 simdgroups).
-kernel void attn_decode_qsa_m2d(device const float *qIn [[buffer(0)]], device const char *kCodes [[buffer(1)]],
-                                device const float *kScales [[buffer(2)]], device const char *vCodes [[buffer(3)]],
-                                device const float *vScales [[buffer(4)]], device const uint *qsaList [[buffer(5)]],
-                                device const uint *qsaCounts [[buffer(6)]], device float *part [[buffer(7)]],
-                                constant QsaStepArgs &sa [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]],
-                                uint tid [[thread_index_in_threadgroup]]) {
+kernel void attn_decode_qsa_m2d_b16(device const float *qIn [[buffer(0)]], device const char *kCodes [[buffer(1)]],
+                                    device const float *kScales [[buffer(2)]], device const char *vCodes [[buffer(3)]],
+                                    device const float *vScales [[buffer(4)]], device const uint *qsaList [[buffer(5)]],
+                                    device const uint *qsaCounts [[buffer(6)]], device float *part [[buffer(7)]],
+                                    constant QsaStepArgs &sa [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
   constexpr ushort kM = 8;
-  constexpr ushort kStepBlocks = 8;
-  constexpr ushort kN = kStepBlocks * kQsaBlock; // 32 tokens
+  constexpr ushort kStepBlocks = 16;
+  constexpr ushort kN = kStepBlocks * kQsaBlock; // 64 tokens
   constexpr ushort kD = 256;
   constexpr uint kRowChunks = kD / 16; // 16 uint4s per token row
 
   threadgroup bfloat qStage[kM * kD];       // 4096 B
-  threadgroup int8_t kvStage[kN * kD];      // 8192 B (keys, then values)
-  threadgroup float kSc[kN];                // 128 B
-  threadgroup float vSc[kN];                // 128 B
-  threadgroup uint slots[kN];               // 128 B
-  threadgroup uint validTok[kN];            // 128 B
+  threadgroup int8_t kvStage[kN * kD];      // 16384 B (keys, then values)
+  threadgroup float kSc[kN];                // 256 B
+  threadgroup float vSc[kN];                // 256 B
+  threadgroup uint slots[kN];               // 256 B
+  threadgroup uint validTok[kN];            // 256 B
   threadgroup uint allValidTg;              // 4 B
-  threadgroup float scores[kM * kN];        // 1024 B
-  threadgroup bfloat probs[kM * kN];        // 512 B
+  threadgroup float scores[kM * kN];        // 2048 B
+  threadgroup bfloat probs[kM * kN];        // 1024 B
   threadgroup float rowMax[kM];             // 32 B
   threadgroup float rowSum[kM];             // 32 B
   threadgroup float rowScale[kM];           // 32 B
@@ -1125,7 +825,7 @@ kernel void attn_decode_qsa_m2d(device const float *qIn [[buffer(0)]], device co
 
   for (uint bBase = bStart; bBase < bEnd; bBase += kStepBlocks) {
     const uint nBlk = min(uint(kStepBlocks), bEnd - bBase);
-    // Compute token slots and scales once per 32-token tile.
+    // Compute token slots and scales once per 64-token tile.
     if (tid == 0) {
       atomic_store_explicit(&needRescale, 0u, memory_order_relaxed);
       allValidTg = (nBlk == kStepBlocks && rowList[bBase + kStepBlocks - 1] * kQsaBlock + 3 <= last) ? 1u : 0u;
@@ -1153,7 +853,7 @@ kernel void attn_decode_qsa_m2d(device const float *qIn [[buffer(0)]], device co
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool allValid = allValidTg != 0;
 
-    // Gather keys into kvStage (2 uint4 = 32 bytes per thread).
+    // Gather keys into kvStage (4 uint4 = 64 bytes per thread).
     if (allValid) {
 #pragma unroll
       for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
@@ -1172,196 +872,13 @@ kernel void attn_decode_qsa_m2d(device const float *qIn [[buffer(0)]], device co
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // QK^T: [8][256] bf16 x [32][256] int8 -> [8][32] fp32.
+    // QK^T: [8][256] bf16 x [64][256] int8 -> [8][64] fp32.
     auto stepScores = qkOp.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
     qkOp.run(q0, k0, stepScores);
     stepScores.store(st.template slice<kN, kM>(0, 0));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Overlap: gather values into kvStage while computing online softmax over scores.
-    if (allValid) {
-#pragma unroll
-      for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
-        const uint tok = c >> 4;
-        const uint col = c & 15u;
-        reinterpret_cast<threadgroup uint4 *>(kvStage)[c] = v4[(ulong(slots[tok]) * 2 + kh) * kRowChunks + col];
-      }
-    } else {
-#pragma unroll
-      for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
-        const uint tok = c >> 4;
-        const uint col = c & 15u;
-        reinterpret_cast<threadgroup uint4 *>(kvStage)[c] =
-            validTok[tok] ? v4[(ulong(slots[tok]) * 2 + kh) * kRowChunks + col] : uint4(0);
-      }
-    }
-
-    // Online softmax: 1 simdgroup (32 lanes) per query head, 1 token per lane.
-    const uint sg = tid >> 5;
-    const uint lane = tid & 31u;
-    const bool ok = allValid || (validTok[lane] != 0);
-    const float sc = ok ? scores[sg * kN + lane] * kSc[lane] : -INFINITY;
-    const float prevM = rowMax[sg];
-    const float mNew = max(prevM, simd_max(sc));
-    const float rs = (mNew == -INFINITY || mNew == prevM) ? 1.f : fast::exp(prevM - mNew);
-    const float p = ok ? fast::exp(sc - mNew) : 0.f;
-    const float pSum = simd_sum(p);
-    probs[sg * kN + lane] = bfloat(ok ? p * vSc[lane] : 0.f);
-    if (lane == 0) {
-      rowMax[sg] = mNew;
-      rowSum[sg] = rowSum[sg] * rs + pSum;
-      rowScale[sg] = rs;
-      if (rs != 1.f) atomic_store_explicit(&needRescale, 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (atomic_load_explicit(&needRescale, memory_order_relaxed)) {
-#pragma unroll
-      for (ushort idx = 0; idx < running.get_capacity(); ++idx) {
-        if (!runningFull && !running.is_valid_element(idx)) continue;
-        auto coords = running.get_multidimensional_index(idx);
-        running[idx] *= rowScale[coords[1]];
-      }
-    }
-    // PV: [8][32] bf16 x [32][256] int8 -> accumulate into [8][256] fp32.
-    pvOp.run(p0, v0, running);
-    if (bBase + kStepBlocks < bEnd) threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  // Write partial outputs [kM][kD] using scores/stage? Store row-by-row via temp or direct device tensor.
-  device float *baseOut = part + ((ulong(r) * 16 + kh * 8) * kAttnMaxSplits + tg.z) * kAttnPart;
-  auto ot = tensor(baseOut + 2, dextents<int, 2>{int(kD), int(kM)}, array<int, 2>{1, int(kAttnMaxSplits * kAttnPart)});
-  running.store(ot.template slice<kD, kM>(0, 0));
-  if (tid < kM) {
-    device float *hdr = baseOut + ulong(tid) * kAttnMaxSplits * kAttnPart;
-    hdr[0] = rowMax[tid];
-    hdr[1] = rowSum[tid];
-  }
-}
-
-// 64-token tile (16 blocks/step) variant of attn_decode_qsa_m2d: halves barrier
-// rounds and online-softmax rescales while fitting inside 24 KiB TG memory.
-kernel void attn_decode_qsa_m2d_b16(device const float *qIn [[buffer(0)]], device const char *kCodes [[buffer(1)]],
-                                    device const float *kScales [[buffer(2)]], device const char *vCodes [[buffer(3)]],
-                                    device const float *vScales [[buffer(4)]], device const uint *qsaList [[buffer(5)]],
-                                    device const uint *qsaCounts [[buffer(6)]], device float *part [[buffer(7)]],
-                                    constant QsaStepArgs &sa [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]],
-                                    uint tid [[thread_index_in_threadgroup]]) {
-  constexpr ushort kM = 8;
-  constexpr ushort kStepBlocks = 16;
-  constexpr ushort kN = kStepBlocks * kQsaBlock; // 64 tokens
-  constexpr ushort kD = 256;
-  constexpr uint kRowChunks = kD / 16; // 16 uint4s per token row
-
-  threadgroup bfloat qStage[kM * kD];       // 4096 B
-  threadgroup int8_t kvStage[kN * kD];      // 16384 B (keys, then values)
-  threadgroup float kSc[kN];                // 256 B
-  threadgroup float vSc[kN];                // 256 B
-  threadgroup uint slots[kN];               // 256 B
-  threadgroup uint validTok[kN];            // 256 B
-  threadgroup uint allValidTg;              // 4 B
-  threadgroup float scores[kM * kN];        // 2048 B
-  threadgroup bfloat probs[kM * kN];        // 1024 B
-  threadgroup float rowMax[kM];             // 32 B
-  threadgroup float rowSum[kM];             // 32 B
-  threadgroup float rowScale[kM];           // 32 B
-  threadgroup atomic_uint needRescale;      // 4 B
-
-  constant StepTree &step = sa.step;
-  constant QsaArgs &qa = sa.qa;
-  const uint r = tg.x, kh = tg.y;
-  const uint bStart = tg.z * qa.blocksPerSplit;
-  const uint count = qsaCounts[r];
-  if (bStart >= count) return;
-  const uint bEnd = min(count, bStart + qa.blocksPerSplit);
-  const uint last = step.position + step.depth[r];
-  device const uint *rowList = qsaList + ulong(r) * kQsaMaxSelected;
-
-  device const float *qr = qIn + ulong(r) * 4096 + kh * 8 * kD;
-  for (uint i = tid; i < uint(kM) * kD; i += 256) qStage[i] = bfloat(qr[i]);
-  if (tid < kM) {
-    rowMax[tid] = -INFINITY;
-    rowSum[tid] = 0.f;
-    rowScale[tid] = 1.f;
-  }
-
-  auto qt = tensor(qStage, dextents<int, 2>{int(kD), int(kM)}, array<int, 2>{1, int(kD)});
-  auto kt = tensor(kvStage, dextents<int, 2>{int(kD), int(kN)}, array<int, 2>{1, int(kD)});
-  auto vt = tensor(kvStage, dextents<int, 2>{int(kD), int(kN)}, array<int, 2>{1, int(kD)});
-  auto st = tensor(scores, dextents<int, 2>{int(kN), int(kM)}, array<int, 2>{1, int(kN)});
-  auto pt = tensor(probs, dextents<int, 2>{int(kN), int(kM)}, array<int, 2>{1, int(kN)});
-
-  auto q0 = qt.template slice<kD, kM>(0, 0);
-  auto k0 = kt.template slice<kD, kN>(0, 0);
-  auto p0 = pt.template slice<kN, kM>(0, 0);
-  auto v0 = vt.template slice<kD, kN>(0, 0);
-
-  constexpr auto qkDesc = matmul2d_descriptor(kM, kN, kD, false, true, false, matmul2d_descriptor::mode::multiply);
-  constexpr auto pvDesc =
-      matmul2d_descriptor(kM, kD, kN, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<qkDesc, execution_simdgroups<8>> qkOp;
-  matmul2d<pvDesc, execution_simdgroups<8>> pvOp;
-  auto running = pvOp.template get_destination_cooperative_tensor<decltype(p0), decltype(v0), float>();
-  const bool runningFull = uint(running.get_capacity()) * 256u == uint(kM) * kD;
-#pragma unroll
-  for (ushort idx = 0; idx < running.get_capacity(); ++idx)
-    if (runningFull || running.is_valid_element(idx)) running[idx] = 0.f;
-
-  device const uint4 *k4 = reinterpret_cast<device const uint4 *>(kCodes);
-  device const uint4 *v4 = reinterpret_cast<device const uint4 *>(vCodes);
-
-  for (uint bBase = bStart; bBase < bEnd; bBase += kStepBlocks) {
-    const uint nBlk = min(uint(kStepBlocks), bEnd - bBase);
-    if (tid == 0) {
-      atomic_store_explicit(&needRescale, 0u, memory_order_relaxed);
-      allValidTg = (nBlk == kStepBlocks && rowList[bBase + kStepBlocks - 1] * kQsaBlock + 3 <= last) ? 1u : 0u;
-    }
-    if (tid < kN) {
-      const uint bi = tid >> 2;
-      const uint inBlk = tid & 3u;
-      uint ok = 0;
-      uint sl = 0;
-      float ks = 0.f, vs = 0.f;
-      if (bi < nBlk) {
-        const uint tok = rowList[bBase + bi] * kQsaBlock + inBlk;
-        if (tok <= last) {
-          ok = 1;
-          sl = tok < step.position ? tok : (step.position + step.path[r][tok - step.position]);
-          ks = kScales[ulong(sl) * 2 + kh] * 0.0625f;
-          vs = vScales[ulong(sl) * 2 + kh];
-        }
-      }
-      validTok[tid] = ok;
-      slots[tid] = sl;
-      kSc[tid] = ks;
-      vSc[tid] = vs;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const bool allValid = allValidTg != 0;
-
-    if (allValid) {
-#pragma unroll
-      for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
-        const uint tok = c >> 4;
-        const uint col = c & 15u;
-        reinterpret_cast<threadgroup uint4 *>(kvStage)[c] = k4[(ulong(slots[tok]) * 2 + kh) * kRowChunks + col];
-      }
-    } else {
-#pragma unroll
-      for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
-        const uint tok = c >> 4;
-        const uint col = c & 15u;
-        reinterpret_cast<threadgroup uint4 *>(kvStage)[c] =
-            validTok[tok] ? k4[(ulong(slots[tok]) * 2 + kh) * kRowChunks + col] : uint4(0);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    auto stepScores = qkOp.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
-    qkOp.run(q0, k0, stepScores);
-    stepScores.store(st.template slice<kN, kM>(0, 0));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     if (allValid) {
 #pragma unroll
       for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
@@ -1411,6 +928,7 @@ kernel void attn_decode_qsa_m2d_b16(device const float *qIn [[buffer(0)]], devic
         running[idx] *= rowScale[coords[1]];
       }
     }
+    // PV: [8][64] bf16 x [64][256] int8 -> accumulate into [8][256] fp32.
     pvOp.run(p0, v0, running);
     if (bBase + kStepBlocks < bEnd) threadgroup_barrier(mem_flags::mem_threadgroup);
   }

@@ -622,11 +622,9 @@ INST_M2D(30)
   template [[host_name("dense_m2d_pair_" #A "_" #B "_" SUF "_" RSUF)]] kernel void dense_m2d_pair<A, B, BF, R8>( \
       device const uchar *, device float *, device const uchar *, device float *, device const bfloat *,      \
       device const float *, constant MultiM2dArgs &, uint, uint, uint);
-#define INST_M2D_PAIR(A, B)                       \
-  INST_M2D_PAIR_(A, B, true, "bf", true, "r8")    \
-  INST_M2D_PAIR_(A, B, true, "bf", false, "r16")  \
-  INST_M2D_PAIR_(A, B, false, "f32", true, "r8")  \
-  INST_M2D_PAIR_(A, B, false, "f32", false, "r16")
+#define INST_M2D_PAIR(A, B)                    \
+  INST_M2D_PAIR_(A, B, true, "bf", true, "r8") \
+  INST_M2D_PAIR_(A, B, true, "bf", false, "r16")
 
 // GDN qkvGate + betaAlpha
 INST_M2D_PAIR(13, 8)
@@ -637,11 +635,9 @@ INST_M2D_PAIR(23, 8)
   dense_m2d_triple<A, B, C, BF, R8>(device const uchar *, device float *, device const uchar *, device float *, \
                                     device const uchar *, device float *, device const bfloat *,              \
                                     device const float *, constant MultiM2dArgs &, uint, uint, uint);
-#define INST_M2D_TRIPLE(A, B, C)                       \
-  INST_M2D_TRIPLE_(A, B, C, true, "bf", true, "r8")    \
-  INST_M2D_TRIPLE_(A, B, C, true, "bf", false, "r16")  \
-  INST_M2D_TRIPLE_(A, B, C, false, "f32", true, "r8")  \
-  INST_M2D_TRIPLE_(A, B, C, false, "f32", false, "r16")
+#define INST_M2D_TRIPLE(A, B, C)                    \
+  INST_M2D_TRIPLE_(A, B, C, true, "bf", true, "r8") \
+  INST_M2D_TRIPLE_(A, B, C, true, "bf", false, "r16")
 
 // Attn q + k + v
 INST_M2D_TRIPLE(13, 14, 8)

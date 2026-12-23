@@ -22,7 +22,6 @@ public:
   static constexpr uint32_t kMaxBlocks = kMaxChunk / kGdnBlock;
 
   static bool enabled(const Engine &eng);
-  static uint32_t defaultChunkSize();
 
   // Lazily allocates ~65 MB of bf16/fp32 prefill scratch bound to `eng`.
   explicit Prefill(Engine &eng);
