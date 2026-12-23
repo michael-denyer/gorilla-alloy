@@ -338,7 +338,6 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.nBf16 = gpu_->alloc(uint64_t(R) * 8192 * 2, "n-bf16");
   s.w0 = f(R * 4, "w0");
   s.w1 = f(R * 4, "w1");
-  s.low = f(R * 256, "low");
   s.lowBf16 = gpu_->alloc(uint64_t(R) * 256 * 2, "low-bf16");
   s.x = f(R * kHidden, "x");
   s.xBf16 = gpu_->alloc(uint64_t(R) * kHidden * 2, "x-bf16");
@@ -381,7 +380,6 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.gOut = f(R * 4096, "attn-g");
   s.gOutBf16 = gpu_->alloc(uint64_t(R) * 4096 * 2, "attn-g-bf16");
   s.attnPart = f(uint64_t(R) * 16 * kAttnMaxSplits * kAttnPart, "attn-part");
-  s.qsaK = f(uint64_t(R) * kQsaDim, "qsa-k");
   s.qsaQBf = gpu_->alloc(uint64_t(R) * kQsaHeads * kQsaDim * 2, "qsa-q-bf");
   s.qsaBlockKeys = gpu_->alloc(uint64_t(R) * kQsaDim * 2, "qsa-block-keys");
   s.qsaScores = f(uint64_t(R) * maxQsaBlocks_, "qsa-scores");

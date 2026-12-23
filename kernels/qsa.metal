@@ -103,14 +103,12 @@ inline void qsa_norm_rope_store(float val, device const float *normW, device con
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// Commit previous step's accepted raw keys into qsaPending/qsaIndex, tape current
-// step's raw keys (rounded to bf16). Threadgroup: 128 threads (one per dim).
-// Also used on dense steps (no Q norm/RoPE, no current-step block pooling).
+// Commit previous step's accepted raw keys into qsaPending/qsaIndex, for a flush
+// that no step follows. Threadgroup: 128 threads (one per dim).
 kernel void qsa_commit_dense(device const bfloat *pendingIn [[buffer(0)]], device bfloat *pendingOut [[buffer(1)]],
-                             device const bfloat *prevTape [[buffer(2)]], device bfloat *curTape [[buffer(3)]],
-                             device const float *kCur [[buffer(4)]], device bfloat *qsaIndex [[buffer(5)]],
-                             device const float *kNorm [[buffer(6)]], device const float *invFreq [[buffer(7)]],
-                             constant StepTree &step [[buffer(8)]], uint tid [[thread_index_in_threadgroup]],
+                             device const bfloat *prevTape [[buffer(2)]], device bfloat *qsaIndex [[buffer(3)]],
+                             device const float *kNorm [[buffer(4)]], device const float *invFreq [[buffer(5)]],
+                             constant StepTree &step [[buffer(6)]], uint tid [[thread_index_in_threadgroup]],
                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float sgSums[4];
   threadgroup float rot[kQsaDim];
@@ -132,8 +130,6 @@ kernel void qsa_commit_dense(device const bfloat *pendingIn [[buffer(0)]], devic
   const uint openLen = step.position % kQsaBlock;
   for (uint s = 0; s < kQsaPending; ++s)
     pendingOut[s * kQsaDim + tid] = s < openLen ? bfloat(pend[s]) : bfloat(0.f);
-  for (uint r = 0; r < step.rows; ++r)
-    curTape[ulong(r) * kQsaDim + tid] = bfloat(kCur[ulong(r) * kQsaDim + tid]);
 }
 
 // Single-dispatch fused 8-way K-split exact BF16->FP32 K-only projection + previous-step commit.

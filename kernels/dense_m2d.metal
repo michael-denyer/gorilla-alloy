@@ -122,14 +122,9 @@ inline void decode_chunk<GGML_BF16>(device const uchar *g0, device const uchar *
   hi = half4(float4(as_type<bfloat4>(q.zw)));
 }
 
-inline float apply_hc_low(float v) {
-  const float x = float(bfloat(v)) * 0.25f;
-  return float(bfloat(x / (1.f + fast::exp2(-1.44269504089f * x))));
-}
-
 inline void write_output(device float *y, float v, uint accumulate, uint round) {
   const float o = accumulate ? *y + v : v;
-  *y = round == 2 ? apply_hc_low(o) : (round ? float(bfloat(o)) : o);
+  *y = round ? float(bfloat(o)) : o;
 }
 
 // Exact 8 KB (ROW8=true) or exact 16 KB (ROW8=false) threadgroup storage:
@@ -316,56 +311,56 @@ kernel void dense_m2d(device const uchar *W [[buffer(0)]], device const bfloat *
 
 // Fused 2-matrix dense matmul2d sharing X and K (splits = 1).
 // Grid: (N0/32 + N1/32, 1, 1), Group: (256, 1, 1).
-template <uint T0, uint T1, bool X_BF16, bool ROW8>
+template <uint T0, uint T1, bool ROW8>
 kernel void dense_m2d_pair(device const uchar *W0 [[buffer(0)]], device float *Y0 [[buffer(1)]],
                            device const uchar *W1 [[buffer(2)]], device float *Y1 [[buffer(3)]],
-                           device const bfloat *xBf [[buffer(4)]], device const float *xF32 [[buffer(5)]],
-                           constant MultiM2dArgs &a [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                           device const bfloat *xBf [[buffer(4)]], constant MultiM2dArgs &a [[buffer(5)]],
+                           uint tg [[threadgroup_position_in_grid]],
                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup m2d::FoldBuf<ROW8> fb;
   const uint tgs0 = a.N[0] >> 5;
   if (tg < tgs0) {
-    m2d::run_tile<T0, X_BF16, ROW8>(W0, a.p1Off[0], a.metaOff[0], xBf, xF32, Y0, nullptr, nullptr, a.K, a.N[0],
-                                    a.rows, a.xStride, a.yStride[0], 0u, a.round[0], 1u, tg, 0u, sg, lane, fb);
+    m2d::run_tile<T0, true, ROW8>(W0, a.p1Off[0], a.metaOff[0], xBf, nullptr, Y0, nullptr, nullptr, a.K, a.N[0],
+                                  a.rows, a.xStride, a.yStride[0], 0u, a.round[0], 1u, tg, 0u, sg, lane, fb);
   } else {
-    m2d::run_tile<T1, X_BF16, ROW8>(W1, a.p1Off[1], a.metaOff[1], xBf, xF32, Y1, nullptr, nullptr, a.K, a.N[1],
-                                    a.rows, a.xStride, a.yStride[1], 0u, a.round[1], 1u, tg - tgs0, 0u, sg, lane, fb);
+    m2d::run_tile<T1, true, ROW8>(W1, a.p1Off[1], a.metaOff[1], xBf, nullptr, Y1, nullptr, nullptr, a.K, a.N[1],
+                                  a.rows, a.xStride, a.yStride[1], 0u, a.round[1], 1u, tg - tgs0, 0u, sg, lane, fb);
   }
 }
 
 // Fused 3-matrix dense matmul2d sharing X and K (splits = 1).
 // Grid: (N0/32 + N1/32 + N2/32, 1, 1), Group: (256, 1, 1).
-template <uint T0, uint T1, uint T2, bool X_BF16, bool ROW8>
+template <uint T0, uint T1, uint T2, bool ROW8>
 kernel void dense_m2d_triple(device const uchar *W0 [[buffer(0)]], device float *Y0 [[buffer(1)]],
                              device const uchar *W1 [[buffer(2)]], device float *Y1 [[buffer(3)]],
                              device const uchar *W2 [[buffer(4)]], device float *Y2 [[buffer(5)]],
-                             device const bfloat *xBf [[buffer(6)]], device const float *xF32 [[buffer(7)]],
-                             constant MultiM2dArgs &a [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+                             device const bfloat *xBf [[buffer(6)]], constant MultiM2dArgs &a [[buffer(7)]],
+                             uint tg [[threadgroup_position_in_grid]],
                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
   threadgroup m2d::FoldBuf<ROW8> fb;
   const uint tgs0 = a.N[0] >> 5;
   const uint tgs1 = a.N[1] >> 5;
   if (tg < tgs0) {
-    m2d::run_tile<T0, X_BF16, ROW8>(W0, a.p1Off[0], a.metaOff[0], xBf, xF32, Y0, nullptr, nullptr, a.K, a.N[0],
-                                    a.rows, a.xStride, a.yStride[0], 0u, a.round[0], 1u, tg, 0u, sg, lane, fb);
+    m2d::run_tile<T0, true, ROW8>(W0, a.p1Off[0], a.metaOff[0], xBf, nullptr, Y0, nullptr, nullptr, a.K, a.N[0],
+                                  a.rows, a.xStride, a.yStride[0], 0u, a.round[0], 1u, tg, 0u, sg, lane, fb);
   } else if (tg < tgs0 + tgs1) {
-    m2d::run_tile<T1, X_BF16, ROW8>(W1, a.p1Off[1], a.metaOff[1], xBf, xF32, Y1, nullptr, nullptr, a.K, a.N[1],
-                                    a.rows, a.xStride, a.yStride[1], 0u, a.round[1], 1u, tg - tgs0, 0u, sg, lane, fb);
+    m2d::run_tile<T1, true, ROW8>(W1, a.p1Off[1], a.metaOff[1], xBf, nullptr, Y1, nullptr, nullptr, a.K, a.N[1],
+                                  a.rows, a.xStride, a.yStride[1], 0u, a.round[1], 1u, tg - tgs0, 0u, sg, lane, fb);
   } else {
-    m2d::run_tile<T2, X_BF16, ROW8>(W2, a.p1Off[2], a.metaOff[2], xBf, xF32, Y2, nullptr, nullptr, a.K, a.N[2],
-                                    a.rows, a.xStride, a.yStride[2], 0u, a.round[2], 1u, tg - tgs0 - tgs1, 0u, sg,
-                                    lane, fb);
+    m2d::run_tile<T2, true, ROW8>(W2, a.p1Off[2], a.metaOff[2], xBf, nullptr, Y2, nullptr, nullptr, a.K, a.N[2],
+                                  a.rows, a.xStride, a.yStride[2], 0u, a.round[2], 1u, tg - tgs0 - tgs1, 0u, sg,
+                                  lane, fb);
   }
 }
 
-// Fused HC down projection (K=8192, N=256) + hc_low: writes both float s.low and bfloat s.lowBf16.
+// Fused HC down projection (K=8192, N=256) + hc_low: writes s.lowBf16.
 // Exact 8 KB (ROW8) or 16 KB (ROW16) threadgroup memory.
 // Grid: (N / 32, splits, 1), Group: (256, 1, 1).
 template <uint TYPE, bool ROW8>
 kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device const float *xF32 [[buffer(1)]],
-                                  device float *Y [[buffer(2)]], device bfloat *Ybf [[buffer(3)]],
-                                  device coherent(device) float *partials [[buffer(4)]],
-                                  device atomic_uint *counters [[buffer(5)]], constant DenseM2dArgs &a [[buffer(6)]],
+                                  device bfloat *Ybf [[buffer(2)]],
+                                  device coherent(device) float *partials [[buffer(3)]],
+                                  device atomic_uint *counters [[buffer(4)]], constant DenseM2dArgs &a [[buffer(5)]],
                                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                   uint lane [[thread_index_in_simdgroup]]) {
   threadgroup m2d::FoldBuf<ROW8> fb;
@@ -461,10 +456,7 @@ kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device co
       partials[(ulong(tg.y) * a.rows + row) * a.N + col0 + col] = sum;
     } else {
       const float x = float(bfloat(sum)) * 0.25f;
-      const bfloat bv = bfloat(x / (1.f + fast::exp2(-1.44269504089f * x)));
-      const ulong dst = ulong(row) * a.yStride + col0 + col;
-      Y[dst] = float(bv);
-      Ybf[dst] = bv;
+      Ybf[ulong(row) * a.yStride + col0 + col] = bfloat(x / (1.f + fast::exp2(-1.44269504089f * x)));
     }
   }
   if (a.splits <= 1) return;
@@ -488,10 +480,7 @@ kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device co
       total += (s == tg.y) ? own[o] : partials[(ulong(s) * a.rows + row) * a.N + col0 + col];
     }
     const float x = float(bfloat(total)) * 0.25f;
-    const bfloat bv = bfloat(x / (1.f + fast::exp2(-1.44269504089f * x)));
-    const ulong dst = ulong(row) * a.yStride + col0 + col;
-    Y[dst] = float(bv);
-    Ybf[dst] = bv;
+    Ybf[ulong(row) * a.yStride + col0 + col] = bfloat(x / (1.f + fast::exp2(-1.44269504089f * x)));
   }
   if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 }
@@ -592,7 +581,7 @@ kernel void dense_m2d_hc_up_mix(device const uchar *W [[buffer(0)]], device cons
 
 #define INST_M2D_HC_(T, R8, RSUF)                                                                             \
   template [[host_name("dense_m2d_hc_down_low_" #T "_" RSUF)]] kernel void dense_m2d_hc_down_low<T, R8>(      \
-      device const uchar *, device const float *, device float *, device bfloat *,                            \
+      device const uchar *, device const float *, device bfloat *,                                            \
       device coherent(device) float *, device atomic_uint *, constant DenseM2dArgs &, uint2, uint, uint);     \
   template [[host_name("dense_m2d_hc_up_mix_" #T "_" RSUF)]] kernel void dense_m2d_hc_up_mix<T, R8>(          \
       device const uchar *, device const bfloat *, device const float *, device float *, device bfloat *,     \
@@ -618,26 +607,22 @@ INST_M2D(14)
 INST_M2D(23)
 INST_M2D(30)
 
-#define INST_M2D_PAIR_(A, B, BF, SUF, R8, RSUF)                                                               \
-  template [[host_name("dense_m2d_pair_" #A "_" #B "_" SUF "_" RSUF)]] kernel void dense_m2d_pair<A, B, BF, R8>( \
+#define INST_M2D_PAIR_(A, B, R8, RSUF)                                                                        \
+  template [[host_name("dense_m2d_pair_" #A "_" #B "_bf_" RSUF)]] kernel void dense_m2d_pair<A, B, R8>(       \
       device const uchar *, device float *, device const uchar *, device float *, device const bfloat *,      \
-      device const float *, constant MultiM2dArgs &, uint, uint, uint);
-#define INST_M2D_PAIR(A, B)                    \
-  INST_M2D_PAIR_(A, B, true, "bf", true, "r8") \
-  INST_M2D_PAIR_(A, B, true, "bf", false, "r16")
+      constant MultiM2dArgs &, uint, uint, uint);
+#define INST_M2D_PAIR(A, B) INST_M2D_PAIR_(A, B, true, "r8") INST_M2D_PAIR_(A, B, false, "r16")
 
 // GDN qkvGate + betaAlpha
 INST_M2D_PAIR(13, 8)
 INST_M2D_PAIR(23, 8)
 
-#define INST_M2D_TRIPLE_(A, B, C, BF, SUF, R8, RSUF)                                                          \
-  template [[host_name("dense_m2d_triple_" #A "_" #B "_" #C "_" SUF "_" RSUF)]] kernel void                   \
-  dense_m2d_triple<A, B, C, BF, R8>(device const uchar *, device float *, device const uchar *, device float *, \
-                                    device const uchar *, device float *, device const bfloat *,              \
-                                    device const float *, constant MultiM2dArgs &, uint, uint, uint);
-#define INST_M2D_TRIPLE(A, B, C)                    \
-  INST_M2D_TRIPLE_(A, B, C, true, "bf", true, "r8") \
-  INST_M2D_TRIPLE_(A, B, C, true, "bf", false, "r16")
+#define INST_M2D_TRIPLE_(A, B, C, R8, RSUF)                                                                   \
+  template [[host_name("dense_m2d_triple_" #A "_" #B "_" #C "_bf_" RSUF)]] kernel void                        \
+  dense_m2d_triple<A, B, C, R8>(device const uchar *, device float *, device const uchar *, device float *,   \
+                                device const uchar *, device float *, device const bfloat *,                  \
+                                constant MultiM2dArgs &, uint, uint, uint);
+#define INST_M2D_TRIPLE(A, B, C) INST_M2D_TRIPLE_(A, B, C, true, "r8") INST_M2D_TRIPLE_(A, B, C, false, "r16")
 
 // Attn q + k + v
 INST_M2D_TRIPLE(13, 14, 8)
