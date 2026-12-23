@@ -10,7 +10,7 @@ namespace q4e {
 
 class Encoder;
 
-// Chunked prefill engine (64-256 rows per chunk) reusing target Engine's existing
+// Chunked prefill engine (up to kMaxChunk rows per chunk) reusing target Engine's existing
 // repacked weight buffers (DenseM2d, native IQ expert planes, shared planes, BF16 router,
 // interleaved Q8_0 hc inject) with zero extra weight RAM.
 class Prefill {
@@ -23,7 +23,7 @@ public:
 
   static bool enabled(const Engine &eng);
 
-  // Lazily allocates ~65 MB of bf16/fp32 prefill scratch bound to `eng`.
+  // Allocates the bf16/fp32 prefill scratch bound to `eng`, 349 MiB at the default context length.
   explicit Prefill(Engine &eng);
 
   // Ingests prompt[startPos..count-1] into `eng` (startPos must match eng.position() with fold()==0),
