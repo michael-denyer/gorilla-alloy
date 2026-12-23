@@ -25,6 +25,8 @@ Verifies:
  11. Clean SIGTERM shutdown (exit code 0).
  12. A GPU error at any point, or a lack of threads, fails one request and not the
      server, and a second SIGTERM ends it in the middle of a reply.
+ 13. GORILLA_ALLOY_MAX_CONTEXT, or its old name Q4E_MAX_CONTEXT, sets the context length
+     when --max-context does not.
 
 Standard library only (Python 3.9+).
 """
@@ -413,7 +415,7 @@ def check_failures(cmd, host, port, base, ready_timeout):
         gpu, threads = os.path.join(folder, "gpu"), os.path.join(folder, "threads")
         library = os.path.join(os.path.dirname(cmd[0]), "fault_inject.dylib")
         env = {**os.environ, "DYLD_INSERT_LIBRARIES": library, "FAULT_GPU": gpu, "FAULT_THREADS": threads}
-        env["Q4E_MAX_CONTEXT"] = "1024"  # must give way to the --max-context in cmd
+        env["GORILLA_ALLOY_MAX_CONTEXT"] = env["Q4E_MAX_CONTEXT"] = "1024"  # must give way to the --max-context in cmd
         proc = subprocess.Popen(
             cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
@@ -429,6 +431,17 @@ def check_failures(cmd, host, port, base, ready_timeout):
         finally:
             proc.kill()
             proc.wait()
+
+
+def check_context_variables(program, model_flags):
+    """Each name of the variable sets the context length, and the new name counts when both are set."""
+    new, old = {"GORILLA_ALLOY_MAX_CONTEXT": "2000001"}, {"Q4E_MAX_CONTEXT": "2000002"}
+    others = {k: v for k, v in os.environ.items() if not k.endswith("_MAX_CONTEXT")}
+    cmd = [program, "greedy", "hi", "1", *model_flags]
+    for given, used in ((new, "2000001"), (old, "2000002"), ({**new, **old}, "2000001")):
+        res = subprocess.run(cmd, env={**others, **given}, capture_output=True, text=True, check=False)
+        # The model allows less, so the program stops with an error that names the length.
+        assert f"max-context {used} exceeds" in res.stderr, f"with {given}: {res.stderr}"
 
 
 def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, model_flags):
@@ -472,7 +485,8 @@ def main():
     prompt_text = "Write a Python function to compute the factorial of n iteratively."
     max_toks_match = 48
 
-    print("[1/12] Running gorilla-alloy spec reference for T=0 exact match...", flush=True)
+    print("[1/12] Testing the context variables, then running gorilla-alloy spec for the T=0 match...", flush=True)
+    check_context_variables(q4e_bin, model_flags)
     spec_text, spec_ids = run_q4e_spec(q4e_bin, prompt_text, max_toks_match, args.rows, args.lookup_rows, model_flags)
     print(f"      gorilla-alloy spec produced {len(spec_ids)} tokens ({len(spec_text)} chars)", flush=True)
 

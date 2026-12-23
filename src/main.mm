@@ -140,7 +140,7 @@ int usage() {
                "  Flags of every command:\n"
                "    --model PATH             target GGUF, its first shard (default: in the Hugging Face cache)\n"
                "    --draft PATH             draft safetensors file (default: in the Hugging Face cache)\n"
-               "    --max-context N          KV/QSA context length (default 32768)\n"
+               "    --max-context N          KV/QSA context length (default 32768; env GORILLA_ALLOY_MAX_CONTEXT)\n"
                "    --cache-dir PATH         repack cache directory (default $HOME/.cache/gorilla-alloy; env GORILLA_ALLOY_CACHE_DIR)\n"
                "    --no-cache               disable persistent repack cache (env GORILLA_ALLOY_NO_CACHE=1)\n"
                "    --                       ends these flags, so that TEXT can be one of them\n"
