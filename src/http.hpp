@@ -99,6 +99,7 @@ struct SendQueue {
 // does after piped input, looks the same.
 bool clientGone(int fd);
 
+std::string jsonResponse(int status, const std::string &body); // with its HTTP head
 void sendJson(int fd, int status, const std::string &body);
 std::string errorBody(const std::string &type, const std::string &message);
 void sendError(int fd, int status, const std::string &type, const std::string &message);

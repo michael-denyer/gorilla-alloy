@@ -1,6 +1,6 @@
 #pragma once
 
-#include "sampling.hpp"
+#include "sampling_cpu.hpp"
 
 #include <cstdint>
 #include <string>
