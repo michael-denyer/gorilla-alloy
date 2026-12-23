@@ -2,6 +2,7 @@
 #include "server.hpp"
 
 #include "chat.hpp"
+#include "chat_reply.hpp"
 #include "draft.hpp"
 #include "engine.hpp"
 #include "http.hpp"
@@ -22,14 +23,12 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
 #include <memory>
 #include <mutex>
 #include <random>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -46,15 +45,6 @@ void handleSignal(int signal) {
   if (gStopRequested) ::_exit(128 + signal);
   gStopRequested = 1;
 }
-
-std::string fmtDouble(double x, int digits = 3) {
-  if (!std::isfinite(x)) return "0";
-  char buf[64];
-  std::snprintf(buf, sizeof buf, "%.*f", digits, x);
-  return buf;
-}
-
-const std::string kThinkEnd = "</think>"; // the model's token between its reasoning and its answer
 
 std::string deriveModelId(const std::string &path) {
   std::string name = path;
@@ -107,50 +97,6 @@ std::string makeRequestId(uint64_t seq) {
   return buf;
 }
 
-std::string buildUsageAndTimings(uint32_t promptTokens, uint32_t cachedTokens, uint32_t completionTokens,
-                                 uint32_t firstEmission, double ttftSec, double decodeSec, uint32_t cycles,
-                                 uint32_t drafted, uint32_t accepted) {
-  const uint32_t decodeTokens = completionTokens > firstEmission ? (completionTokens - firstEmission) : 0u;
-  const double promptMs = ttftSec * 1e3;
-  const double newPromptTokens = promptTokens > cachedTokens ? double(promptTokens - cachedTokens) : 0.0;
-  const double promptPerSec = ttftSec > 0.0 ? newPromptTokens / ttftSec : 0.0;
-  const double predictedMs = decodeSec * 1e3;
-  const double predictedPerSec = (decodeSec > 0.0 && decodeTokens > 0) ? double(decodeTokens) / decodeSec : 0.0;
-  const double acceptedPerCycle = cycles > 0 ? double(accepted) / double(cycles) : 0.0;
-
-  std::ostringstream oss;
-  oss << "\"usage\":{\"prompt_tokens\":" << promptTokens
-      << ",\"completion_tokens\":" << completionTokens
-      << ",\"total_tokens\":" << (promptTokens + completionTokens) << "},"
-      << "\"timings\":{\"prompt_n\":" << (promptTokens > cachedTokens ? (promptTokens - cachedTokens) : 0u)
-      << ",\"prompt_ms\":" << fmtDouble(promptMs, 3)
-      << ",\"prompt_per_second\":" << fmtDouble(promptPerSec, 3)
-      << ",\"predicted_n\":" << completionTokens
-      << ",\"predicted_ms\":" << fmtDouble(predictedMs, 3)
-      << ",\"predicted_per_second\":" << fmtDouble(predictedPerSec, 3)
-      << ",\"ttft_ms\":" << fmtDouble(promptMs, 3)
-      << ",\"cache_n\":" << cachedTokens
-      << ",\"draft_n\":" << drafted
-      << ",\"draft_n_accepted\":" << accepted
-      << ",\"cycles\":" << cycles
-      << ",\"accepted_per_cycle\":" << fmtDouble(acceptedPerCycle, 4) << "},"
-      << "\"metrics\":{\"speculation\":{\"cycles\":" << cycles
-      << ",\"drafted\":" << drafted
-      << ",\"accepted\":" << accepted
-      << ",\"accepted_per_cycle\":" << fmtDouble(acceptedPerCycle, 4) << "}}";
-  return oss.str();
-}
-
-// Finds earliest occurrence of any stop string in `buf`. Returns npos if none match.
-size_t findStopMatch(const std::string &buf, const std::vector<std::string> &stops) {
-  size_t best = std::string::npos;
-  for (const std::string &s : stops) {
-    const size_t pos = buf.find(s);
-    if (pos != std::string::npos && pos < best) best = pos;
-  }
-  return best;
-}
-
 void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) {
   if (!st.ready.load(std::memory_order_acquire)) {
     sendError(fd, 503, "service_unavailable", "model is still loading");
@@ -179,11 +125,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     req.sampling.seed = (uint64_t(rd()) << 32) ^ uint64_t(rd());
   }
 
-  const std::string reqId = makeRequestId(++st.reqCounter);
-  const int64_t created = int64_t(std::time(nullptr));
-
-  size_t maxStopLen = 0;
-  for (const std::string &s : req.stop) maxStopLen = std::max(maxStopLen, s.size());
+  ChatReply reply(req, makeRequestId(++st.reqCounter), int64_t(std::time(nullptr)));
 
   @autoreleasepool {
     if (promptIds.empty()) {
@@ -199,61 +141,15 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     const uint32_t maxAvail = st.engine->maxContext() - uint32_t(promptIds.size()) - Engine::kMaxRows;
     const uint32_t effectiveMax = std::min(req.maxTokens, maxAvail);
 
-    bool thinking = req.reasoningEffort != "off"; // until the model closes its reasoning
-    uint32_t thinkEnd = 0;
-    if (thinking) {
-      try {
-        thinkEnd = st.tokenizer->id(kThinkEnd);
-      } catch (const std::exception &e) {
-        sendError(fd, 500, "internal_error", e.what());
-        return;
-      }
-    }
-
-    if (req.stream) {
-      const std::string hdr =
-          "HTTP/1.1 200 OK\r\n"
-          "Content-Type: text/event-stream\r\n"
-          "Cache-Control: no-cache\r\n" +
-          gCorsHeader + "Connection: close\r\n\r\n";
-      if (!sendAll(fd, hdr)) return;
-
-      const std::string roleChunk =
-          "data: {\"id\":" + jsonEscape(reqId) +
-          ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
-          ",\"model\":" + jsonEscape(req.model) +
-          ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
-      if (!sendAll(fd, roleChunk)) return;
-    }
+    if (!sendAll(fd, reply.start())) return;
 
     // Other requests wait while this one holds the model, so nothing below waits for the
     // client until the lock is released.
     std::unique_lock<std::mutex> lock(st.inferMutex);
     if (clientGone(fd)) return;
 
-    std::string pending;
-    std::string fullReasoning, fullContent;
     SendQueue unsent;
-    bool stoppedByUserStop = false;
     bool clientDisconnected = false;
-
-    // Moves the first n bytes of `pending` into the reply. False once the client is gone.
-    auto emitText = [&](size_t n) -> bool {
-      if (!n) return true;
-      const std::string text = pending.substr(0, n);
-      pending.erase(0, n);
-      if (!req.stream) {
-        (thinking ? fullReasoning : fullContent) += text;
-        return true;
-      }
-      unsent.append(
-          "data: {\"id\":" + jsonEscape(reqId) +
-          ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
-          ",\"model\":" + jsonEscape(req.model) +
-          ",\"choices\":[{\"index\":0,\"delta\":{" + (thinking ? "\"reasoning_content\":" : "\"content\":") +
-          jsonEscape(text) + "},\"finish_reason\":null}]}\n\n");
-      return unsent.sendReady(fd);
-    };
 
     // Both callbacks return whether to go on.
     auto clientStays = [&] {
@@ -263,25 +159,11 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
 
     auto emitToken = [&](uint32_t token) {
       if (!clientStays()) return false;
-      pending += st.tokenizer->decode(token);
-
-      if (const size_t matchPos = findStopMatch(pending, req.stop); matchPos != std::string::npos) {
-        clientDisconnected = !emitText(matchPos);
-        pending.clear();
-        stoppedByUserStop = true;
-        return false;
+      if (const std::string bytes = reply.add(st.tokenizer->decode(token)); !bytes.empty()) {
+        unsent.append(bytes);
+        clientDisconnected = !unsent.sendReady(fd);
       }
-      if (thinking && token == thinkEnd) {
-        pending.resize(pending.size() - kThinkEnd.size());
-        clientDisconnected = !emitText(pending.size());
-        thinking = false;
-      } else {
-        // Hold back at most (maxStopLen - 1) bytes so a split stop sequence is never flushed.
-        const size_t keep = maxStopLen > 1 ? (maxStopLen - 1) : 0;
-        if (pending.size() > keep)
-          clientDisconnected = !emitText(completeUtf8Prefix(pending.substr(0, pending.size() - keep)));
-      }
-      return !clientDisconnected;
+      return !clientDisconnected && !reply.stopped();
     };
 
     GenerationStats stats;
@@ -289,47 +171,15 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       stats = st.session->generate(promptIds, effectiveMax, st.opts.policy, emitToken, req.sampling, clientStays);
     } catch (const std::exception &e) {
       lock.unlock();
-      if (req.stream) {
-        unsent.append("data: " + errorBody("internal_error", e.what()) + "\n\n");
-        unsent.flush(fd);
-      } else {
-        sendError(fd, 500, "internal_error", e.what());
-      }
+      unsent.append(reply.fail(e.what()));
+      unsent.flush(fd);
       return;
     }
     lock.unlock();
 
     if (clientDisconnected) return;
-
-    // Flush any remaining buffered bytes (normal completion).
-    if (!emitText(pending.size())) return;
-
-    const std::string finishReason = stats.stopped || stoppedByUserStop ? "stop" : "length";
-    const std::string statsJson =
-        buildUsageAndTimings(stats.promptTokens, stats.cachedTokens, stats.generated, stats.firstEmission, stats.ttft,
-                             stats.decode, stats.cycles, stats.drafted, stats.accepted);
-
-    if (req.stream) {
-      unsent.append(
-          "data: {\"id\":" + jsonEscape(reqId) +
-          ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
-          ",\"model\":" + jsonEscape(req.model) +
-          ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + jsonEscape(finishReason) + "}]," +
-          statsJson + "}\n\n" + "data: [DONE]\n\n");
-      unsent.flush(fd);
-      return;
-    }
-
-    const std::string reasoning =
-        fullReasoning.empty() ? "" : ",\"reasoning_content\":" + jsonEscape(fullReasoning);
-    const std::string resp =
-        "{\"id\":" + jsonEscape(reqId) +
-        ",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
-        ",\"model\":" + jsonEscape(req.model) +
-        ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" + jsonEscape(fullContent) +
-        reasoning + "},\"finish_reason\":" + jsonEscape(finishReason) + "}]," +
-        statsJson + "}";
-    sendJson(fd, 200, resp);
+    unsent.append(reply.finish(stats));
+    unsent.flush(fd);
   }
 }
 

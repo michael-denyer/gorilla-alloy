@@ -192,7 +192,7 @@ bool clientGone(int fd) {
   return ::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR)) != 0;
 }
 
-void sendJson(int fd, int status, const std::string &body) {
+std::string jsonResponse(int status, const std::string &body) {
   std::ostringstream oss;
   oss << "HTTP/1.1 " << status << " " << statusText(status) << "\r\n"
       << "Content-Type: application/json\r\n"
@@ -200,8 +200,10 @@ void sendJson(int fd, int status, const std::string &body) {
       << gCorsHeader
       << "Connection: close\r\n\r\n"
       << body;
-  sendAll(fd, oss.str());
+  return oss.str();
 }
+
+void sendJson(int fd, int status, const std::string &body) { sendAll(fd, jsonResponse(status, body)); }
 
 std::string errorBody(const std::string &type, const std::string &message) {
   return "{\"error\":{\"message\":" + jsonEscape(message) + ",\"type\":" + jsonEscape(type) + "}}";

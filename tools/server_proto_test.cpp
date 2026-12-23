@@ -1,4 +1,6 @@
-// Deterministic randomized property tests for src/json.hpp and src/http.hpp (no model, no GPU, no sockets).
+// Deterministic randomized property tests for src/json.hpp, src/http.hpp and src/chat_reply.hpp (no model, no GPU, no
+// sockets).
+#include "../src/chat_reply.hpp"
 #include "../src/http.hpp"
 #include "../src/json.hpp"
 
@@ -429,6 +431,225 @@ void testMiscHelpers() {
         "header parse");
 }
 
+q4e::ChatRequest chatRequest(bool stream, const std::vector<std::string> &stop = {}, const char *effort = "off") {
+  q4e::ChatRequest req;
+  req.model = "qwen4";
+  req.stream = stream;
+  req.stop = stop;
+  req.reasoningEffort = effort;
+  return req;
+}
+
+// The whole response to a request whose reply is these tokens, as far as a stop string lets them come.
+std::string respond(const q4e::ChatRequest &req, const std::vector<std::string> &tokens,
+                    const q4e::GenerationStats &stats = {}) {
+  q4e::ChatReply reply(req, "chatcmpl-1", 1700000000);
+  std::string bytes = reply.start();
+  for (const std::string &token : tokens) {
+    bytes += reply.add(token);
+    if (reply.stopped()) break;
+  }
+  return bytes + reply.finish(stats);
+}
+
+// What a client reads out of a response.
+struct Received {
+  std::string reasoning, content, finishReason;
+  bool hasReasoning = false; // also when it is empty
+  size_t texts = 0;          // chunks with text
+};
+
+Received receive(const std::string &response) {
+  Received r;
+  const auto read = [&r](const q4e::JsonValue &json, const char *part) {
+    const q4e::JsonValue &choice = json.get("choices")->arr.at(0);
+    const q4e::JsonValue *reasoning = choice.get(part)->get("reasoning_content");
+    const q4e::JsonValue *content = choice.get(part)->get("content");
+    if (reasoning) r.reasoning += reasoning->str;
+    if (content) r.content += content->str;
+    r.hasReasoning |= reasoning != nullptr;
+    r.texts += (reasoning && !reasoning->str.empty()) || (content && !content->str.empty());
+    r.finishReason += choice.get("finish_reason")->str;
+  };
+  const size_t bodyAt = response.find("\r\n\r\n") + 4;
+  const std::string head = response.substr(0, bodyAt), body = response.substr(bodyAt);
+  if (head.find("text/event-stream") == std::string::npos) {
+    const std::string length = "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+    check("reply", head.find(length) != std::string::npos, "wrong Content-Length in " + head);
+    read(q4e::parseJson(body), "message");
+    return r;
+  }
+  const std::string done = "data: [DONE]\n\n";
+  check("reply", body.ends_with(done), "the stream does not end with [DONE]");
+  for (size_t at = 0; at + done.size() < body.size();) {
+    const size_t end = body.find("\n\n", at);
+    check("reply", body.compare(at, 6, "data: ") == 0, "an event does not begin with data:");
+    read(q4e::parseJson(body.substr(at + 6, end - at - 6)), "delta");
+    at = end + 2;
+  }
+  return r;
+}
+
+void testReplyBytes() {
+  q4e::gCorsHeader = "Access-Control-Allow-Origin: http://localhost:3000\r\nVary: Origin\r\n";
+  const q4e::GenerationStats stats{.promptTokens = 38, .cachedTokens = 8, .generated = 5, .cycles = 3, .drafted = 21,
+                                   .accepted = 2, .firstEmission = 1, .ttft = 0.25, .decode = 0.125};
+  const std::string statistics =
+      R"("usage":{"prompt_tokens":38,"completion_tokens":5,"total_tokens":43},)"
+      R"("timings":{"prompt_n":30,"prompt_ms":250.000,"prompt_per_second":120.000,"predicted_n":5,"predicted_ms":125.000,)"
+      R"("predicted_per_second":32.000,"ttft_ms":250.000,"cache_n":8,"draft_n":21,"draft_n_accepted":2,"cycles":3,)"
+      R"("accepted_per_cycle":0.6667},"metrics":{"speculation":{"cycles":3,"drafted":21,"accepted":2,)"
+      R"("accepted_per_cycle":0.6667}}})";
+  const std::vector<std::string> tokens = {"The", " \"user\"", "</think>", "4", "2"};
+
+  const std::string streamHead = "HTTP/1.1 200 OK\r\n"
+                                 "Content-Type: text/event-stream\r\n"
+                                 "Cache-Control: no-cache\r\n"
+                                 "Access-Control-Allow-Origin: http://localhost:3000\r\n"
+                                 "Vary: Origin\r\n"
+                                 "Connection: close\r\n\r\n";
+  const std::string chunk = R"(data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,)"
+                            R"("model":"qwen4","choices":[{"index":0,"delta":)";
+  const std::string start = streamHead + chunk + R"({"role":"assistant","content":""},"finish_reason":null}]})" + "\n\n";
+  const std::string streamed = respond(chatRequest(true, {}, "high"), tokens, stats);
+  check("reply:stream",
+        streamed == start + chunk + R"({"reasoning_content":"The"},"finish_reason":null}]})" + "\n\n" +
+                        chunk + R"({"reasoning_content":" \"user\""},"finish_reason":null}]})" + "\n\n" +
+                        chunk + R"({"content":"4"},"finish_reason":null}]})" + "\n\n" +
+                        chunk + R"({"content":"2"},"finish_reason":null}]})" + "\n\n" +
+                        chunk + R"({},"finish_reason":"length"}],)" + statistics + "\n\n" + "data: [DONE]\n\n",
+        streamed);
+
+  const auto jsonHead = [](const std::string &status, const std::string &body) {
+    return "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+           "\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\nVary: Origin\r\nConnection: close\r\n\r\n";
+  };
+  const std::string body = R"({"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"qwen4",)"
+                           R"("choices":[{"index":0,"message":{"role":"assistant","content":"42",)"
+                           R"("reasoning_content":"The \"user\""},"finish_reason":"length"}],)" +
+                           statistics;
+  const std::string plain = respond(chatRequest(false, {}, "high"), tokens, stats);
+  check("reply:plain", plain == jsonHead("200 OK", body) + body, plain);
+
+  // After an error the text held back for a stop string stays out of the reply.
+  const std::string error = R"({"error":{"message":"GPU command failed","type":"internal_error"}})";
+  for (const bool stream : {true, false}) {
+    q4e::ChatReply reply(chatRequest(stream, {"abc"}), "chatcmpl-1", 1700000000);
+    const std::string failed = reply.start() + reply.add("1ab") + reply.fail("GPU command failed");
+    const std::string want = stream ? start + chunk + R"({"content":"1"},"finish_reason":null}]})" + "\n\n" +
+                                          "data: " + error + "\n\n"
+                                    : jsonHead("500 Internal Server Error", error) + error;
+    check("reply:error", failed == want, failed);
+  }
+  q4e::gCorsHeader.clear();
+}
+
+void testReplyText() {
+  struct Case {
+    const char *name;
+    std::vector<std::string> stop;
+    const char *effort;
+    std::vector<std::string> tokens;
+    std::string reasoning, content;
+    const char *finishReason;
+    size_t texts; // chunks with text when streamed
+  };
+  const std::string cut = "\xEF\xBF\xBD"; // U+FFFD, for a character that did not come whole
+  const std::vector<Case> cases = {
+      {"no tokens", {}, "off", {}, "", "", "length", 0},
+      {"each token at once", {}, "off", {"a", "b", "c"}, "", "abc", "length", 3},
+
+      {"stop inside a token", {"5"}, "off", {"4, 5, 6"}, "", "4, ", "stop", 1},
+      {"stop over several tokens", {", 5"}, "off", {"4", ",", " 5", ", 6"}, "", "4", "stop", 1},
+      {"stop at the first token", {"4"}, "off", {"4", "5"}, "", "", "stop", 0},
+      {"the earliest of two stops", {"cd", "bc"}, "off", {"abcd"}, "", "a", "stop", 1},
+      {"the stop that is complete first", {"bcd", "c"}, "off", {"a", "b", "c", "d"}, "", "ab", "stop", 1},
+      {"a stop that only begins", {"abc"}, "off", {"ab", "d", "e"}, "", "abde", "length", 3},
+      {"a stop that begins at the end", {"abc"}, "off", {"xab"}, "", "xab", "length", 2},
+      {"a stop longer than the reply", {"0123456789"}, "off", {"0", "1", "2"}, "", "012", "length", 1},
+
+      {"reasoning", {}, "high", {"Hm", "</think>", "42"}, "Hm", "42", "length", 2},
+      {"reasoning off", {}, "off", {"Hm", "</think>", "42"}, "", "Hm</think>42", "length", 3},
+      {"reasoning cut", {}, "low", {"H", "m"}, "Hm", "", "length", 2},
+      {"reasoning empty", {}, "high", {"</think>", "42"}, "", "42", "length", 1},
+      {"reasoning ends once", {}, "high", {"a", "</think>", "b", "</think>"}, "a", "b</think>", "length", 3},
+      {"only the token ends it", {}, "high", {"a", "</", "think>", "b"}, "a</think>b", "", "length", 4},
+      {"stop at the end of the reasoning", {"</think>"}, "high", {"Hm", "</think>", "42"}, "Hm", "", "stop", 1},
+      {"stop inside the reasoning", {"m"}, "high", {"Hm", "</think>", "42"}, "H", "", "stop", 1},
+      {"held back at the end of the reasoning", {"m4"}, "high", {"Hm", "</think>", "42"}, "Hm", "42", "length", 4},
+
+      {"a character over two tokens", {}, "off", {"a\xC3", "\xA9", "b"}, "", "a\xC3\xA9" "b", "length", 3},
+      {"a character over four tokens", {}, "off", {"\xF0", "\x9F", "\x9A", "\x80"}, "", "\xF0\x9F\x9A\x80", "length", 1},
+      {"a character cut by the end", {}, "off", {"a", "\xF0\x9F"}, "", "a" + cut, "length", 2},
+      {"a character cut by a stop", {"x"}, "off", {"a", "\xC3", "x"}, "", "a" + cut, "stop", 2},
+      {"a character cut by the reasoning's end", {}, "high", {"\xE6\x97", "</think>", "b"}, cut, "b", "length", 2},
+      {"held back inside a character", {"xyz"}, "off", {"\xE6\x97\xA5\xE6\x9C\xAC"}, "", "\xE6\x97\xA5\xE6\x9C\xAC",
+       "length", 2},
+  };
+  for (const Case &c : cases) {
+    for (const bool stream : {true, false}) {
+      const Received r = receive(respond(chatRequest(stream, c.stop, c.effort), c.tokens));
+      const std::string name = std::string("reply:") + c.name + (stream ? ", streamed" : ", plain");
+      check(name.c_str(), r.reasoning == c.reasoning && r.content == c.content && r.finishReason == c.finishReason,
+            "reasoning '" + r.reasoning + "', content '" + r.content + "', " + r.finishReason);
+      if (stream) check(name.c_str(), r.texts == c.texts, std::to_string(r.texts) + " chunks with text");
+      else check(name.c_str(), r.hasReasoning == !c.reasoning.empty(), "reasoning_content is there when it is empty");
+    }
+  }
+
+  // The model's own stop tokens end a reply too.
+  const Received ended = receive(respond(chatRequest(true), {"a"}, {.stopped = true}));
+  check("reply:stop token", ended.finishReason == "stop", ended.finishReason);
+}
+
+// Any tokens, also ones that no model would give: both kinds of reply have the text of a reference that keeps
+// everything and holds nothing back.
+void testReplyRandom(std::mt19937_64 &rng) {
+  static const std::vector<std::string> pieces = {"a", "b", "ab", "ba", "aab", "</think>", "</", "think>", "\n", "\"",
+                                                  "\xC3", "\xA9", "\xF0\x9F", "\x9A\x80", "\xE6\x97\xA5", "\xE6", "\xFF"};
+  const auto pick = [&rng] { return pieces[rng() % pieces.size()]; };
+  size_t stops = 0, both = 0;
+  for (int trial = 0; trial < 20000; ++trial) {
+    std::vector<std::string> stop(rng() % 3), tokens(rng() % 24);
+    for (std::string &s : stop) {
+      s = pick();
+      while (rng() % 2) s += pick();
+    }
+    for (std::string &s : tokens) s = pick();
+    const char *effort = rng() % 2 ? "high" : "off";
+
+    std::string reasoning, content;
+    std::string *part = effort[0] == 'h' ? &reasoning : &content;
+    bool stopped = false;
+    for (const std::string &token : tokens) {
+      *part += token;
+      size_t match = std::string::npos;
+      for (const std::string &s : stop) match = std::min(match, part->find(s));
+      stopped = match != std::string::npos;
+      if (stopped) {
+        part->resize(match);
+        break;
+      }
+      if (part == &reasoning && token == "</think>") {
+        reasoning.resize(reasoning.size() - token.size());
+        part = &content;
+      }
+    }
+    stops += stopped;
+    both += !reasoning.empty() && !content.empty();
+
+    for (const bool stream : {true, false}) {
+      const Received r = receive(respond(chatRequest(stream, stop, effort), tokens));
+      if (r.reasoning != q4e::validUtf8(reasoning) || r.content != q4e::validUtf8(content) ||
+          r.finishReason != (stopped ? "stop" : "length")) {
+        fail("reply:random", "trial " + std::to_string(trial) + (stream ? " streamed" : " plain"));
+        return;
+      }
+    }
+  }
+  check("reply:random", stops > 2000 && both > 2000, "too few replies with a stop, or with reasoning and content");
+}
+
 } // namespace
 
 int main() {
@@ -438,6 +659,9 @@ int main() {
   testChunkedDecoder(rng);
   testSendQueue(rng);
   testMiscHelpers();
+  testReplyBytes();
+  testReplyText();
+  testReplyRandom(rng);
   std::printf("server_proto_test: %d failed\n", gFailures);
   return gFailures != 0;
 }
