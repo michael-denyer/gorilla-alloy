@@ -35,9 +35,8 @@ struct MatmulArgs {
 
 // attn_decode_gqa8 takes a row's tokens kAttnSplit at a time, a threadgroup for
 // each KV head, and attn_combine_f4 merges them. For dense context (p <= 2050) up to 33 splits
-// cover 2112 tokens; sparse QSA attends <= 513 blocks (2052 tokens), also
-// <= 33 splits at 16 blocks/split. kAttnMaxSplits sizes s.attnPart with headroom
-// for smaller split sizes on long contexts / low row counts.
+// cover 2112 tokens; sparse QSA attends <= 513 blocks (2052 tokens), <= 9 splits
+// of kQsaBlocksPerSplit. kAttnMaxSplits sizes s.attnPart with headroom.
 // A split's partials are its running max, sum and 256 unnormalized outputs.
 #define kAttnSplit 64
 #define kAttnMaxSplits 64
@@ -51,7 +50,7 @@ struct MatmulArgs {
 #define kQsaHeads 4
 #define kQsaDim 128
 #define kQsaPending 3
-#define kQsaBlocksPerSplit 16
+#define kQsaBlocksPerSplit 64
 #define kQsaMaxSelected (kQsaTopBlocks + 1)
 
 struct QsaArgs {

@@ -152,7 +152,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   };
   auto addHyperM2d = [&](HyperWeights &h) {
     for (Weight *w : {&h.down, &h.up}) {
-      if (*w && w->t->type != GgmlType::Q8_0 && w->t->type != GgmlType::BF16)
+      if (w->t->type != GgmlType::Q8_0 && w->t->type != GgmlType::BF16)
         throw std::runtime_error(w->t->name + ": no hyper-connection kernel for type " + typeName(w->t->type));
       addDenseM2d(*w);
     }

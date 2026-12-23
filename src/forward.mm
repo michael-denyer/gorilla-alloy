@@ -10,83 +10,11 @@ namespace {
 MTLSize size(NSUInteger x, NSUInteger y = 1) { return MTLSizeMake(x, y, 1); }
 
 uint32_t denseM2dSplits(uint32_t K, uint32_t N) {
-  if (K == 8192 && N == 256) return 4;
   const uint32_t colTiles = N / 32;
   const uint32_t groups = K / 32;
   uint32_t splits = 1;
   while (splits * 2 <= groups / 16 && colTiles * splits < 256) splits *= 2;
   return splits;
-}
-
-void denseM2dSingle(Engine &eng, Encoder &enc, const Weight &w, BufView xBf, BufView xF32, bool useBf, BufView y,
-                    uint32_t rows, uint32_t xStride, uint32_t yStride, bool round, bool accumulate = false) {
-  const uint32_t splits = denseM2dSplits(w.K, w.N);
-  DenseM2dArgs a{};
-  a.K = w.K;
-  a.N = w.N;
-  a.rows = rows;
-  a.xStride = xStride;
-  a.yStride = yStride;
-  a.accumulate = accumulate;
-  a.round = round;
-  a.splits = splits;
-  a.p1Off = w.m2d.p1Off;
-  a.metaOff = w.m2d.metaOff;
-  const std::string k =
-      "dense_m2d_" + std::to_string(uint32_t(w.t->type)) + (useBf ? "_bf" : "_f32") + (rows <= 8 ? "_r8" : "_r16");
-  enc.dispatch(k, {w.m2d.buf, useBf ? xBf : xF32, xF32, y, eng.s.m2dPartials, eng.s.m2dCounters},
-               size(w.N / 32, splits), size(256), &a, sizeof a);
-}
-
-void denseM2dPair(Encoder &enc, const Weight &w0, BufView y0, uint32_t y0Stride, bool r0, const Weight &w1, BufView y1,
-                  uint32_t y1Stride, bool r1, BufView xBf, uint32_t rows, uint32_t xStride) {
-  MultiM2dArgs a{};
-  a.K = w0.K;
-  a.rows = rows;
-  a.xStride = xStride;
-  a.N[0] = w0.N;
-  a.N[1] = w1.N;
-  a.yStride[0] = y0Stride;
-  a.yStride[1] = y1Stride;
-  a.round[0] = r0;
-  a.round[1] = r1;
-  a.p1Off[0] = w0.m2d.p1Off;
-  a.p1Off[1] = w1.m2d.p1Off;
-  a.metaOff[0] = w0.m2d.metaOff;
-  a.metaOff[1] = w1.m2d.metaOff;
-  const uint32_t tgs = w0.N / 32 + w1.N / 32;
-  const std::string k = "dense_m2d_pair_" + std::to_string(uint32_t(w0.t->type)) + "_" +
-                        std::to_string(uint32_t(w1.t->type)) + (rows <= 8 ? "_bf_r8" : "_bf_r16");
-  enc.dispatch(k, {w0.m2d.buf, y0, w1.m2d.buf, y1, xBf}, size(tgs), size(256), &a, sizeof a);
-}
-
-void denseM2dTriple(Encoder &enc, const Weight &w0, BufView y0, uint32_t y0Stride, bool r0, const Weight &w1,
-                    BufView y1, uint32_t y1Stride, bool r1, const Weight &w2, BufView y2, uint32_t y2Stride, bool r2,
-                    BufView xBf, uint32_t rows, uint32_t xStride) {
-  MultiM2dArgs a{};
-  a.K = w0.K;
-  a.rows = rows;
-  a.xStride = xStride;
-  a.N[0] = w0.N;
-  a.N[1] = w1.N;
-  a.N[2] = w2.N;
-  a.yStride[0] = y0Stride;
-  a.yStride[1] = y1Stride;
-  a.yStride[2] = y2Stride;
-  a.round[0] = r0;
-  a.round[1] = r1;
-  a.round[2] = r2;
-  a.p1Off[0] = w0.m2d.p1Off;
-  a.p1Off[1] = w1.m2d.p1Off;
-  a.p1Off[2] = w2.m2d.p1Off;
-  a.metaOff[0] = w0.m2d.metaOff;
-  a.metaOff[1] = w1.m2d.metaOff;
-  a.metaOff[2] = w2.m2d.metaOff;
-  const uint32_t tgs = w0.N / 32 + w1.N / 32 + w2.N / 32;
-  const std::string k = "dense_m2d_triple_" + std::to_string(uint32_t(w0.t->type)) + "_" +
-                        std::to_string(uint32_t(w1.t->type)) + "_" + std::to_string(uint32_t(w2.t->type)) +
-                        (rows <= 8 ? "_bf_r8" : "_bf_r16");
-  enc.dispatch(k, {w0.m2d.buf, y0, w1.m2d.buf, y1, w2.m2d.buf, y2, xBf}, size(tgs), size(256), &a, sizeof a);
 }
 
 void denseMatmul(Engine &eng, Encoder &enc, const Weight &w, BufView x, BufView y, uint32_t rows, uint32_t xStride,
@@ -98,7 +26,72 @@ void denseMatmul(Engine &eng, Encoder &enc, const Weight &w, BufView x, BufView 
     xBf = eng.s.hOutBf16;
   else if (x.buffer == eng.s.gOut.buffer && x.offset == eng.s.gOut.offset)
     xBf = eng.s.gOutBf16;
-  denseM2dSingle(eng, enc, w, xBf, x, xBf.buffer != nil, y, rows, xStride, yStride, round);
+  const bool useBf = xBf.buffer != nil;
+  const uint32_t splits = denseM2dSplits(w.K, w.N);
+  DenseM2dArgs a{};
+  a.K = w.K;
+  a.N = w.N;
+  a.rows = rows;
+  a.xStride = xStride;
+  a.yStride = yStride;
+  a.round = round;
+  a.splits = splits;
+  a.p1Off = w.m2d.p1Off;
+  a.metaOff = w.m2d.metaOff;
+  const std::string k =
+      "dense_m2d_" + std::to_string(uint32_t(w.t->type)) + (useBf ? "_bf" : "_f32") + (rows <= 8 ? "_r8" : "_r16");
+  enc.dispatch(k, {w.m2d.buf, useBf ? xBf : x, x, y, eng.s.m2dPartials, eng.s.m2dCounters}, size(w.N / 32, splits),
+               size(256), &a, sizeof a);
+}
+
+void denseM2dPair(Encoder &enc, const Weight &w0, BufView y0, const Weight &w1, BufView y1, BufView xBf,
+                  uint32_t rows) {
+  MultiM2dArgs a{};
+  a.K = w0.K;
+  a.rows = rows;
+  a.xStride = w0.K;
+  a.N[0] = w0.N;
+  a.N[1] = w1.N;
+  a.yStride[0] = w0.N;
+  a.yStride[1] = w1.N;
+  a.round[0] = 1;
+  a.round[1] = 1;
+  a.p1Off[0] = w0.m2d.p1Off;
+  a.p1Off[1] = w1.m2d.p1Off;
+  a.metaOff[0] = w0.m2d.metaOff;
+  a.metaOff[1] = w1.m2d.metaOff;
+  const uint32_t tgs = w0.N / 32 + w1.N / 32;
+  const std::string k = "dense_m2d_pair_" + std::to_string(uint32_t(w0.t->type)) + "_" +
+                        std::to_string(uint32_t(w1.t->type)) + (rows <= 8 ? "_bf_r8" : "_bf_r16");
+  enc.dispatch(k, {w0.m2d.buf, y0, w1.m2d.buf, y1, xBf}, size(tgs), size(256), &a, sizeof a);
+}
+
+void denseM2dTriple(Encoder &enc, const Weight &w0, BufView y0, const Weight &w1, BufView y1, const Weight &w2,
+                    BufView y2, BufView xBf, uint32_t rows) {
+  MultiM2dArgs a{};
+  a.K = w0.K;
+  a.rows = rows;
+  a.xStride = w0.K;
+  a.N[0] = w0.N;
+  a.N[1] = w1.N;
+  a.N[2] = w2.N;
+  a.yStride[0] = w0.N;
+  a.yStride[1] = w1.N;
+  a.yStride[2] = w2.N;
+  a.round[0] = 1;
+  a.round[1] = 1;
+  a.round[2] = 1;
+  a.p1Off[0] = w0.m2d.p1Off;
+  a.p1Off[1] = w1.m2d.p1Off;
+  a.p1Off[2] = w2.m2d.p1Off;
+  a.metaOff[0] = w0.m2d.metaOff;
+  a.metaOff[1] = w1.m2d.metaOff;
+  a.metaOff[2] = w2.m2d.metaOff;
+  const uint32_t tgs = w0.N / 32 + w1.N / 32 + w2.N / 32;
+  const std::string k = "dense_m2d_triple_" + std::to_string(uint32_t(w0.t->type)) + "_" +
+                        std::to_string(uint32_t(w1.t->type)) + "_" + std::to_string(uint32_t(w2.t->type)) +
+                        (rows <= 8 ? "_bf_r8" : "_bf_r16");
+  enc.dispatch(k, {w0.m2d.buf, y0, w1.m2d.buf, y1, w2.m2d.buf, y2, xBf}, size(tgs), size(256), &a, sizeof a);
 }
 } // namespace
 
@@ -386,19 +379,18 @@ void Engine::mix(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combin
   enc.dispatch(hcKern, {s.streams, h.norm, h.inject.buffer ? h.inject : s.n, s.n, wNew, s.branch, wPrev, s.nBf16},
                size(rows), size(1024), &a, sizeof a);
 
-  const uint32_t splits = denseM2dSplits(h.down.K, h.down.N);
   DenseM2dArgs da{};
   da.K = h.down.K;
   da.N = h.down.N;
   da.rows = rows;
   da.xStride = 8192;
   da.yStride = 256;
-  da.splits = splits;
+  da.splits = 4;
   da.p1Off = h.down.m2d.p1Off;
   da.metaOff = h.down.m2d.metaOff;
   const std::string dk =
       "dense_m2d_hc_down_low_" + std::to_string(uint32_t(h.down.t->type)) + (rows <= 8 ? "_r8" : "_r16");
-  enc.dispatch(dk, {h.down.m2d.buf, s.n, s.lowBf16, s.m2dPartials, s.m2dCounters}, size(h.down.N / 32, splits),
+  enc.dispatch(dk, {h.down.m2d.buf, s.n, s.lowBf16, s.m2dPartials, s.m2dCounters}, size(h.down.N / 32, da.splits),
                size(256), &da, sizeof da);
 
   DenseM2dArgs ua{};
@@ -419,10 +411,9 @@ void Engine::gdn(Encoder &enc, uint32_t L, uint32_t rows) {
   const LayerWeights &w = layers[L];
   const LayerState &st = state[L];
   const BufView tape = st.tape[parity_], prev = st.tape[parity_ ^ 1];
-  if (rows <= 16 && w.qkvGate.m2d && w.betaAlpha.m2d &&
-      w.qkvGate.K == 2048 && w.betaAlpha.K == 2048 && w.betaAlpha.t->type == GgmlType::Q8_0 &&
+  if (w.betaAlpha.t->type == GgmlType::Q8_0 &&
       (w.qkvGate.t->type == GgmlType::Q5_K || w.qkvGate.t->type == GgmlType::IQ4_XS)) {
-    denseM2dPair(enc, w.qkvGate, s.P, 12288, true, w.betaAlpha, s.BA, 64, true, s.xBf16, rows, 2048);
+    denseM2dPair(enc, w.qkvGate, s.P, w.betaAlpha, s.BA, s.xBf16, rows);
   } else {
     denseMatmul(*this, enc, w.qkvGate, s.x, s.P, rows, 2048, 12288, true);
     denseMatmul(*this, enc, w.betaAlpha, s.x, s.BA, rows, 2048, 64, true);
@@ -447,8 +438,8 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
   const uint32_t qt = uint32_t(w.q.t->type), kt = uint32_t(w.k.t->type), vt = uint32_t(w.v.t->type);
   const bool qkvCombo = (qt == 13 && kt == 14 && vt == 8) || (qt == 23 && kt == 14 && vt == 8) ||
                         (qt == 23 && kt == 13 && vt == 14) || (qt == 23 && kt == 14 && vt == 14);
-  if (rows <= 16 && qkvCombo && w.q.m2d && w.k.m2d && w.v.m2d && w.q.K == 2048) {
-    denseM2dTriple(enc, w.q, s.Q, 8192, true, w.k, s.K, 512, true, w.v, s.V, 512, true, s.xBf16, rows, 2048);
+  if (qkvCombo) {
+    denseM2dTriple(enc, w.q, s.Q, w.k, s.K, w.v, s.V, s.xBf16, rows);
   } else {
     denseMatmul(*this, enc, w.q, s.x, s.Q, rows, 2048, 8192, true);
     denseMatmul(*this, enc, w.k, s.x, s.K, rows, 2048, 512, true);
@@ -507,7 +498,7 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
     sa.qa.maxComplete = (step_.position + maxDepth + 1) / kQsaBlock;
     sa.qa.scoreStride = maxQsaBlocks_;
     // Constant across row counts so tree rows stay bit-identical to chain rows.
-    sa.qa.blocksPerSplit = 64;
+    sa.qa.blocksPerSplit = kQsaBlocksPerSplit;
     const uint32_t numHistTiles = (sa.qa.historyBlocks + 63) / 64;
     enc.dispatch(rows <= 8 ? "qsa_score_r8" : "qsa_score_r16",
                  {s.qsaQBf, st.qsaIndex, s.qsaBlockKeys, s.qsaScores}, size(numHistTiles + 1), size(256), &sa,

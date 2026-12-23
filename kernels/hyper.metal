@@ -1,5 +1,4 @@
-// Hyper-connection residual (4 streams of 2048), the per-layer mixes and the
-// PLE n-gram embedding.
+// Hyper-connection residual (4 streams of 2048) and the PLE n-gram embedding.
 // Values that splash rounds to bf16 between ops are rounded here at the same
 // points (docs/spec/hc_ple_moe_head.md §6.1) and kept in float buffers.
 #include <metal_stdlib>

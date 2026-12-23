@@ -280,7 +280,7 @@ kernel void prefill_dense_triple(device const uchar *p0a [[buffer(0)]], device c
   }
 }
 
-// Fused HC up projection (K=256, N=8192) + hc_mix using execution_simdgroups<4> matmul2d(64, 64, 32)!
+// Fused HC up projection (K=256, N=8192) + mix using execution_simdgroups<4> matmul2d(64, 64, 32)!
 // Grid: (2048 / 64, ceil(rows / 64)), Group: (128).
 template <uint TYPE>
 kernel void prefill_hc_up_mix(device const uchar *p0 [[buffer(0)]], device const uchar *p1 [[buffer(1)]],

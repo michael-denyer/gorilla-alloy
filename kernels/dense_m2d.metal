@@ -485,7 +485,7 @@ kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device co
   if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 }
 
-// Fused HC up projection (K=256, N=8192 = 4 streams x 2048) + hc_mix:
+// Fused HC up projection (K=256, N=8192 = 4 streams x 2048) + mix:
 //   x[row][d] = bf16(sum_{st=0..3} N_in[row][st*2048+d] * sigm(bf16(g[row][st*2048+d])) * 0.25)
 // Exact 8 KB (ROW8) or 16 KB (ROW16) threadgroup memory, single fold pass per stream.
 // Grid: (2048 / 32 = 64, 1, 1), Group: (256, 1, 1). Each simdgroup handles 1 group (g = sg) of K=256.
