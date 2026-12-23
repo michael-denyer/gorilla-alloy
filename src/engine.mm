@@ -150,6 +150,13 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
     computeDenseM2dShape(w, bytes, p1Off, metaOff);
     denseM2dTargets.push_back({&w, w.t->name + ":m2d", bytes, p1Off, metaOff, uint32_t(w.t->type)});
   };
+  auto addHyperM2d = [&](HyperWeights &h) {
+    for (Weight *w : {&h.down, &h.up}) {
+      if (w->t->type != GgmlType::Q8_0 && w->t->type != GgmlType::BF16)
+        throw std::runtime_error(w->t->name + ": no hyper-connection kernel for type " + typeName(w->t->type));
+      addDenseM2d(*w);
+    }
+  };
   auto addMoeM2d = [&](Weight &w, MoeNativePlanes &out, bool isShared) {
     const bool typeOk = isShared ? isMoeSharedType(w.t->type) : isMoeNativeType(w.t->type);
     if (!typeOk) throw std::runtime_error(w.t->name + ": no matmul2d expert layout for type " + typeName(w.t->type));
@@ -161,8 +168,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
 
   if (options_.globals) {
     addDenseM2d(output);
-    addDenseM2d(finalHyper.down);
-    addDenseM2d(finalHyper.up);
+    addHyperM2d(finalHyper);
   }
   for (uint32_t L : boundLayers) {
     LayerWeights &w = layers[L];
@@ -174,9 +180,9 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
     }
     routerTargets.push_back({&w, b + "router_bf16"});
 
-    for (Weight *pw : {&w.mixerHyper.down, &w.mixerHyper.up, &w.ffnHyper.down, &w.ffnHyper.up,
-                       &w.qkvGate, &w.betaAlpha, &w.ssmOut, &w.q, &w.k, &w.v, &w.o,
-                       &w.pleKey, &w.pleValue})
+    addHyperM2d(w.mixerHyper);
+    addHyperM2d(w.ffnHyper);
+    for (Weight *pw : {&w.qkvGate, &w.betaAlpha, &w.ssmOut, &w.q, &w.k, &w.v, &w.o, &w.pleKey, &w.pleValue})
       addDenseM2d(*pw);
     addMoeM2d(w.gateExps, w.gateM2d, false);
     addMoeM2d(w.upExps, w.upM2d, false);
@@ -338,9 +344,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.nBf16 = gpu_->alloc(uint64_t(R) * 8192 * 2, "n-bf16");
   s.w0 = f(R * 4, "w0");
   s.w1 = f(R * 4, "w1");
-  s.low = f(R * 256, "low");
   s.lowBf16 = gpu_->alloc(uint64_t(R) * 256 * 2, "low-bf16");
-  s.g = f(R * 8192, "g");
   s.x = f(R * kHidden, "x");
   s.xBf16 = gpu_->alloc(uint64_t(R) * kHidden * 2, "x-bf16");
   s.m2dPartials = gpu_->alloc(2u << 20, "m2d-partials");
@@ -352,10 +356,6 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   static_assert(kGroupActive == 257 + kMaxRows * 9);
   s.groups = f(5120, "expert-groups");
   s.routeDone = f(1, "route-done");
-  s.expGate = f(R * 9 * 512, "exp-gate");
-  s.expUp = f(R * 9 * 512, "exp-up");
-  s.expAct = f(R * 9 * 512, "exp-act");
-  s.expOut = f(R * 9 * kHidden, "exp-out");
   s.expActBf16 = gpu_->alloc(uint64_t(R) * 9 * 512 * 2, "exp-act-bf16");
   s.expOutBf16 = gpu_->alloc(uint64_t(R) * 9 * kHidden * 2, "exp-out-bf16");
   s.pleIdx = f(R * 16, "ple-idx");
@@ -370,9 +370,6 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.argmax = f(R, "argmax");
   s.P = f(R * 12288, "gdn-p");
   s.BA = f(R * 64, "gdn-ba");
-  s.u = f(R * 8192, "gdn-u");
-  s.q = f(R * 2048, "gdn-q");
-  s.o = f(R * 4096, "gdn-o");
   s.hOut = f(R * 4096, "gdn-h");
   s.hOutBf16 = gpu_->alloc(uint64_t(R) * 4096 * 2, "gdn-h-bf16");
   s.Q = f(R * 8192, "attn-q");
@@ -382,8 +379,6 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.gOut = f(R * 4096, "attn-g");
   s.gOutBf16 = gpu_->alloc(uint64_t(R) * 4096 * 2, "attn-g-bf16");
   s.attnPart = f(uint64_t(R) * 16 * kAttnMaxSplits * kAttnPart, "attn-part");
-  s.qsaQ = f(uint64_t(R) * kQsaHeads * kQsaDim, "qsa-q");
-  s.qsaK = f(uint64_t(R) * kQsaDim, "qsa-k");
   s.qsaQBf = gpu_->alloc(uint64_t(R) * kQsaHeads * kQsaDim * 2, "qsa-q-bf");
   s.qsaBlockKeys = gpu_->alloc(uint64_t(R) * kQsaDim * 2, "qsa-block-keys");
   s.qsaScores = f(uint64_t(R) * maxQsaBlocks_, "qsa-scores");

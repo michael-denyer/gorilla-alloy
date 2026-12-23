@@ -77,13 +77,12 @@ struct LayerState {
 // Step scratch for up to kMaxRows rows.
 struct Scratch {
   BufView tokens, before;
-  BufView streams, n, nBf16, w0, w1, low, lowBf16, g, x, xBf16, branch;
+  BufView streams, n, nBf16, w0, w1, lowBf16, x, xBf16, branch;
   BufView m2dPartials, m2dCounters; // single-pass K-split scratch for dense_m2d
-  BufView P, BA, u, q, o, hOut, hOutBf16;     // GDN
+  BufView P, BA, hOut, hOutBf16;              // GDN
   BufView Q, K, V, qOut, gOut, gOutBf16;      // attention
   BufView attnPart;                 // [kMaxRows][16][kAttnMaxSplits][kAttnPart]: attn_decode_gqa8's splits
   // QSA indexer scratch (attention layers, shared across layers).
-  BufView qsaQ, qsaK;               // float[kMaxRows][512], float[kMaxRows][128]
   BufView qsaQBf;                   // bfloat[kMaxRows][4][128]
   BufView qsaBlockKeys;             // bfloat[kMaxRows][128] (path-completed blocks for current step)
   BufView qsaScores;                // float[kMaxRows][maxQsaBlocks]
@@ -92,7 +91,7 @@ struct Scratch {
   BufView qsaCounts;                // uint32_t[kMaxRows]
   // routerLogits [kLayers][kMaxRows][256] and ids [kLayers][kMaxRows][9]: each
   // layer's router logits and routed slots (moe), kept through the step.
-  BufView routerLogits, ids, routeWeights, expGate, expUp, expAct, expOut, groups, routeDone;
+  BufView routerLogits, ids, routeWeights, groups, routeDone;
   BufView expActBf16, expOutBf16;
   BufView pleIdx, pleRows, pleK, pleV, pleCin, pleGated, pleHist;
   BufView logits, argmax;

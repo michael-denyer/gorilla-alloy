@@ -1,5 +1,4 @@
-// Hyper-connection residual (4 streams of 2048), the per-layer mixes and the
-// PLE n-gram embedding.
+// Hyper-connection residual (4 streams of 2048) and the PLE n-gram embedding.
 // Values that splash rounds to bf16 between ops are rounded here at the same
 // points (docs/spec/hc_ple_moe_head.md §6.1) and kept in float buffers.
 #include <metal_stdlib>
@@ -50,20 +49,9 @@ kernel void hc_combine(device float *streams [[buffer(0)]], device const float *
 }
 
 // low = bf16(silu(bf16(acc) / 4)), in place. Grid: rows * 256.
+// Only matmul_bench's dispatch test runs it: a step does this inside dense_m2d_hc_down_low.
 kernel void hc_low(device float *low [[buffer(0)]], uint i [[thread_position_in_grid]]) {
   low[i] = bf16r(silu(bf16r(low[i]) / float(kStreams)));
-}
-
-// x[row][d] = bf16(sum_s n[s][d] * sigma(bf16(g[s][d])) / 4). Grid: (2048, rows).
-kernel void hc_mix(device const float *n [[buffer(0)]], device const float *g [[buffer(1)]],
-                   device float *x [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
-  const uint d = gid.x, row = gid.y;
-  float s = 0.f;
-  for (uint k = 0; k < kStreams; ++k) {
-    const ulong c = ulong(row) * kWidth + k * kHidden + d;
-    s += n[c] * sigm(bf16r(g[c]));
-  }
-  x[ulong(row) * kHidden + d] = bf16r(s / float(kStreams));
 }
 
 // The draft's features: x rows into slot `slot` of captures [rows][5][2048]. Grid: (2048, rows).
