@@ -119,13 +119,6 @@ struct DraftConvArgs {
   u32 stage;    // 0 before the sublayer, 1 after it (adds the residual)
 };
 
-struct DraftHeadArgs {
-  u32 rows;
-  u32 heads;
-  u32 stride;   // floats from a row to the next
-  u32 position; // of row 0
-};
-
 struct DraftAttnArgs {
   u32 position; // of block row 0; the context holds positions below it
   u32 rows;

@@ -365,7 +365,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   // path the target agrees with. Greedy decoding submits the next proposal right behind that step
   // and has the GPU find the path. Sampling finds it on the CPU, so its next proposal waits.
   static const bool noDraftAhead = std::getenv("Q4E_NO_DRAFT_AHEAD") && std::getenv("Q4E_NO_DRAFT_AHEAD")[0] == '1';
-  const bool useAhead = !sampleMode && draft_.canRunAhead() && !noDraftAhead && !target_.gpu().profiling;
+  const bool useAhead = !sampleMode && !noDraftAhead && !target_.gpu().profiling;
   const auto more = [&] { return !done && target_.position() + Engine::kMaxRows <= target_.maxContext(); };
   // Gives the draft the rows just committed and, if another cycle follows, has it propose after `next`.
   const auto submitDraft = [&](const std::vector<uint32_t> &committed) {

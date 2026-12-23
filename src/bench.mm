@@ -245,11 +245,11 @@ int runBench(Engine &target, DraftModel &draft, const BenchOptions &options) {
   if (out) std::fclose(out);
 
   const uint32_t R = options.rounds;
-  std::printf("\n%u rounds of %zu short prompts, max_tokens %u, %s, lookup up to %u rows, %s draft\n", R,
+  std::printf("\n%u rounds of %zu short prompts, max_tokens %u, %s, lookup up to %u rows\n", R,
               prompts.size(), options.maxTokens,
               options.policy.rows ? ("tree of " + std::to_string(options.policy.rows) + " draft rows").c_str()
                                   : "chain of 7 draft rows",
-              options.policy.lookupRows, options.fourBitDraft ? "IQ4_NL" : "BF16");
+              options.policy.lookupRows);
   std::printf("decode, all short prompts: %s tok/s (median over rounds of each round's mean)\n",
               perRound(results, R, [](const Result &x) { return x.decodeTps; }, 1).c_str());
   std::printf("prefill: %s tok/s\n", perRound(results, R, [](const Result &x) { return x.prefillTps; }, 0).c_str());

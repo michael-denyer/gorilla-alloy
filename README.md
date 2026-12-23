@@ -179,8 +179,8 @@ build/gorilla-alloy greedy "Explain why the sky is blue in two sentences." 128
 build/gorilla-alloy greedy "Write a haiku about Metal shaders." 64 \
   --temperature 0.7 --top-k 40 --top-p 0.9 --seed 42
 
-# Speculative decode of 256 tokens, with the defaults of the server: a tree of 7 draft rows, up to 15 lookup
-# rows and the 4-bit draft (`spec PROMPT 256 7 15 1` in full)
+# Speculative decode of 256 tokens, with the defaults of the server: a tree of 7 draft rows and up to 15 lookup
+# rows (`spec PROMPT 256 7 15` in full)
 build/gorilla-alloy spec "Write a C++20 LRU cache." 256
 
 # Sampled speculative decode (same text as the greedy command with the same flags)
@@ -200,7 +200,7 @@ Start the local server:
 
 ```sh
 build/gorilla-alloy serve --host 127.0.0.1 --port 8123 \
-  --max-context 32768 --rows 7 --lookup-rows 15 --four-bit-draft 1
+  --max-context 32768 --rows 7 --lookup-rows 15
 ```
 
 Endpoints:

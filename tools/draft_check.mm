@@ -72,7 +72,7 @@ struct Step {
 };
 
 int headStart(Gpu &gpu, const GgufModel &model, const Safetensors &weights) {
-  DraftModel plain(gpu, weights, model, true), ahead(gpu, weights, model, true);
+  DraftModel plain(gpu, weights, model), ahead(gpu, weights, model);
   const Tensor &e = model.tensor("token_embd.weight");
   const BufView embedding = gpu.alloc(e.bytes, "embedding");
   std::memcpy(embedding.host, e.data, e.bytes);
@@ -122,7 +122,7 @@ double gap(double a, double b) {
 
 int againstReference(const char *gguf, const char *metallib, const Safetensors &weights, const char *textPath) {
   Engine engine(gguf, metallib);
-  DraftModel draft(engine.gpu(), weights, engine.model(), true);
+  DraftModel draft(engine.gpu(), weights, engine.model());
   ref::Draft reference(weights, engine.model());
   reference.narrow = reference.fourBit = true;
   std::ifstream in(textPath, std::ios::binary);
@@ -182,7 +182,7 @@ int dump(Gpu &gpu, const GgufModel &model, const Safetensors &weights, const cha
   std::vector<uint32_t> tokens(total);
   in.read(reinterpret_cast<char *>(tokens.data()), std::streamsize(total) * 4);
 
-  DraftModel draft(gpu, weights, model, true);
+  DraftModel draft(gpu, weights, model);
   const BufView captures = gpu.alloc(W * 4, "captures");
   std::ofstream out(outPath, std::ios::binary);
   header[0] = 0x4C443451;

@@ -223,7 +223,7 @@ int main(int argc, char **argv) {
   try {
     Engine engine(argv[1], argv[2]);
     Safetensors weights(argv[3]);
-    DraftModel draft(engine.gpu(), weights, engine.model(), true);
+    DraftModel draft(engine.gpu(), weights, engine.model());
     Tokenizer tok(engine.model());
 
     bool allOk = runSyntheticTests(engine.gpu(), 0.001 / 9.0); // Bonferroni over its 9 tests

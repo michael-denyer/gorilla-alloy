@@ -124,17 +124,17 @@ int usage() {
                "                             chat prompt, greedy (or sampled if T > 0) decode of N tokens on the GPU\n"
                "  gorilla-alloy ref-greedy TEXT [N]    the same on the slow CPU reference\n"
                "  gorilla-alloy ref-spec TEXT [N]      CPU reference with the DFlash2 draft's chains, reporting acceptance\n"
-               "  gorilla-alloy spec TEXT [N] [ROWS] [LOOKUP_ROWS] [FOUR_BIT] [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
+               "  gorilla-alloy spec TEXT [N] [ROWS] [LOOKUP_ROWS] [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
                "                             speculative decode on the GPU, a tree of ROWS draft rows\n"
                "                             (default 7; 0: the selector's chain of 7), up to LOOKUP_ROWS of them the\n"
-               "                             lookup chain's (default 15), with the 4-bit draft unless FOUR_BIT is 0\n"
+               "                             lookup chain's (default 15)\n"
                "  gorilla-alloy bench [--rounds N] [--rows R] [--max-tokens M] [--prompts PATH] [--out JSONL]\n"
-               "            [--four-bit-draft 0|1] [--lookup-rows N] [--adaptive-rows 0|1]\n"
+               "            [--lookup-rows N] [--adaptive-rows 0|1]\n"
                "            [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
                "                             decode, prefill and TTFT over the short prompts in PATH\n"
                "                             (default tools/bench_prompts.json)\n"
                "  gorilla-alloy serve [--host 127.0.0.1] [--port 8123] [--rows R] [--lookup-rows N]\n"
-               "            [--four-bit-draft 0|1] [--cors-origin ORIGIN]\n"
+               "            [--cors-origin ORIGIN]\n"
                "                             OpenAI-compatible HTTP/1.1 server; web pages may use it only from\n"
                "                             ORIGIN, such as http://localhost:3000, or '*' for any\n"
                "  Flags of every command:\n"
@@ -553,7 +553,7 @@ TreePolicy policyArgs(const std::vector<std::string> &args, size_t at) {
   return p;
 }
 
-int spec(const char *argv0, const std::string &text, int count, const TreePolicy &policy, bool fourBitDraft,
+int spec(const char *argv0, const std::string &text, int count, const TreePolicy &policy,
          const SamplingParams &sampling) {
   EngineOptions eo;
   eo.maxContext = gMaxContext;
@@ -561,7 +561,7 @@ int spec(const char *argv0, const std::string &text, int count, const TreePolicy
   eo.cacheDir = gCacheDir;
   Engine engine(modelPath(), metallibPath(argv0), eo);
   Safetensors weights(draftPath());
-  DraftModel draft(engine.gpu(), weights, engine.model(), fourBitDraft);
+  DraftModel draft(engine.gpu(), weights, engine.model());
   Speculator speculator(engine, draft);
   Tokenizer tok(engine.model());
   std::vector<uint32_t> ids;
@@ -605,8 +605,6 @@ int bench(const char *argv0, int argc, char **argv) {
       o.prompts = value();
     else if (flag == "--out")
       o.out = value();
-    else if (flag == "--four-bit-draft")
-      o.fourBitDraft = zeroOrOne(flag, value());
     else if (flag == "--lookup-rows")
       o.policy.lookupRows = number<uint32_t>(flag, value());
     else if (flag == "--adaptive-rows")
@@ -631,7 +629,7 @@ int bench(const char *argv0, int argc, char **argv) {
   eo.cacheDir = gCacheDir;
   Engine engine(modelPath(), metallibPath(argv0), eo);
   Safetensors weights(draftPath());
-  DraftModel draft(engine.gpu(), weights, engine.model(), o.fourBitDraft);
+  DraftModel draft(engine.gpu(), weights, engine.model());
   return runBench(engine, draft, o);
 }
 
@@ -655,8 +653,6 @@ int serve(const char *argv0, int argc, char **argv) {
       o.policy.rows = number<uint32_t>(flag, value());
     else if (flag == "--lookup-rows")
       o.policy.lookupRows = number<uint32_t>(flag, value());
-    else if (flag == "--four-bit-draft")
-      o.fourBitDraft = zeroOrOne(flag, value());
     else if (flag == "--cors-origin") {
       o.corsOrigin = value();
       if (o.corsOrigin.ends_with('/')) o.corsOrigin.pop_back(); // as copied from an address bar
@@ -827,11 +823,10 @@ int main(int argc, char **argv) {
     }
     if (cmd == "spec" && argc >= 3) {
       SamplingParams sp;
-      const auto pos = splitSamplingFlags(argc, argv, 3, 4, sp);
+      const auto pos = splitSamplingFlags(argc, argv, 3, 3, sp);
       const uint32_t n = pos.empty() ? 128 : number<uint32_t>("N", pos[0]);
       const TreePolicy pol = policyArgs(pos, 1);
-      const bool fourBit = pos.size() > 3 ? zeroOrOne("FOUR_BIT", pos[3]) : true;
-      return spec(argv[0], argv[2], n, pol, fourBit, sp);
+      return spec(argv[0], argv[2], n, pol, sp);
     }
     if (cmd == "bench") return bench(argv[0], argc - 2, argv + 2);
     if (cmd == "serve") return serve(argv[0], argc - 2, argv + 2);

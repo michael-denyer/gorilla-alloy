@@ -11,7 +11,6 @@ struct BenchOptions {
   std::string out;                                  // JSON lines of each request, when set
   uint32_t rounds = 5;
   uint32_t maxTokens = 512;
-  bool fourBitDraft = true; // DraftModel's IQ4_NL draft
   TreePolicy policy;
   SamplingParams sampling;
 };
