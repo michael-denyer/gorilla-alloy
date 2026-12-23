@@ -119,7 +119,7 @@ EOF
 install -m 644 "${ROOT}/LICENSE" "${ROOT}/THIRD_PARTY_NOTICES" "${STAGE}/"
 
 rm -f "${OUT}"
-hdiutil create -volname "Gorilla Alloy" -srcfolder "${STAGE}" -ov -format UDZO "${OUT}" >/dev/null
+diskutil image create from --volumeName "Gorilla Alloy" --format UDZO "${STAGE}" "${OUT}"
 
 echo "Built ${OUT}"
 shasum -a 256 "${OUT}"
