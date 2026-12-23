@@ -2,6 +2,8 @@
 """Checks how gorilla-alloy takes its arguments, without the model: python3 tools/cli_test.py [PROGRAM]"""
 
 import os
+import re
+import shlex
 import subprocess
 import sys
 
@@ -14,7 +16,7 @@ CASES = [
     ("bench --rounds", HOME, "missing value for --rounds"),
     ("bench --rounds five", HOME, "--rounds: not a valid number: five"),
     ("bench --rows -1", HOME, "--rows: not a valid number: -1"),
-    ("bench --four-bit-draft yes", HOME, "--four-bit-draft: not 0 or 1: yes"),
+    ("bench --adaptive-rows yes", HOME, "--adaptive-rows: not 0 or 1: yes"),
     ("bench --temperature 0.7x", HOME, "--temperature: not a valid number: 0.7x"),
     ("bench --row-cost nan", HOME, "--row-cost: not a valid number: nan"),
     ("bench --base-cost -1", HOME, "--base-cost: must not be negative: -1"),
@@ -25,7 +27,7 @@ CASES = [
     ("tokenize -- --model", HOME, f"cannot open /nowhere/.cache/huggingface/hub{MODEL}"),
     ("greedy hi 64k", HOME, "N: not a valid number: 64k"),
     ("greedy Why is the sky blue", HOME, "unexpected argument the (put the prompt in quotes)"),
-    ("spec hi 64 7 15 2", HOME, "FOUR_BIT: not 0 or 1: 2"),
+    ("spec hi 64 7 15 2", HOME, "unexpected argument 2 (put the prompt in quotes)"),
     ("serve --port 80a80", HOME, "--port: not a valid number: 80a80"),
     ("serve --port 0", HOME, "--port must be 1 to 65535"),
     ("serve --port 65536", HOME, "--port: not a valid number: 65536"),
@@ -39,10 +41,21 @@ CASES = [
 ]
 
 
+def quickstart() -> list[str]:
+    """The arguments of each command that the DMG's app shows."""
+    with open(os.path.join(os.path.dirname(__file__), "../packaging/build-dmg.sh")) as script:
+        shown = re.findall(r'^echo "  gorilla-alloy (.+)"$', script.read(), re.MULTILINE)
+    if not shown:
+        sys.exit("cli_test.py finds no command in packaging/build-dmg.sh")
+    return [arguments.replace('\\"', '"') for arguments in shown]
+
+
 def main() -> int:
     failed = 0
-    for arguments, env, expected in CASES:
-        command = [os.path.abspath(PROGRAM), *arguments.split()]
+    # Each gets past its arguments, to a model that is missing or a port that is in use.
+    accepted = [(arguments, HOME, ": cannot ") for arguments in quickstart()]
+    for arguments, env, expected in CASES + accepted:
+        command = [os.path.abspath(PROGRAM), *shlex.split(arguments)]
         try:
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5, check=False)
             outcome = f"exit {result.returncode}: {result.stderr.strip()}"

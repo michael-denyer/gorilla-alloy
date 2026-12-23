@@ -29,6 +29,9 @@ public:
   // Generic dispatch: buffers bound at indices 0.., bytes after them.
   void dispatch(const std::string &kernel, std::initializer_list<BufView> buffers, MTLSize grid, MTLSize group,
                 const void *bytes = nullptr, size_t byteCount = 0);
+  // The same with the arguments in a buffer, which an earlier dispatch may write.
+  void dispatch(const std::string &kernel, std::initializer_list<BufView> buffers, MTLSize grid, MTLSize group,
+                BufView args);
   void dispatchThreads(const std::string &kernel, std::initializer_list<BufView> buffers, MTLSize threads,
                        MTLSize group, const void *bytes = nullptr, size_t byteCount = 0);
   void dispatchIndirect(const std::string &kernel, std::initializer_list<BufView> buffers, BufView indirect,

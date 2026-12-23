@@ -17,8 +17,6 @@ float bf(float x); // round to bfloat16, nearest even
 
 // y[n] = sum_k W[first + n][k] x[k], n < count. Rows split over a few threads.
 void matvec(const Tensor &t, uint64_t first, uint64_t count, const float *x, float *y);
-// The same for nx vectors: Y[j][n] for X[j], j < nx, each weight row decoded once.
-void matmat(const Tensor &t, uint64_t first, uint64_t count, const float *X, uint32_t nx, float *Y);
 
 class Model {
 public:

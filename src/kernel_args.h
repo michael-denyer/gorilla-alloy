@@ -108,7 +108,7 @@ struct PleArgs {
   u32 eos;
 };
 
-// DFlash2 draft (kernels/draft.metal).
+// DFlash2 draft (kernels/draft_m2d.metal).
 struct RmsArgs {
   u32 width;
   float eps;
@@ -119,35 +119,12 @@ struct DraftConvArgs {
   u32 stage;    // 0 before the sublayer, 1 after it (adds the residual)
 };
 
-struct DraftHeadArgs {
-  u32 rows;
-  u32 heads;
-  u32 stride;   // floats from a row to the next
-  u32 position; // of row 0
-};
-
-struct DraftAttnArgs {
-  u32 position; // of block row 0; the context holds positions below it
-  u32 rows;
-};
-
-struct DraftRingArgs {
-  u32 rows;
-  u32 position; // of row 0
-};
-
-struct GatherArgs {
-  u32 width;    // floats a row
-  u32 rows[16]; // source row of each destination row
-};
-
 struct TopkArgs {
   u32 n;        // columns a row
   u32 split;    // columns from `split` on are tokens `split + offset` on
   u32 offset;
 };
 
-// The draft's matmul2d kernels (kernels/draft_m2d.metal).
 struct DraftM2dArgs {
   u32 K;
   u32 N;
@@ -156,15 +133,39 @@ struct DraftM2dArgs {
   u32 yStride;
 };
 
-// The verify tree that draft_ahead_accept_embed walks.
-struct DraftAheadTree {
+// Where a pass of the draft starts: the captures that join the context first, and the token to propose after.
+// The host fills it in when it knows the accepted rows, draft_accept when the GPU finds them.
+struct DraftStart {
+  u32 anchor;   // follows the last of the captures
+  u32 rows;     // captures to add
+  u32 position; // of the first of them
+  u32 path[16]; // their rows in the capture buffer
+};
+
+// A verify tree, for draft_accept.
+struct DraftAcceptArgs {
   u32 rows;
-  u32 oldPos;
+  u32 most;     // rows to accept at most
+  u32 position; // of row 0
   u32 vocab;
-  u32 maxAccept;
   u32 tokens[16];
   i32 parents[16];
 };
+
+// <|endoftext|> or <|im_end|>.
+inline bool isStopToken(u32 token) { return token == 248044 || token == 248046; }
+
+// The longest path of a verify tree along which each row holds the target's own next token, at most `most`
+// rows. next[r] is the target's token after row r. Fills in `path` and returns its length. The host finds the
+// rows that a reply takes with it, and draft_accept the rows that the draft goes on from.
+template <class Tokens, class Parents, class Next, class Path>
+inline u32 acceptedPath(u32 rows, u32 most, Tokens tokens, Parents parents, Next next, Path path) {
+  u32 n = 1, row = 0;
+  path[0] = 0;
+  for (u32 r = 1; r < rows && n < most; ++r) // a row's children come after it
+    if (parents[r] == i32(row) && tokens[r] == next[row] && !isStopToken(tokens[r])) path[n++] = row = r;
+  return n;
+}
 
 // Exact sampling (kernels/sampling.metal).
 struct SampleArgs {

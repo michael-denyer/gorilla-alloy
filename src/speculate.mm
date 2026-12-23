@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
 #include <numeric>
 #include <stdexcept>
 
@@ -14,9 +13,7 @@ namespace q4e {
 
 namespace {
 
-constexpr uint32_t P = DraftModel::kProposals, C = DraftModel::kCandidates, kWidth = DraftModel::kCaptureWidth;
-
-bool isStop(uint32_t token) { return token == 248044 || token == 248046; }
+constexpr uint32_t P = DraftModel::kProposals, C = DraftModel::kCandidates;
 
 using Clock = std::chrono::steady_clock;
 double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
@@ -33,10 +30,8 @@ void probabilities(const DraftModel::Lattice &l, uint32_t p, uint32_t pred, doub
 
 // The longest path along which each row holds the target's own next token, and the token after it.
 TreeSampleResult greedyPath(const VerifyTree &tree, uint32_t most, const uint32_t *next) {
-  std::vector<uint32_t> path{0};
-  for (uint32_t r = 1; r < tree.tokens.size() && path.size() < most; ++r) // a row's children come after it
-    if (tree.parents[r] == int32_t(path.back()) && tree.tokens[r] == next[path.back()] && !isStop(tree.tokens[r]))
-      path.push_back(r);
+  std::vector<uint32_t> path(tree.tokens.size());
+  path.resize(acceptedPath(uint32_t(path.size()), most, tree.tokens.data(), tree.parents.data(), next, path.data()));
   const uint32_t following = next[path.back()];
   return {std::move(path), following};
 }
@@ -45,7 +40,7 @@ TreeSampleResult greedyPath(const VerifyTree &tree, uint32_t most, const uint32_
 TreeSampleResult samplePath(const VerifyTree &tree, uint32_t most, TreeSampleResult sampled) {
   auto &[path, following] = sampled;
   for (size_t d = 1; d < path.size(); ++d)
-    if (isStop(tree.tokens[path[d]])) {
+    if (isStopToken(tree.tokens[path[d]])) {
       following = tree.tokens[path[d]];
       path.resize(d);
     }
@@ -252,9 +247,7 @@ void observeLookup(const DraftModel::Lattice &lattice, const VerifyTree &tree, c
   if (!verified.empty()) acceptance.observe(match.length, verified, accepted);
 }
 
-Speculator::Speculator(Engine &target, DraftModel &draft) : target_(target), draft_(draft) {
-  context_ = target.gpu().alloc(uint64_t(Engine::kMaxRows) * kWidth * 4, "draft-context");
-}
+Speculator::Speculator(Engine &target, DraftModel &draft) : target_(target), draft_(draft) {}
 
 GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32_t maxTokens, const TreePolicy &policy,
                                      const std::function<void(uint32_t)> &emit, const SamplingParams &sampling,
@@ -285,17 +278,9 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   lookup.append(prompt);
   if (usePrefill) {
     const uint32_t promptLen = uint32_t(prompt.size());
-    const uint32_t draftKeepFrom = promptLen > DraftModel::kWindow ? (promptLen - DraftModel::kWindow) : 0u;
-    uint32_t draftPos = prefixTokens;
     next = prefill_->ingest(prompt.data(), promptLen, 0,
                             [&](Encoder &enc, BufView captures, uint32_t rows) {
-                              const uint32_t skip = draftPos < draftKeepFrom ? std::min(rows, draftKeepFrom - draftPos) : 0u;
-                              if (skip > 0u) draft_.advanceContext(skip);
-                              for (uint32_t off = skip; off < rows; off += DraftModel::kMaxContextRows) {
-                                const uint32_t n = std::min<uint32_t>(DraftModel::kMaxContextRows, rows - off);
-                                draft_.addContext(enc, at(captures, uint64_t(off) * DraftModel::kCaptureWidth), n);
-                              }
-                              draftPos += rows;
+                              draft_.addContext(enc, captures, rows, promptLen - draft_.contextLength() - rows);
                             },
                             prefixTokens, beforeChunk);
     if (sampleMode) next = sampler_->sampleRow(target_.s.logits, 0, Engine::kVocab, sampling, rng);
@@ -324,7 +309,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   bool done = maxTokens == 0;
   const auto put = [&](uint32_t token) {
     if (done) return;
-    if (isStop(token)) {
+    if (isStopToken(token)) {
       done = st.stopped = true;
       return;
     }
@@ -362,34 +347,13 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   };
 
   // Each cycle verifies a tree of the draft's proposal in one step of the target and commits the
-  // path the target agrees with. Greedy decoding submits the next proposal right behind that step
-  // and has the GPU find the path. Sampling finds it on the CPU, so its next proposal waits.
-  static const bool noDraftAhead = std::getenv("Q4E_NO_DRAFT_AHEAD") && std::getenv("Q4E_NO_DRAFT_AHEAD")[0] == '1';
-  const bool useAhead = !sampleMode && draft_.canRunAhead() && !noDraftAhead && !target_.gpu().profiling;
-  const auto more = [&] { return !done && target_.position() + Engine::kMaxRows <= target_.maxContext(); };
-  // Gives the draft the rows just committed and, if another cycle follows, has it propose after `next`.
-  const auto submitDraft = [&](const std::vector<uint32_t> &committed) {
-    Encoder enc(target_.gpu());
-    if (!committed.empty()) {
-      GatherArgs g{};
-      g.width = kWidth;
-      std::copy(committed.begin(), committed.end(), g.rows);
-      enc.dispatchThreads("draft_gather", {target_.s.captures, context_}, MTLSizeMake(kWidth, committed.size(), 1),
-                          MTLSizeMake(256, 1, 1), &g, sizeof g);
-      draft_.addContext(enc, context_, uint32_t(committed.size()));
-    }
-    if (more()) draft_.propose(enc, next);
-    return enc.commitAsync();
-  };
-
-  auto draftStart = Clock::now();
-  Encoder::AsyncTicket drafting;
-  if (more()) drafting = submitDraft({});
-  while (more()) {
-    drafting.wait();
+  // path the target agrees with. Greedy decoding gives the draft a head start behind that step.
+  // Sampling finds the path on the CPU, so its next proposal waits.
+  while (!done && target_.position() + Engine::kMaxRows <= target_.maxContext()) {
+    const auto c0 = Clock::now();
+    const DraftModel::Lattice lat = draft_.propose(next);
     const auto c1 = Clock::now();
-    const double draftSec = seconds(draftStart, c1);
-    const DraftModel::Lattice lat = draft_.lattice();
+    const double draftSec = seconds(c0, c1);
     const LookupMatch match = (policy.lookupRows > 0 && policy.rows > 0)
                                   ? lookup.proposals(std::min(policy.lookupRows, policy.rows))
                                   : LookupMatch{};
@@ -402,12 +366,9 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     Encoder verify(target_);
     target_.encode(verify, tree.tokens.data(), rows, tree.parents.data());
     const Encoder::AsyncTicket verifying = verify.commitAsync();
-    if (useAhead) {
-      Encoder enc(target_.gpu());
-      draft_.proposeAhead(enc, target_.s.argmax, target_.s.captures, target_.embedding.view, tree.tokens.data(),
-                          tree.parents.data(), rows, maxAccept);
-      drafting = enc.commitAsync();
-    }
+    const DraftModel::VerifyStep step{target_.s.argmax, target_.s.captures, tree.tokens.data(), tree.parents.data(),
+                                      rows};
+    if (!sampleMode) draft_.proposeAhead(step, maxAccept);
     const double verifyGpu = verifying.wait();
     observeStepCost(rows, verifyGpu, draftSec);
 
@@ -416,7 +377,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
                                                                       tree.parents.data(), rows, sampling, rng))
                    : greedyPath(tree, maxAccept, reinterpret_cast<const uint32_t *>(target_.s.argmax.host));
     target_.accept(path);
-    if (useAhead) draft_.advanceContext(uint32_t(path.size()));
+    draft_.accept(step, path);
     st.draftTime += draftSec;
     st.buildTime += seconds(c1, c2);
     st.verifyTime += seconds(c2, Clock::now());
@@ -433,11 +394,9 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     for (const uint32_t token : emitted) put(token);
     observeLookup(lat, tree, match, emitted, lookupAcceptance_);
     lookup.append(emitted);
-    draftStart = Clock::now();
-    if (!useAhead) drafting = submitDraft(path);
   }
   st.decode = seconds(t1, Clock::now());
-  drafting.wait(); // the last rows' context, or a proposal that no cycle uses
+  draft_.finish(); // the last rows' context, or a proposal that no cycle uses
   return st;
 }
 

@@ -115,7 +115,6 @@ public:
 private:
   Engine &target_;
   DraftModel &draft_;
-  BufView context_; // gathered capture rows for the draft, [kMaxRows][kCaptureWidth]
   LookupAcceptance lookupAcceptance_;
   std::unique_ptr<Prefill> prefill_;
   std::unique_ptr<Sampler> sampler_;

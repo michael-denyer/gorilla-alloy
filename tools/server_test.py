@@ -423,7 +423,7 @@ def check_failures(cmd, host, port, base, ready_timeout):
             proc.wait()
 
 
-def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, four_bit, model_flags):
+def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, model_flags):
     cmd = [
         q4e_bin,
         "spec",
@@ -431,7 +431,6 @@ def run_q4e_spec(q4e_bin, prompt_text, max_tokens, rows, lookup_rows, four_bit, 
         str(max_tokens),
         str(rows),
         str(lookup_rows),
-        str(four_bit),
         *model_flags,
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -454,7 +453,6 @@ def main():
     ap.add_argument("--max-context", type=int, default=16384)
     ap.add_argument("--rows", type=int, default=7)
     ap.add_argument("--lookup-rows", type=int, default=15)
-    ap.add_argument("--four-bit-draft", type=int, default=1)
     ap.add_argument("--ready-timeout", type=float, default=180.0)
     args = ap.parse_args()
 
@@ -467,9 +465,7 @@ def main():
     max_toks_match = 48
 
     print("[1/12] Running gorilla-alloy spec reference for T=0 exact match...", flush=True)
-    spec_text, spec_ids = run_q4e_spec(
-        q4e_bin, prompt_text, max_toks_match, args.rows, args.lookup_rows, args.four_bit_draft, model_flags
-    )
+    spec_text, spec_ids = run_q4e_spec(q4e_bin, prompt_text, max_toks_match, args.rows, args.lookup_rows, model_flags)
     print(f"      gorilla-alloy spec produced {len(spec_ids)} tokens ({len(spec_text)} chars)", flush=True)
 
     port = args.port or pick_free_port(args.host)
@@ -487,8 +483,6 @@ def main():
         str(args.rows),
         "--lookup-rows",
         str(args.lookup_rows),
-        "--four-bit-draft",
-        str(args.four_bit_draft),
         *model_flags,
     ]
     page = "http://localhost:3000"
