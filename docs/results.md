@@ -4,7 +4,7 @@ Measured on an M5 Pro (20 GPU cores, 64 GB), macOS SDK 27.3, with no other GPU w
 
 ## Speed
 
-`q4e bench --rounds 5`: the bench's six short prompts, `max_tokens` 512, greedy, thinking off, each request behind a random tag, as `bench.py` sends splash's. Decode is the median over rounds of each round's mean of the six prompts' decode rates, `bench.py`'s score. Every policy below kept speculative output equal to greedy.
+`gorilla-alloy bench --rounds 5` (the program was called `q4e` when most of these runs were made): the bench's six short prompts, `max_tokens` 512, greedy, thinking off, each request behind a random tag, as `bench.py` sends splash's. Decode is the median over rounds of each round's mean of the six prompts' decode rates, `bench.py`'s score. Every policy below kept speculative output equal to greedy.
 
 | Policy (`--rows`, `--lookup-rows 2`) | Kernels | Verify rows | Decode, all short prompts | Tokens a cycle | Draft + verify a cycle |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -49,7 +49,7 @@ Best configuration (tree of 7, adaptive lookup up to 15, fused AF4G32/G64 `matmu
 
 Prefill **665 tok/s** (654–670), TTFT **155.2 ms** (154.6–157.7), against 457 tok/s and 227 ms at `b8de870`, 344 tok/s and 300 ms at `97842cf`, and 127 tok/s and 812 ms with the per-vector kernels.
 
-300 tok/s is not yet reached, though the engine **beats splash 1.9.0 across all 6 prompts at 104.3% of splash** (cooled median 270.3, uncooled peak round 280.3 = 108.1%, up from 60.9% at `d099bcf` and 83.3% at `9d5805c`), with verify GPU locked at **16.84–17.08 ms** (+1.4% spread) and draft at **1.39 ms** (**18.57 ms/cycle** vs splash's 20.60 ms/cycle).
+At `0ec09df` the engine had not reached 300 tok/s, though it **beat splash 1.9.0 across all 6 prompts at 104.3% of splash** (cooled median 270.3, uncooled peak round 280.3 = 108.1%, up from 60.9% at `d099bcf` and 83.3% at `9d5805c`), with verify GPU locked at **16.84–17.08 ms** (+1.4% spread) and draft at **1.39 ms** (**18.57 ms/cycle** vs splash's 20.60 ms/cycle). [Later runs](#post-swarm--mac-alloy-milestones-5e9ff13---active) are at the end of this document.
 
 ## What limits it
 
@@ -80,7 +80,7 @@ The bench's score is each round's mean of the six prompts' decode rates, so it w
 
 The floors count the routed experts of `step_profile`'s steps (31.2 a layer), at short contexts. The bench's verify takes 28.4 ms a cycle at tree-7, 0.2 ms more than `step_profile`'s 8-row step; before the attention split the gap was 1.0-1.3 ms. It is GPU time, not the host: the bench's verify wall time is 0.24-0.25 ms above its GPU time, and a per-cycle log of 354 bench cycles before the split fits GPU time to 17.7 ms + 0.333 ms for each distinct expert a layer + 4.0 µs for each context token (R² 0.952, residual 0.35 ms); fold size, fold shape and lookup rows add nothing. The four prompts logged (prose, json, edit, math) route 27.5-33.3 distinct experts a layer.
 
-So 300 is reachable losslessly only if a step reads its 3.3-3.6 GB at 83-95% of the measured bandwidth, depending on the draft and tree; an 8-row step runs at 43% now (28.2 ms). The simdgroup-matrix design as built cannot get there: its padded work floor is 15.7 ms at 8 rows, which caps tree-7 at 4.98 / (15.73 + 2.76) ms = 269 tok/s with the IQ4_NL draft. The step's own costs above the floors (the experts' X loads and FMAs, the reductions, `hc_norm`, dispatch) put it further off. Metal 4's tensor operations have a higher matrix ceiling, 15.5-16.4 TMAC/s with 16 columns on random operands, but an IQ3_S expert kernel built on them is slower than `mma_grouped` at the step's routing, because its decode does not overlap the multiply (see What was tried). Even with every routed expert at its bytes floor (13.7 to 5.4 ms), the step would take 19.9 ms and tree-7 would score 4.98 / (19.9 + 0.2 + 2.76) ms = 218 tok/s. With the dense matmuls at their floor too (10.3 to 6.8 ms), it would score 258 tok/s. Reaching 300 would also need the step's other 4.2 ms (reductions, `hc_norm`, GDN, attention, routing, dispatch) cut to about 1.5 ms.
+So 300 is reachable losslessly only if a step reads its 3.3-3.6 GB at 83-95% of the measured bandwidth, depending on the draft and tree; an 8-row step ran at 43% at `d099bcf` (28.2 ms). The simdgroup-matrix design as built cannot get there: its padded work floor is 15.7 ms at 8 rows, which caps tree-7 at 4.98 / (15.73 + 2.76) ms = 269 tok/s with the IQ4_NL draft. The step's own costs above the floors (the experts' X loads and FMAs, the reductions, `hc_norm`, dispatch) put it further off. Metal 4's tensor operations have a higher matrix ceiling, 15.5-16.4 TMAC/s with 16 columns on random operands, but an IQ3_S expert kernel built on them is slower than `mma_grouped` at the step's routing, because its decode does not overlap the multiply (see What was tried). Even with every routed expert at its bytes floor (13.7 to 5.4 ms), the step would take 19.9 ms and tree-7 would score 4.98 / (19.9 + 0.2 + 2.76) ms = 218 tok/s. With the dense matmuls at their floor too (10.3 to 6.8 ms), it would score 258 tok/s. Reaching 300 would also need the step's other 4.2 ms (reductions, `hc_norm`, GDN, attention, routing, dispatch) cut to about 1.5 ms.
 
 ## What was tried
 

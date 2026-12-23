@@ -49,7 +49,7 @@ Qwen4-35B-A3B has 35 billion parameters and, beside them, an n-gram table of 20 
 
 - **Mixture of Experts (MoE):** Every layer contains 256 small "specialist" neural networks (experts). For each token, a router picks the **8 best specialists** plus **1 always-on shared expert**. You get the knowledge of a large model for the computing work of a small one. It saves work, not memory: all 256 experts stay in memory.
 - **Mostly linear memory (GDN) instead of full attention:** 30 of the 40 layers are **Gated Delta Net (GDN)** layers that keep a compact, fixed-size `fp32` running summary instead of re-reading every past token. The other 10 layers use full attention up to 2,048 tokens and switch to **QSA sparse attention** past that point. QSA reads only the 512 most relevant blocks of 4 tokens, so 32K+ context stays fast.
-- **Losslessly repacked 3.5-bit weights:** The target model comes as two GGUF files, one with 15.5 GB of weights and one with the n-gram table (11.5 GB). The first run rearranges the weights once, with zero loss of precision, into GPU-friendly tiles of 64 and stores them as a cache of 13.9 GB in `~/.cache/gorilla-alloy/`. The n-gram table is read where it is.
+- **Losslessly repacked 3.5-bit weights:** The target model comes as two GGUF files of 27.0 GB in all, one with the weights (15.5 GB) and one with the n-gram table (11.5 GB). The first run rearranges the weights once, with zero loss of precision, into GPU-friendly tiles of 64 and stores them as a cache of 13.9 GB in `~/.cache/gorilla-alloy/`. The n-gram table is read where it is.
 
 ---
 
@@ -82,45 +82,50 @@ Every layer of the engine is shaped around how Apple Silicon works:
 - **Zero-copy unified memory cache:** Because Apple Silicon shares RAM between CPU and GPU, the 16 KB page-aligned repack cache (`$HOME/.cache/gorilla-alloy/repack-v1-<hash>.bin`) is mapped straight into memory with `mmap` and handed directly to Metal via `newBufferWithBytesNoCopy`. Nothing is copied, and the program needs **0.63 GiB of anonymous RAM instead of 13.60 GiB** (95.4% less).
 - **Metal 4 `matmul2d` hardware tensor ops:** Dense projections, hyper-connections, the LM head, routed + shared experts, the draft model, and chunked prefill all run directly on Metal 4 cooperative-tensor matrix units.
 - **Fewer GPU dispatches (less overhead):** In each MoE layer, one dispatch (`moe_m2d_chain_*`) runs the routed experts together with the shared expert, and another (`moe_router_route_group_m2d_r8` or `_r16`) runs the exact `BF16` to `FP32` router and picks the experts. In each of the 30 GDN layers, a single fused `fp32` dispatch (`gdn_fused_r8` or `_r16`) does everything between the input and output projections.
-- **Fast short and long prompt reading (prefill):** Prompts of 33 tokens or more are read in chunks of up to 2,048 tokens. The stages of a chunk share one scratch arena, which keeps the scratch memory at **345 MiB** (444 MiB less than with separate buffers), and layer 39 runs its experts for the last token only. Chunks of up to 512 tokens use the kernels `prefill_hc_down_ksplit_*` and `prefill_moe_router_16x32`, which are faster at that size. Short prompts start in **~55 ms**, and 2K prompts are read at **~2,700 tok/s**.
+- **Fast short and long prompt reading (prefill):** Prompts of 33 tokens or more are read in chunks of up to 2,048 tokens. The stages of a chunk share one scratch arena, which keeps the scratch memory at **345 MiB** (444 MiB less than with separate buffers), and layer 39 runs its experts for the last token only. Chunks of up to 512 tokens use the kernels `prefill_hc_down_ksplit_*` and `prefill_moe_router_16x32`, which are faster at that size. A prompt of 48 tokens is read in **~55 ms**, and prompts of 2K tokens at **~2,700 tok/s**.
 - **Zero-dependency HTTP server with live multi-turn memory:** `gorilla-alloy serve` runs directly on POSIX sockets and keeps the live KV, GDN, and draft ring state synced across turns (including `max_tokens` cutoffs) plus a prompt snapshot fallback, cutting repeat-context TTFT by **6.6×–19.4×**.
-
----
-
-### 4. Performance on Apple M5 Pro
-
-![gorilla-alloy performance chart on Apple M5 Pro 64 GB: wins 6/6 prompts against Splash 1.9.0 with 270.3 tok/s median decode, 55.6 ms 48-token prefill, 2,666-2,753 tok/s 2K prefill, 0.59 s warm CLI start, and 54.1 ms warm multi-turn follow-up](assets/diagram-optimization-journey.png)
 
 ---
 
 ## Benchmarks
 
-Measured on an **Apple M5 Pro (20 GPU cores, 64 GB unified memory, macOS SDK 27.3)** with no other GPU workloads running, comparing against **Splash 1.9.0** (plus contended ABA checks vs **Splash 1.9.1**) on the same 3.5 bpw GGUF and `incoai/Qwen4-35B-A3B-DFlash2` draft (`max_tokens=512`, greedy, thinking off, `rows=7`, `lookup-rows=15`, 4-bit draft). Full per-commit logs live in [docs/results.md](docs/results.md).
+<picture>
+  <source media="(max-width: 767px)" srcset="assets/benchmarks-phone.svg">
+  <img src="assets/benchmarks.svg" alt="Bar chart of the decode speed on six short prompts, in tokens per second on an M5 Pro, for gorilla-alloy v0.2.0 and Splash 1.9.0. Prose: 140 and 145. Code: 261 and 257. JSON: 278 and 259. Edit: 328 and 354. Math: 301 and 306. SQL: 225 and 240. Score, the mean of all six in the median round: 256.5 and 259.2.">
+</picture>
 
-### Headline Metrics
+These numbers are from an **Apple M5 Pro (20 GPU cores, 64 GB of memory, macOS 27.3)** with nothing else running on the GPU, except where a row says otherwise. Both engines ran the same 3.5 bpw GGUF and the same `incoai/Qwen4-35B-A3B-DFlash2` draft. The replies were greedy (temperature 0), without thinking, and at most 512 tokens long. [docs/results.md](docs/results.md) records every run.
 
-| Metric | `gorilla-alloy` | Splash 1.9.0 / 1.9.1 | Notes |
+### Decode speed on six short prompts
+
+`gorilla-alloy bench --rounds 5` sends the six prompts of `tools/bench_prompts.json` in each round. The score is the median over the rounds of each round's mean over the six prompts. Splash's own benchmark calculates its score in the same way, here from 3 rounds.
+
+| Prompt, tokens per second | `gorilla-alloy` v0.2.0 | Splash 1.9.0 |
+| --- | ---: | ---: |
+| prose | 140 | 145 |
+| code | 261 | 257 |
+| json | 278 | 259 |
+| edit | 328 | 354 |
+| math | 301 | 306 |
+| sql | 225 | 240 |
+| **Score** | **256.5** (236.4 to 263.2) | **259.2** |
+
+A decode cycle takes **19.63 ms**, 1.48 ms for the draft and 18.15 ms for the check, and writes 4.51 tokens. A cycle of Splash takes 20.60 ms.
+
+### Other measurements
+
+These are from 21 December 2026, from the versions just before release v0.1.0.
+
+| What | `gorilla-alloy` | Splash 1.9.0 | Remarks |
 | --- | ---: | ---: | --- |
-| **Short-prompt greedy decode** (6-prompt median, cooled) | **270.3 tok/s** (253.4–274.1) | 259.2 tok/s (1.9.0) | **104.3% of Splash 1.9.0**, wins **6/6 prompts** (uncooled peak **280.3 tok/s**); vs 1.9.1 contended ABA: **+4.1–4.3%** |
-| **8-row verify + draft cycle** | **16.84 ms** step + **1.39 ms** draft | 20.60 ms/cycle (1.9.0) | **18.57 ms/cycle** total (`16.84–17.08 ms` verify GPU) |
-| **Short-prompt prefill** (`48` / `512` tok) | **55.6 ms** (min **54.3 ms**) / **214.1 ms** (**2,392 tok/s**) | ~54 ms short (1.9.1) | `prefill_hc_down_ksplit` + `prefill_moe_router_16x32` (`rows <= 512`), `>= 33` threshold |
-| **Long-context prefill** (`1K / 2K / 4K / 16K`, `c2048`) | **2,636 / 2,753 / 2,482 / 2,098 tok/s** | 3,339 (2K) / 3,167 (8K) | **4.2×–4.7×** faster than 16-row decode prefill; latest `c2048`: **2,666 tok/s** (min `758 ms` = `2,702 tok/s`) |
-| **Long-context QSA decode** (`T=8`, `2K / 32K`) | **17.46 / 17.65 ms** (~19.06 ms/cyc at 32K) | 18.78 / 19.43 ms/cyc | Sparse QSA (`p >= 2051`), 38 experts/layer |
-| **Multi-turn prefix reuse (`serve`)** | **54.1 ms** warm vs **356.2 ms** cold (**6.6×**) | — | Live engine state (incl. `max_tokens` cutoffs) + a snapshot after the prompt (`15.5×–19.4×` on 2.7K prompts) |
-| **Exact tree sampling** (`T=0.7`, `--seed 42`) | **235.1 tok/s** (214.7–247.3) | — | 4.38 tok/cyc, exact target distribution |
-| **Warm startup / ready TTFT** | **0.593 s** CLI / **1.25 s** `ready` / **48.8 ms** 1st-req TTFT | 27.1 s startup (1.9.1) | `MADV_WILLNEED`, `Speculator::warmup()`, `-95.4%` anon footprint (`13.60 -> 0.63 GiB`) |
-
-### Per-Prompt Greedy Decode (Short Prompts, Cooled Median)
-
-| Prompt | `gorilla-alloy` (tok/s) | Accepted / cycle | Splash 1.9.0 (tok/s) |
-| --- | ---: | ---: | ---: |
-| prose | **151.7** (146.6–152.4) | 1.73 | 145 |
-| code | **272.5** (267.7–288.4) | 4.11 | 257 |
-| json | **285.7** (274.8–297.0) | 4.43 | 259 |
-| edit | **364.4** (249.3–378.5) | 4.50 | 354 |
-| math | **314.0** (301.2–324.1) | 4.93 | 306 |
-| sql | **241.5** (233.8–250.5) | 3.60 | 240 |
-| **All short prompts** | **270.3** (253.4–274.1) | **3.57** (51.1% of draft rows) | **259.2** |
+| Reading a short prompt of 48 tokens | **55.6 ms** | | 512 tokens take 214.1 ms (2,392 tok/s) |
+| Reading a long prompt of 1K / 2K / 4K / 16K tokens | **2,636 / 2,753 / 2,482 / 2,098 tok/s** | 3,339 (2K) and 3,167 (8K) tok/s | 4.2 to 4.7 times as fast as reading 16 tokens at a time |
+| A decode cycle after 2K / 32K tokens | **18.87 / 19.06 ms** | 18.78 / 19.43 ms | The check alone takes 17.46 / 17.65 ms |
+| First token of a follow-up message to the server | **54.1 ms** | | 356.2 ms without the kept state (6.6 times as long). With 2.7K tokens of history, the kept state saves a factor of 15.5 to 19.4 |
+| Decode speed at temperature 0.7, same six prompts | **235.1 tok/s** (214.7 to 247.3) | | 4.38 tokens a cycle |
+| Start of the server, with the cache | **1.25 s** | | The first request then gets its first token after 48.8 ms |
+| Memory of its own | **0.63 GiB** | | 13.60 GiB without the cache |
+| Decode speed on a busy Mac, in turns with Splash 1.9.1 | **142.7 and 140.3 tok/s** | 135.6 tok/s (1.9.1) | Start-up took 8.2 s, and 27.1 s with Splash |
 
 ---
 

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="600" viewBox="0 0 360 600" role="img" aria-labelledby="title">
+  <title id="title">Decode speed on six short prompts</title>
+  <style>
+    :root { --card: #f7f4ef; --line: #ded6c9; --panel: #fffefb; --ink: #1c1917; --soft: #57534e;
+            --slate: #475569; --slate-bg: #e8ecf0; --orange: #c2591a; --orange-bg: #fae9dc; --teal: #0f766e; --teal-bg: #dcefec; --teal-dim: #b4d6d1 }
+    @media (prefers-color-scheme: dark) {
+      :root { --card: #15191e; --line: #333c46; --panel: #1c2127; --ink: #f3f0ea; --soft: #b3aca3;
+              --slate: #8fa0b8; --slate-bg: #262f3a; --orange: #e47e3d; --orange-bg: #3b2619; --teal: #40b0a3; --teal-bg: #16302e; --teal-dim: #2a5450 }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; font-size: 14px; fill: var(--ink) }
+    .h1 { font-size: 19px; font-weight: 700 } .h2 { font-size: 16px; font-weight: 700 } .b { font-weight: 600 } .small { font-size: 13px }
+    .soft { fill: var(--soft) } .mid { text-anchor: middle } .end { text-anchor: end }
+    .slate { fill: var(--slate) } .orange { fill: var(--orange) } .teal { fill: var(--teal) }
+    .panel { fill: var(--panel); stroke: var(--line) } .arrow { stroke: var(--soft); stroke-width: 1.5; fill: none; marker-end: url(#tip) }
+  </style>
+  <defs>
+    <marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0.5 7 4 0 7.5z" class="soft"/></marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="359" height="599" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="16" y="34" class="h1">Decode speed on six</text><text x="16" y="57" class="h1">short prompts</text>
+  <text x="16" y="80" class="soft">Tokens per second on an M5 Pro, with the</text><text x="16" y="98" class="soft">same models. A longer bar is faster.</text>
+  <rect x="16" y="112" width="14" height="14" rx="3" fill="var(--orange)"/><text x="37" y="124">gorilla-alloy v0.2.0</text>
+  <rect x="200" y="112" width="14" height="14" rx="3" fill="var(--slate)"/><text x="221" y="124">Splash 1.9.0</text>
+
+  <text x="16" y="158"><tspan class="b">prose</tspan><tspan class="soft">: an explanation in 300 words</tspan></text>
+  <path d="M16 166h106q4 0 4 4v5q0 4 -4 4h-106z" fill="var(--orange)"/><text x="133" y="177" class="b">140</text>
+  <path d="M16 181h110q4 0 4 4v5q0 4 -4 4h-110z" fill="var(--slate)"/><text x="137" y="192" class="soft">145</text>
+  <text x="16" y="220"><tspan class="b">code</tspan><tspan class="soft">: a Python function</tspan></text>
+  <path d="M16 228h201q4 0 4 4v5q0 4 -4 4h-201z" fill="var(--orange)"/><text x="228" y="239" class="b">261</text>
+  <path d="M16 243h198q4 0 4 4v5q0 4 -4 4h-198z" fill="var(--slate)"/><text x="225" y="254" class="soft">257</text>
+  <text x="16" y="282"><tspan class="b">json</tspan><tspan class="soft">: 12 orders as JSON</tspan></text>
+  <path d="M16 290h214q4 0 4 4v5q0 4 -4 4h-214z" fill="var(--orange)"/><text x="241" y="301" class="b">278</text>
+  <path d="M16 305h199q4 0 4 4v5q0 4 -4 4h-199z" fill="var(--slate)"/><text x="226" y="316" class="soft">259</text>
+  <text x="16" y="344"><tspan class="b">edit</tspan><tspan class="soft">: a function, rewritten</tspan></text>
+  <path d="M16 352h254q4 0 4 4v5q0 4 -4 4h-254z" fill="var(--orange)"/><text x="281" y="363" class="b">328</text>
+  <path d="M16 367h274q4 0 4 4v5q0 4 -4 4h-274z" fill="var(--slate)"/><text x="301" y="378" class="soft">354</text>
+  <text x="16" y="406"><tspan class="b">math</tspan><tspan class="soft">: a word problem, step by step</tspan></text>
+  <path d="M16 414h232q4 0 4 4v5q0 4 -4 4h-232z" fill="var(--orange)"/><text x="259" y="425" class="b">301</text>
+  <path d="M16 429h236q4 0 4 4v5q0 4 -4 4h-236z" fill="var(--slate)"/><text x="263" y="440" class="soft">306</text>
+  <text x="16" y="468"><tspan class="b">sql</tspan><tspan class="soft">: a PostgreSQL query</tspan></text>
+  <path d="M16 476h172q4 0 4 4v5q0 4 -4 4h-172z" fill="var(--orange)"/><text x="199" y="487" class="b">225</text>
+  <path d="M16 491h184q4 0 4 4v5q0 4 -4 4h-184z" fill="var(--slate)"/><text x="211" y="502" class="soft">240</text>
+
+  <path d="M16 518.5H344" stroke="var(--line)"/>
+  <text x="16" y="544"><tspan class="h2">Score</tspan><tspan class="soft">: mean of all six, median round</tspan></text>
+  <path d="M16 554h197q4 0 4 4v5q0 4 -4 4h-197z" fill="var(--orange)"/><text x="224" y="565" class="b">256.5</text>
+  <path d="M16 569h200q4 0 4 4v5q0 4 -4 4h-200z" fill="var(--slate)"/><text x="227" y="580" class="soft">259.2</text>
+</svg>
