@@ -273,10 +273,6 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   } else if (target_.position() != prefixTokens || target_.fold() != 0 || draft_.contextLength() != prefixTokens) {
     throw std::runtime_error("Speculator::generate: prefix state mismatch");
   }
-  const auto goOn = [&] {
-    st.cancelled = beforeChunk && !beforeChunk();
-    return !st.cancelled;
-  };
   uint32_t next = 0;
   LookupIndex lookup;
   lookup.append(prompt);
@@ -287,13 +283,15 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
         [&](Encoder &enc, BufView captures, uint32_t rows) {
           draft_.addContext(enc, captures, rows, promptLen - draft_.contextLength() - rows);
         },
-        prefixTokens, goOn);
-    if (!first) return st;
+        prefixTokens, beforeChunk);
+    st.cancelled = !first;
+    if (st.cancelled) return st;
     next = *first;
     if (sampleMode) next = sampler_->sampleRow(target_.s.logits, 0, Engine::kVocab, sampling, rng);
   } else {
     for (size_t i = prefixTokens; i < prompt.size(); i += Engine::kMaxRows) {
-      if (!goOn()) return st;
+      st.cancelled = beforeChunk && !beforeChunk();
+      if (st.cancelled) return st;
       const uint32_t rows = uint32_t(std::min<size_t>(Engine::kMaxRows, prompt.size() - i));
       Encoder enc(target_);
       target_.encode(enc, prompt.data() + i, rows);

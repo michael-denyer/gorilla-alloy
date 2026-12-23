@@ -28,7 +28,7 @@ uint32_t Session::resume(const std::vector<uint32_t> &prompt) {
 
 void Session::abandonReply() {
   // A draft proposal submitted ahead may still be running, and it writes the buffers reused next. The next
-  // prompt resets or restores the engine and the draft, so nothing else of the reply has to be undone.
+  // prompt resets the engine and the draft, so nothing else of the reply has to be undone.
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [engine_.gpu().queue() commandBuffer];
     [cb commit];
@@ -49,8 +49,8 @@ GenerationStats Session::generate(const std::vector<uint32_t> &prompt, uint32_t 
           draft_.saveSnapshot(draftPromptSnap_);
         },
         beforeChunk);
-    // What a cancelled generation leaves is part of a prompt, or goes on past the end of the reply. The
-    // snapshot stays: nothing after it was saved changed what it relies on.
+    // A cancelled generation leaves part of a prompt, or a state that usually goes past the end of the reply, so the
+    // next turn starts from the snapshot. What the snapshot relies on has not changed since it was saved.
     liveValid_ = !stats.cancelled && engine_.position() == draft_.contextLength();
     return stats;
   } catch (...) {
