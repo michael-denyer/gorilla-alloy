@@ -108,7 +108,7 @@ These numbers are from an **Apple M5 Pro (20 GPU cores, 64 GB of memory, macOS 2
 
 ### Decode speed on six short prompts
 
-`gorilla-alloy bench --rounds 5` sends the six prompts of `tools/bench_prompts.json` in each round. The score is the median over the rounds of each round's mean over the six prompts. Splash's own benchmark calculates its score in the same way, here from 3 rounds.
+`gorilla-alloy bench --rounds 5` sends the six prompts of `tools/bench_prompts.json` in each round. They ask for an explanation in 300 words (prose), a Python function (code), 12 orders as JSON (json), a function rewritten (edit), a word problem solved step by step (math) and a PostgreSQL query (sql). The score is the median over the rounds of each round's mean over the six prompts. Splash's own benchmark calculates its score in the same way, here from 3 rounds.
 
 | Prompt | `gorilla-alloy` v0.2.0 (tok/s) | Splash 1.9.0 (tok/s) |
 | --- | ---: | ---: |
@@ -128,11 +128,11 @@ These are from 21 December 2026, from the versions just before release v0.1.0.
 
 - **Reading a short prompt:** 48 tokens take **55.6 ms**, and 512 tokens take 214.1 ms (2,392 tok/s).
 - **Reading a long prompt:** Prompts of 1K, 2K, 4K and 16K tokens are read at **2,636, 2,753, 2,482 and 2,098 tok/s**. That is 4.2 to 4.7 times as fast as reading 16 tokens at a time. Splash 1.9.0 is faster here, with 3,339 tok/s for 2K tokens and 3,167 tok/s for 8K tokens.
-- **Long context:** A decode cycle takes **18.87 ms** after 2K tokens and **19.06 ms** after 32K tokens. Splash 1.9.0 takes 18.78 ms and 19.43 ms.
+- **Long context:** A decode cycle takes about **18.87 ms** after 2K tokens and about **19.06 ms** after 32K tokens. That is 17.46 and 17.65 ms for the check, and 1.41 ms for the draft. Splash 1.9.0 takes 18.78 ms and 19.43 ms.
 - **Follow-up messages:** The server keeps the state of the last chat, so the first token of a follow-up message comes after **54.1 ms** instead of 356.2 ms, which is 6.6 times as fast. With 2.7K tokens of history, it is 15.5 to 19.4 times as fast.
 - **Sampling:** At temperature 0.7, the same six prompts score **235.1 tok/s** (214.7 to 247.3), with 4.38 tokens a cycle.
 - **Start-up and memory:** Once the cache exists, the server is ready after **1.25 s** and gives the first token of its first request after 48.8 ms. It needs **0.63 GiB** of memory of its own, against 13.60 GiB without the cache.
-- **On a busy Mac:** In turns with Splash 1.9.1, the engine wrote **142.7 and 140.3 tok/s** against 135.6 tok/s, and it started in 8.2 s against 27.1 s.
+- **Against Splash 1.9.1:** In turns with it on a busy Mac, the engine wrote **4.3% more tokens per second** (142.7 and 140.3 against 135.6), and it started in 8.2 s against 27.1 s. The record does not name the prompts, so do not compare these speeds with the ones above.
 
 ---
 

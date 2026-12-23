@@ -5,7 +5,7 @@
             --slate: #475569; --slate-bg: #e8ecf0; --orange: #c2591a; --orange-bg: #fae9dc; --teal: #0f766e; --teal-bg: #dcefec; --teal-dim: #b4d6d1 }
     @media (prefers-color-scheme: dark) {
       :root { --card: #15191e; --line: #333c46; --panel: #1c2127; --ink: #f3f0ea; --soft: #b3aca3;
-              --slate: #8fa0b8; --slate-bg: #262f3a; --orange: #e47e3d; --orange-bg: #3b2619; --teal: #40b0a3; --teal-bg: #16302e; --teal-dim: #2a5450 }
+              --slate: #8d9eb6; --slate-bg: #262f3a; --orange: #e47e3d; --orange-bg: #3b2619; --teal: #40b0a3; --teal-bg: #16302e; --teal-dim: #2a5450 }
     }
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; font-size: 13px; fill: var(--ink) }
     .h1 { font-size: 20px; font-weight: 700 } .h2 { font-size: 15px; font-weight: 700 } .b { font-weight: 600 } .small { font-size: 12px }
