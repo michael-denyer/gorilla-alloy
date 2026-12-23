@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="832" height="470" viewBox="0 0 832 470" role="img" aria-labelledby="title">
+  <title id="title">How gorilla-alloy uses the Mac</title>
+  <style>
+    :root { --card: #f7f4ef; --line: #ded6c9; --panel: #fffefb; --ink: #1c1917; --soft: #57534e;
+            --slate: #475569; --slate-bg: #e8ecf0; --orange: #c2591a; --orange-bg: #fae9dc; --teal: #0f766e; --teal-bg: #dcefec; --teal-dim: #b4d6d1 }
+    @media (prefers-color-scheme: dark) {
+      :root { --card: #15191e; --line: #333c46; --panel: #1c2127; --ink: #f3f0ea; --soft: #b3aca3;
+              --slate: #8d9eb6; --slate-bg: #262f3a; --orange: #e47e3d; --orange-bg: #3b2619; --teal: #40b0a3; --teal-bg: #16302e; --teal-dim: #2a5450 }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; font-size: 13px; fill: var(--ink) }
+    .h1 { font-size: 20px; font-weight: 700 } .h2 { font-size: 15px; font-weight: 700 } .b { font-weight: 600 } .small { font-size: 12px }
+    .soft { fill: var(--soft) } .mid { text-anchor: middle } .end { text-anchor: end }
+    .slate { fill: var(--slate) } .orange { fill: var(--orange) } .teal { fill: var(--teal) }
+    .panel { fill: var(--panel); stroke: var(--line) } .arrow { stroke: var(--soft); stroke-width: 1.5; fill: none; marker-end: url(#tip) }
+  </style>
+  <defs>
+    <marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0.5 7 4 0 7.5z" class="soft"/></marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="831" height="469" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="28" y="42" class="h1">From the model files to the GPU</text>
+  <text x="28" y="65" class="soft">The weights are rearranged once. After that, the GPU reads them where they are, without a copy.</text>
+
+  <!-- Files -->
+  <text x="28" y="101" class="b soft">On disk</text>
+  <rect x="28" y="112" width="270" height="84" rx="8" class="panel"/>
+  <text x="48" y="140" class="h2">Model files, 27.0 GB</text>
+  <text x="48" y="161">2 GGUF files, which gorilla-alloy</text><text x="48" y="179">reads and never changes</text>
+  <path d="M298 154h218" class="arrow"/>
+  <text x="407" y="144" class="mid b">first start only</text><text x="407" y="174" class="mid soft">rearranged, no value changes</text>
+  <rect x="519" y="112" width="285" height="84" rx="8" class="panel"/>
+  <text x="539" y="140" class="h2">Cache, 13.9 GB</text>
+  <text x="539" y="161">the experts and large matrices,</text><text x="539" y="179">in the order the GPU reads them</text>
+
+  <!-- Memory -->
+  <path d="M163 196v33" class="arrow"/><path d="M661 196v33" class="arrow"/>
+  <text x="173" y="217" class="soft">mmap</text><text x="671" y="217" class="soft">mmap</text>
+  <rect x="28" y="232" width="776" height="48" rx="8" fill="var(--teal-bg)"/>
+  <text x="48" y="261"><tspan class="b teal">Unified memory</tspan>: CPU and GPU use the same pages of both files</text>
+  <text x="784" y="261" class="end">own memory: 0.63 GiB instead of 13.60 GiB</text>
+
+  <!-- Who works on them -->
+  <path d="M163 280v33" class="arrow"/><path d="M574 280v33" class="arrow"/>
+  <rect x="28" y="316" width="296" height="126" rx="8" fill="var(--slate-bg)"/>
+  <text x="48" y="344" class="h2 slate">CPU, C++20</text>
+  <text x="48" y="366">Command line and HTTP server</text>
+  <text x="48" y="386">Builds the tree of guesses for each step</text>
+  <text x="48" y="406">Keeps the last chat, so that a follow-up</text><text x="48" y="424">only reads the new text</text>
+  <rect x="344" y="316" width="460" height="126" rx="8" fill="var(--orange-bg)"/>
+  <text x="364" y="344" class="h2 orange">GPU, Metal 4</text>
+  <text x="364" y="366">Matrix products with Metal 4's matmul2d</text>
+  <text x="364" y="386">All experts of a layer in one dispatch</text>
+  <text x="364" y="406">Attention: every token up to 2,048, then the 512 best blocks</text>
+  <text x="364" y="424">Prompts in pieces of up to 2,048 tokens</text>
+</svg>

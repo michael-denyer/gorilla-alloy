@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="674" viewBox="0 0 360 674" role="img" aria-labelledby="title">
+  <title id="title">What gorilla-alloy does</title>
+  <style>
+    :root { --card: #f7f4ef; --line: #ded6c9; --panel: #fffefb; --ink: #1c1917; --soft: #57534e;
+            --slate: #475569; --slate-bg: #e8ecf0; --orange: #c2591a; --orange-bg: #fae9dc; --teal: #0f766e; --teal-bg: #dcefec; --teal-dim: #b4d6d1 }
+    @media (prefers-color-scheme: dark) {
+      :root { --card: #15191e; --line: #333c46; --panel: #1c2127; --ink: #f3f0ea; --soft: #b3aca3;
+              --slate: #8d9eb6; --slate-bg: #262f3a; --orange: #e47e3d; --orange-bg: #3b2619; --teal: #40b0a3; --teal-bg: #16302e; --teal-dim: #2a5450 }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; font-size: 14px; fill: var(--ink) }
+    .h1 { font-size: 19px; font-weight: 700 } .h2 { font-size: 16px; font-weight: 700 } .b { font-weight: 600 } .small { font-size: 13px }
+    .soft { fill: var(--soft) } .mid { text-anchor: middle } .end { text-anchor: end }
+    .slate { fill: var(--slate) } .orange { fill: var(--orange) } .teal { fill: var(--teal) }
+    .panel { fill: var(--panel); stroke: var(--line) } .arrow { stroke: var(--soft); stroke-width: 1.5; fill: none; marker-end: url(#tip) }
+  </style>
+  <defs>
+    <marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0.5 7 4 0 7.5z" class="soft"/></marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="359" height="673" rx="12" fill="var(--card)" stroke="var(--line)"/>
+  <text x="16" y="38" class="h1">A 35 billion parameter</text><text x="16" y="61" class="h1">model on your Mac</text>
+  <text x="16" y="86" class="soft">gorilla-alloy runs Qwen4-35B-A3B on the</text><text x="16" y="105" class="soft">GPU. Nothing goes to a cloud.</text>
+
+  <rect x="16" y="122" width="328" height="64" rx="8" class="panel"/>
+  <text x="30" y="147" class="b">You ask in the terminal</text>
+  <text x="30" y="170" class="soft" style="font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">gorilla-alloy spec "Write a haiku."</text>
+  <rect x="16" y="196" width="328" height="64" rx="8" class="panel"/>
+  <text x="30" y="221" class="b">Or an app asks over OpenAI's API</text>
+  <text x="30" y="244" class="soft" style="font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">POST /v1/chat/completions</text>
+  <path d="M180 260v19" class="arrow"/>
+
+  <rect x="16" y="282" width="328" height="104" rx="8" fill="var(--orange-bg)" stroke="var(--orange)"/>
+  <text x="30" y="309" class="h2 orange">gorilla-alloy</text>
+  <text x="30" y="332">one program with its own Metal 4 shaders</text><text x="30" y="351">for the GPU</text>
+  <text x="30" y="372" class="soft">needs no llama.cpp, MLX or Python</text>
+  <path d="M180 386v19" class="arrow"/>
+
+  <rect x="16" y="408" width="328" height="84" rx="8" fill="var(--teal-bg)"/>
+  <text x="30" y="435" class="h2 teal">The answer</text>
+  <text x="30" y="458">streams as it is written: the text that the</text><text x="30" y="477">model alone would give, only faster</text>
+
+  <!-- The README gives the source of each number -->
+  <path d="M180 514v138M16 583h328" stroke="var(--line)"/>
+  <g style="font-size: 22px; font-weight: 700">
+    <text x="16" y="534" style="font-size: inherit">257 tokens/s</text><text x="194" y="534" style="font-size: inherit">1.25 s</text>
+    <text x="16" y="613" style="font-size: inherit">32K tokens</text><text x="194" y="613" style="font-size: inherit">28 GB</text>
+  </g>
+  <text x="16" y="554" class="soft small">on six short prompts,</text><text x="16" y="571" class="soft small">on an M5 Pro</text>
+  <text x="194" y="554" class="soft small">until the server is</text><text x="194" y="571" class="soft small">ready, with the cache</text>
+  <text x="16" y="633" class="soft small">of context by default,</text><text x="16" y="650" class="soft small">tested up to 128K</text>
+  <text x="194" y="633" class="soft small">of model files on disk,</text><text x="194" y="650" class="soft small">and a cache of 13.9 GB</text>
+</svg>
