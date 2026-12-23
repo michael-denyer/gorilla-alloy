@@ -492,7 +492,6 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
                  size(1 + rows * kQsaHeads), size(kQsaDim), &step_, sizeof step_);
     QsaStepArgs sa{};
     sa.step = step_;
-    sa.qa.maxBlocks = maxQsaBlocks_;
     sa.qa.maskWords = maxQsaMaskWords_;
     sa.qa.historyBlocks = step_.position / kQsaBlock;
     sa.qa.maxComplete = (step_.position + maxDepth + 1) / kQsaBlock;
