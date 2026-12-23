@@ -356,10 +356,6 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   static_assert(kGroupActive == 257 + kMaxRows * 9);
   s.groups = f(5120, "expert-groups");
   s.routeDone = f(1, "route-done");
-  s.expGate = f(R * 9 * 512, "exp-gate");
-  s.expUp = f(R * 9 * 512, "exp-up");
-  s.expAct = f(R * 9 * 512, "exp-act");
-  s.expOut = f(R * 9 * kHidden, "exp-out");
   s.expActBf16 = gpu_->alloc(uint64_t(R) * 9 * 512 * 2, "exp-act-bf16");
   s.expOutBf16 = gpu_->alloc(uint64_t(R) * 9 * kHidden * 2, "exp-out-bf16");
   s.pleIdx = f(R * 16, "ple-idx");
@@ -374,9 +370,6 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.argmax = f(R, "argmax");
   s.P = f(R * 12288, "gdn-p");
   s.BA = f(R * 64, "gdn-ba");
-  s.u = f(R * 8192, "gdn-u");
-  s.q = f(R * 2048, "gdn-q");
-  s.o = f(R * 4096, "gdn-o");
   s.hOut = f(R * 4096, "gdn-h");
   s.hOutBf16 = gpu_->alloc(uint64_t(R) * 4096 * 2, "gdn-h-bf16");
   s.Q = f(R * 8192, "attn-q");
