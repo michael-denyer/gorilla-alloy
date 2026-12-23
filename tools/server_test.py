@@ -229,10 +229,10 @@ def check_statistics(reply):
     assert 0 <= beyond < 16 and timings["draft_n"] >= timings["draft_n_accepted"], f"{tokens} tokens, but {timings}"
 
 
-def check_stop_keeps_cache(base):
+def check_stop_keeps_cache(base, stop):
     """The turn after a reply that a stop string ended reuses the cache, and answers as it would without it."""
     turns = [{"role": "user", "content": "Count from 1 to 10 separated by commas, like: 1, 2, 3, ..."}]
-    first = chat(base, "", messages=turns, max_tokens=64, stop="5")
+    first = chat(base, "", messages=turns, max_tokens=64, stop=stop)
     assert first["choices"][0]["finish_reason"] == "stop", f"expected a stop: {first}"
     turns += [
         {"role": "assistant", "content": content(first)},
@@ -710,7 +710,8 @@ def main():
         )
         for reply in (r_s, sse_stop_chunks[-1]):
             check_statistics(reply)
-        check_stop_keeps_cache(base)
+        for stop in ("5", "9"):  # in the middle of a verify step, and at the end of one
+            check_stop_keeps_cache(base, stop)
         print(f"      stop='5' truncated cleanly to {text_s!r}, and the next turn reused the cache", flush=True)
 
         # 8. max_tokens limit, multi-turn + chat_template_kwargs, and serialized concurrency

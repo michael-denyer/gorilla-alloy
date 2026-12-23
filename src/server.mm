@@ -231,15 +231,9 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     std::unique_lock<std::mutex> lock(st.inferMutex);
     if (clientGone(fd)) return;
 
-    using Clock = std::chrono::steady_clock;
-    const auto tStart = Clock::now();
-    Clock::time_point tFirst{};
-    bool gotFirst = false;
-
     std::string pending;
     std::string fullReasoning, fullContent;
     SendQueue unsent;
-    uint32_t emittedTokens = 0;
     bool stoppedByUserStop = false;
     bool clientDisconnected = false;
 
@@ -261,26 +255,21 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       return unsent.sendReady(fd);
     };
 
-    auto stopIfClientGone = [&] {
-      if (!clientGone(fd)) return;
-      clientDisconnected = true;
-      throw StopEarly{};
+    // Both callbacks return whether to go on.
+    auto clientStays = [&] {
+      clientDisconnected = clientGone(fd);
+      return !clientDisconnected;
     };
 
     auto emitToken = [&](uint32_t token) {
-      stopIfClientGone();
-      if (!gotFirst) {
-        gotFirst = true;
-        tFirst = Clock::now();
-      }
-      ++emittedTokens;
+      if (!clientStays()) return false;
       pending += st.tokenizer->decode(token);
 
       if (const size_t matchPos = findStopMatch(pending, req.stop); matchPos != std::string::npos) {
         clientDisconnected = !emitText(matchPos);
         pending.clear();
         stoppedByUserStop = true;
-        throw StopEarly{};
+        return false;
       }
       if (thinking && token == thinkEnd) {
         pending.resize(pending.size() - kThinkEnd.size());
@@ -292,12 +281,12 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
         if (pending.size() > keep)
           clientDisconnected = !emitText(completeUtf8Prefix(pending.substr(0, pending.size() - keep)));
       }
-      if (clientDisconnected) throw StopEarly{};
+      return !clientDisconnected;
     };
 
-    Session::Result result;
+    GenerationStats stats;
     try {
-      result = st.session->generate(promptIds, effectiveMax, st.opts.policy, emitToken, req.sampling, stopIfClientGone);
+      stats = st.session->generate(promptIds, effectiveMax, st.opts.policy, emitToken, req.sampling, clientStays);
     } catch (const std::exception &e) {
       lock.unlock();
       if (req.stream) {
@@ -315,30 +304,10 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     // Flush any remaining buffered bytes (normal completion).
     if (!emitText(pending.size())) return;
 
-    const auto tEnd = Clock::now();
-    const uint32_t promptTokens = uint32_t(promptIds.size());
-    uint32_t completionTokens = emittedTokens;
-    uint32_t firstEmission = 1;
-    double ttftSec = std::chrono::duration<double>((gotFirst ? tFirst : tEnd) - tStart).count();
-    double decodeSec = gotFirst ? std::chrono::duration<double>(tEnd - tFirst).count() : 0.0;
-    uint32_t cycles = 0, drafted = 0, accepted = 0;
-    std::string finishReason = "length";
-
-    if (const auto &stats = result.stats) {
-      completionTokens = stats->generated;
-      firstEmission = stats->firstEmission;
-      ttftSec = stats->ttft;
-      decodeSec = stats->decode;
-      cycles = stats->cycles;
-      drafted = stats->drafted;
-      accepted = stats->accepted;
-      finishReason = stats->stopped ? "stop" : "length";
-    } else if (stoppedByUserStop) {
-      finishReason = "stop";
-    }
-
-    const std::string statsJson = buildUsageAndTimings(promptTokens, result.cachedTokens, completionTokens,
-                                                       firstEmission, ttftSec, decodeSec, cycles, drafted, accepted);
+    const std::string finishReason = stats.stopped || stoppedByUserStop ? "stop" : "length";
+    const std::string statsJson =
+        buildUsageAndTimings(stats.promptTokens, stats.cachedTokens, stats.generated, stats.firstEmission, stats.ttft,
+                             stats.decode, stats.cycles, stats.drafted, stats.accepted);
 
     if (req.stream) {
       unsent.append(

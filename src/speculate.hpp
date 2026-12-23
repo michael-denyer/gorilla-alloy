@@ -79,7 +79,8 @@ void observeLookup(const DraftModel::Lattice &lattice, const VerifyTree &tree, c
 
 struct GenerationStats {
   uint32_t promptTokens = 0, cachedTokens = 0, generated = 0;
-  uint32_t cycles = 0, drafted = 0, accepted = 0; // draft rows verified and accepted
+  // The draft rows verified and accepted. A cycle counts whole, also when emit ends the reply inside it.
+  uint32_t cycles = 0, drafted = 0, accepted = 0;
   uint32_t firstEmission = 0;                     // tokens emitted with the first one
   double ttft = 0;                                // start to the first token, seconds
   double decode = 0;                              // first token to done, seconds
@@ -89,6 +90,7 @@ struct GenerationStats {
   double verifyGpuTime = 0; // the verify steps' GPU time, first command buffer's start to the last's end, seconds
   uint32_t lookupCycles = 0, lookupAccepted = 0; // cycles the lookup chain added rows, tokens accepted on them
   bool stopped = false;                           // ended at a stop token
+  bool cancelled = false;                         // ended because emit or beforeChunk returned false
 };
 
 // Greedy speculative decoding: the draft proposes after each anchor, the
@@ -102,12 +104,12 @@ public:
   // Decodes up to maxTokens after the prompt, calling emit for each token
   // (a stop token ends the output and is not emitted). When sampling.temperature > 0,
   // samples each token as plain decoding does: a seed gives the same text without speculation.
-  // beforeChunk runs before each chunk of the prompt. It and emit may throw to stop
-  // the generation; the engine and the draft then need reset().
+  // beforeChunk runs before each chunk of the prompt. It and emit return whether to go on; after a
+  // false, the engine and the draft need reset() or restoreSnapshot().
   GenerationStats generate(const std::vector<uint32_t> &prompt, uint32_t maxTokens, const TreePolicy &policy,
-                           const std::function<void(uint32_t)> &emit, const SamplingParams &sampling = {},
+                           const std::function<bool(uint32_t)> &emit, const SamplingParams &sampling = {},
                            uint32_t prefixTokens = 0, const std::function<void()> &onPrefillDone = {},
-                           const std::function<void()> &beforeChunk = {});
+                           const std::function<bool()> &beforeChunk = {});
 
   // Pre-compiles prefill/decode/draft Metal pipelines and faults weight pages, then resets state.
   void warmup(const TreePolicy &policy);

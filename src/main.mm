@@ -510,7 +510,7 @@ int greedy(const char *argv0, const std::string &text, uint32_t count, const Sam
   std::vector<uint32_t> out;
   uint32_t next = 0;
   if (prefill) {
-    next = prefill->ingest(prompt.data(), uint32_t(prompt.size()));
+    next = *prefill->ingest(prompt.data(), uint32_t(prompt.size()));
     out.push_back(next);
   } else {
     for (size_t i = 0; i < prompt.size(); i += Engine::kMaxRows) {
@@ -571,6 +571,7 @@ int spec(const char *argv0, const std::string &text, int count, const TreePolicy
         std::printf("%s", tok.decode(token).c_str());
         std::fflush(stdout);
         ids.push_back(token);
+        return true;
       },
       sampling);
   const uint32_t decodeTokens = st.generated - st.firstEmission;

@@ -512,9 +512,9 @@ void Prefill::ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t c
   }
 }
 
-uint32_t Prefill::ingest(const uint32_t *tokens, uint32_t count, uint32_t chunkSize,
-                         const CaptureCallback &onCaptures, uint32_t startPos,
-                         const std::function<void()> &beforeChunk) {
+std::optional<uint32_t> Prefill::ingest(const uint32_t *tokens, uint32_t count, uint32_t chunkSize,
+                                        const CaptureCallback &onCaptures, uint32_t startPos,
+                                        const std::function<bool()> &beforeChunk) {
   if (count == 0) throw std::runtime_error("prefill: empty prompt");
   if (startPos != eng_.position()) throw std::runtime_error("prefill: startPos != engine.position()");
   if (eng_.fold() != 0) throw std::runtime_error("prefill: expects fold() == 0");
@@ -540,7 +540,7 @@ uint32_t Prefill::ingest(const uint32_t *tokens, uint32_t count, uint32_t chunkS
   for (uint32_t c = 0; c < nChunks; ++c) {
     const uint32_t rows = baseChunk + (c < extra ? 1u : 0u);
     const bool isFinal = (c + 1u == nChunks);
-    if (beforeChunk) beforeChunk();
+    if (beforeChunk && !beforeChunk()) return std::nullopt;
     Encoder enc(eng_);
     ingestChunk(enc, pos0, rows, convInHalf, initHalf, isFinal, bool(onCaptures));
     if (onCaptures) onCaptures(enc, captures_, rows);

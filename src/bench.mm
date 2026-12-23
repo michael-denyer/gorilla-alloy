@@ -203,7 +203,7 @@ int runBench(Engine &target, DraftModel &draft, const BenchOptions &options) {
   std::mt19937_64 rng(std::random_device{}());
   FILE *out = options.out.empty() ? nullptr : std::fopen(options.out.c_str(), "w");
   if (!options.out.empty() && !out) throw std::runtime_error("cannot write " + options.out);
-  const auto none = [](uint32_t) {};
+  const auto none = [](uint32_t) { return true; };
 
   const auto warm =
       spec.generate(chatTokens(tok, "[run " + nonce(rng) + "] " + prompts[0].text), 16, options.policy, none,

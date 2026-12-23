@@ -37,27 +37,27 @@ void Session::abandonReply() {
   liveValid_ = false;
 }
 
-Session::Result Session::generate(const std::vector<uint32_t> &prompt, uint32_t maxTokens, const TreePolicy &policy,
-                                  const std::function<void(uint32_t)> &emit, const SamplingParams &sampling,
-                                  const std::function<void()> &beforeChunk) {
-  Result result;
+GenerationStats Session::generate(const std::vector<uint32_t> &prompt, uint32_t maxTokens, const TreePolicy &policy,
+                                  const std::function<bool(uint32_t)> &emit, const SamplingParams &sampling,
+                                  const std::function<bool()> &beforeChunk) {
   try {
-    result.cachedTokens = resume(prompt);
-    result.stats = speculator_.generate(prompt, maxTokens, policy, emit, sampling, result.cachedTokens,
-                                        [&] {
-                                          engine_.saveSnapshot(promptSnap_);
-                                          draft_.saveSnapshot(draftPromptSnap_);
-                                        },
-                                        beforeChunk);
-    liveValid_ = engine_.position() == draft_.contextLength();
-  } catch (const StopEarly &) {
-    abandonReply(); // the snapshot stays: nothing after it was saved changed what it relies on
+    const uint32_t cachedTokens = resume(prompt);
+    const GenerationStats stats = speculator_.generate(
+        prompt, maxTokens, policy, emit, sampling, cachedTokens,
+        [&] {
+          engine_.saveSnapshot(promptSnap_);
+          draft_.saveSnapshot(draftPromptSnap_);
+        },
+        beforeChunk);
+    // What a cancelled generation leaves is part of a prompt, or goes on past the end of the reply. The
+    // snapshot stays: nothing after it was saved changed what it relies on.
+    liveValid_ = !stats.cancelled && engine_.position() == draft_.contextLength();
+    return stats;
   } catch (...) {
     abandonReply();
     promptSnap_.clear();
     throw;
   }
-  return result;
 }
 
 } // namespace q4e
