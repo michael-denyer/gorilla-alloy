@@ -415,19 +415,23 @@ void DraftModel::addContext(Encoder &enc, BufView captures, uint32_t rows, uint3
 }
 
 void DraftModel::accept(const VerifyStep &step, const std::vector<uint32_t> &path) {
-  const uint32_t rows = uint32_t(path.size());
-  if (!ahead_) {
-    DraftStart start{0, rows, length_, {}};
-    std::copy(path.begin(), path.end(), start.path);
+  DraftStart start{0, uint32_t(path.size()), length_, {}};
+  std::copy(path.begin(), path.end(), start.path);
+  if (ahead_) {
+    expected_ = start;
+    expected_.anchor = reinterpret_cast<const uint32_t *>(step.argmax.host)[path.back()];
+  } else {
     Encoder enc(gpu_);
-    encodeContext(enc, &start, step.captures, rows);
+    encodeContext(enc, &start, step.captures, start.rows);
     submit(enc);
   }
-  length_ += rows;
+  length_ += start.rows;
 }
 
 DraftModel::Lattice DraftModel::propose(uint32_t anchor) {
-  if (!ahead_) {
+  if (ahead_) {
+    expected_.anchor = anchor;
+  } else {
     const DraftStart start{anchor, 0, length_, {}};
     Encoder enc(gpu_);
     encodeProposal(enc, &start);
@@ -452,11 +456,17 @@ void DraftModel::proposeAhead(const VerifyStep &step, uint32_t most) {
   encodeProposal(enc, nullptr);
   submit(enc);
   ahead_ = true;
+  expected_ = {};
 }
 
 void DraftModel::finish() {
-  ahead_ = false;
+  const bool ahead = std::exchange(ahead_, false);
   std::exchange(running_, {}).wait();
+  if (!ahead) return;
+  const auto &found = *reinterpret_cast<const DraftStart *>(start_.host);
+  if (found.anchor != expected_.anchor || found.rows != expected_.rows || found.position != expected_.position ||
+      !std::equal(found.path, found.path + found.rows, expected_.path))
+    throw std::runtime_error("the GPU and the CPU accepted different tokens");
 }
 
 void DraftModel::saveSnapshot(Snapshot &snap) const {

@@ -58,7 +58,8 @@ public:
   // the path of the target's own tokens, at most `most` rows, and goes on from it. It changes only when the work
   // is done.
   void proposeAhead(const VerifyStep &step, uint32_t most);
-  // Waits for the work that is still running, and throws if it failed.
+  // Waits for the work that is still running. Throws, as propose does, if it failed or if a head start went on
+  // from another path or anchor than the reply's; the context is then wrong until a reset.
   void finish();
 
 private:
@@ -102,6 +103,7 @@ private:
   uint32_t length_ = 0;
   Encoder::AsyncTicket running_; // the passes that nothing has waited for yet
   bool ahead_ = false;           // the last of them is a head start
+  DraftStart expected_{};        // what the GPU has to find in it, as accept and propose were told
 };
 
 } // namespace q4e

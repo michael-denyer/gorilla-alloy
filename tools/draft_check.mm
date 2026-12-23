@@ -1,7 +1,7 @@
 // Checks what the GPU draft (src/draft.mm) proposes.
 // draft_check GGUF METALLIB DRAFT
 //   The head start: over random verify steps, proposeAhead has to follow the path the target takes and to give,
-//   bit for bit, the lattice that accept and propose give without it.
+//   bit for bit, the lattice that accept and propose give without it. A reply that takes other rows must not go on.
 // draft_check GGUF METALLIB DRAFT --reference TEXT
 //   The lattices after the target has read a text file, against the CPU reference (src/draft_ref.cpp) with the
 //   same 4-bit weights.
@@ -72,6 +72,32 @@ struct Step {
   }
 };
 
+// How many of 6 replies the draft judges wrongly: it has to stop those that took other rows than the GPU found, or
+// another token after them, and no others.
+uint32_t misjudged(DraftModel &draft, BufView argmax, BufView captures) {
+  // The GPU takes rows 0 and 1. Token 5 follows every row, so each reply below differs in one thing only.
+  const uint32_t tokens[] = {0, 5, 5}, end = 0;
+  const int32_t parents[] = {-1, 0, 0};
+  std::fill_n(reinterpret_cast<uint32_t *>(argmax.host), 3, 5u);
+  const DraftModel::VerifyStep step{argmax, captures, tokens, parents, 3};
+  const auto stops = [&](const std::vector<uint32_t> &path, uint32_t anchor) {
+    draft.reset();
+    draft.proposeAhead(step, 3);
+    draft.accept(step, path);
+    try {
+      if (anchor == end)
+        draft.finish();
+      else
+        draft.propose(anchor);
+    } catch (const std::runtime_error &) {
+      return true;
+    }
+    return false;
+  };
+  return stops({0, 1}, 5) + stops({0, 1}, end) + !stops({0}, 5) + !stops({0}, end) + !stops({0, 2}, 5) +
+         !stops({0, 1}, 6);
+}
+
 int headStart(Gpu &gpu, const GgufModel &model, const Safetensors &weights) {
   const BufView embedding = embeddingOf(gpu, model);
   DraftModel plain(gpu, weights, model, embedding), ahead(gpu, weights, model, embedding);
@@ -83,6 +109,10 @@ int headStart(Gpu &gpu, const GgufModel &model, const Safetensors &weights) {
     auto *values = reinterpret_cast<float *>(captures.host);
     for (uint32_t i = 0; i < kRows * W; ++i) values[i] = float(int32_t(rng())) * 0x1p-31f;
   };
+
+  fill();
+  const uint32_t wrong = misjudged(ahead, argmax, captures);
+  std::printf("mismatch: %u of 6 replies stopped or kept wrongly\n", wrong);
 
   uint32_t steps = 0, differ = 0;
   for (const uint32_t context : {16u, 2032u}) { // the second one's steps go past the window's 2,048 positions
@@ -114,7 +144,7 @@ int headStart(Gpu &gpu, const GgufModel &model, const Safetensors &weights) {
     }
   }
   std::printf("head start: %u of %u lattices differ from those without it\n", differ, steps);
-  return differ ? 1 : 0;
+  return differ || wrong ? 1 : 0;
 }
 
 double gap(double a, double b) {
@@ -174,7 +204,7 @@ int againstReference(const char *gguf, const char *metallib, const Safetensors &
   return ok ? 0 : 1;
 }
 
-// Q4DL: prompt length, token count, then per anchor a: a and its lattice, as `gorilla-alloy ref-draft-dump` writes them.
+// Q4DL: prompt length, token count, then per anchor a: a and its lattice, as `gorilla-alloy ref-draft-dump` does.
 int dump(Gpu &gpu, const GgufModel &model, const Safetensors &weights, const char *targetPath, const char *outPath) {
   std::ifstream in(targetPath, std::ios::binary);
   uint32_t header[3] = {};
