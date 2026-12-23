@@ -50,6 +50,16 @@ def quickstart() -> list[str]:
     return [arguments.replace('\\"', '"') for arguments in shown]
 
 
+def unlisted() -> list[str]:
+    """The commands and flags that src/main.mm takes and --help leaves out."""
+    with open(os.path.join(os.path.dirname(__file__), "../src/main.mm")) as source:
+        taken = re.findall(r'if \((cmd|flag) == "([a-z-]+)"', source.read())
+    if not taken:
+        sys.exit("cli_test.py finds no command in src/main.mm")
+    shown = subprocess.run([PROGRAM, "--help"], capture_output=True, text=True, timeout=5, check=True).stderr
+    return [name for kind, name in taken if (f"gorilla-alloy {name} " if kind == "cmd" else f"{name} ") not in shown]
+
+
 def main() -> int:
     failed = 0
     # Each gets past its arguments, to a model that is missing or a port that is in use.
@@ -64,7 +74,9 @@ def main() -> int:
             outcome, ok = "still running after 5 s", False
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'} {' '.join(f'{k}={v}' for k, v in env.items())} {arguments}: {outcome}")
-    return 1 if failed else 0
+    missing = unlisted()
+    print(f"{'FAIL' if missing else 'PASS'} --help leaves out: {', '.join(missing) or 'nothing'}")
+    return 1 if failed or missing else 0
 
 
 if __name__ == "__main__":

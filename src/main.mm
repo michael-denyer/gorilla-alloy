@@ -146,8 +146,19 @@ int usage() {
                "    --                       ends these flags, so that TEXT can be one of them\n"
                "  gorilla-alloy --version            print version\n"
                "  gorilla-alloy --help               print this help\n"
+               "  For work on the engine itself:\n"
+               "  gorilla-alloy ref-target-dump TEXT N TD\n"
+               "                             N tokens of the CPU reference, the draft's inputs and the routed experts, into TD\n"
+               "  gorilla-alloy ref-draft-dump TD DL\n"
+               "                             the draft's lattice at each generated token of the target dump TD, into DL\n"
                "  gorilla-alloy replay TD DL [ROWS] [LOOKUP_ROWS]\n"
-               "                             a verify policy over target and lattice dumps\n");
+               "                             a verify policy over target and lattice dumps\n"
+               "  gorilla-alloy ref-tree-routes TD TREES\n"
+               "                             how many experts the rows of a cycle use; tools/spec_replay.py --emit-trees writes TREES\n"
+               "  gorilla-alloy ref-draft-eval TEXT [N]\n"
+               "                             how often the draft proposes the next tokens of the CPU reference\n"
+               "  gorilla-alloy bench [--min-rows N] [--base-cost C] [--row-cost C] [--expert-cost C] [--online-cost 0|1]\n"
+               "                             with --adaptive-rows 1: the fewest draft rows and the costs that set their number\n");
   return 2;
 }
 
