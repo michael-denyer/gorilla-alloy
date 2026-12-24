@@ -298,7 +298,7 @@ inline void gdn_fused_impl(device float *S, device const bfloat *convIn, device 
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Phase 3: Gated RMSNorm per value head -> hOut [rows][4096].
+  // Phase 3: Gated RMSNorm per value head -> hOutBf [rows][4096].
   for (uint r = sg; r < step.rows; r += Simdgroups) {
 #pragma clang fp reassociate(off)
     const float4 nw = ((device const float4 *)ssmNorm)[lane];

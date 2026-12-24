@@ -7,13 +7,6 @@
 // sub-blocks (the matrix's k index 2c + e is sub-block c, position j + 16e).
 // X tiles are loaded to match, T tiles of 8 vectors: a lane's X positions
 // are 16 consecutive floats a vector, loaded four at a time.
-//
-// A matrix with few rows splits K (grid y, a.kSlices slices each) into
-// partial sums at Y + split * a.partStride, which mma_reduce adds in split
-// order. The split depends on the matrix's shape alone, every vector's sum
-// runs over the same slices, steps and splits whatever the batch, and the
-// matrix unit gives every column the same bits (tools/matmul_bench.mm
-// checks), so a row's result does not depend on how many rows share the step.
 #include <metal_stdlib>
 #include "quant.h"
 #include "../src/kernel_args.h"
@@ -87,8 +80,6 @@ kernel void mma(device const uchar *W [[buffer(0)]], device const float *X [[buf
   const uint row0 = (tg.x * kMmaSimds + simd) * 8;
   if (row0 >= a.N) return;
   const uint row = min(row0 + fm, a.N - 1); // rows past N compute a copy and are not written
-  const uint kBegin = a.kSlices ? tg.y * a.kSlices * 128 : 0;
-  const uint kEnd = a.kSlices ? min(a.K, kBegin + a.kSlices * 128) : a.K;
 
   // As the right operand this lane holds (k = fm, vectors fn and fn + 1) of each tile. A vector past
   // the batch reads the last one: a column of the product depends on its own column of X alone, and
@@ -97,38 +88,19 @@ kernel void mma(device const uchar *W [[buffer(0)]], device const float *X [[buf
   for (uint i = 0; i < T * 2; ++i)
     xr[i] = X + ulong(min((i >> 1) * 8 + fn + (i & 1), a.batch - 1)) * a.xStride + 32 * (fm >> 1) + 16 * (fm & 1);
   float2 acc[T];
-  mma_chain<TYPE, T>(W + ulong(row) * a.rowBytes, xr, kBegin, kEnd, fn, acc);
+  mma_chain<TYPE, T>(W + ulong(row) * a.rowBytes, xr, 0, a.K, fn, acc);
 
   // acc[t] holds (row fm, vectors fn and fn + 1) of tile t.
   if (row0 + fm >= a.N) return;
-  device float *part = Y + (a.kSlices ? ulong(tg.y) * a.partStride : 0);
   for (uint t = 0; t < T; ++t)
     for (uint e = 0; e < 2; ++e) {
       const uint b = t * 8 + fn + e;
       if (b >= a.batch) continue;
-      device float *y = part + ulong(b) * a.yStride + row0 + fm;
+      device float *y = Y + ulong(b) * a.yStride + row0 + fm;
       const float v = e ? acc[t].y : acc[t].x;
-      if (a.kSlices) {
-        *y = v;
-      } else {
-        const float o = a.accumulate ? *y + v : v;
-        *y = a.round ? float(bfloat(o)) : o;
-      }
+      const float o = a.accumulate ? *y + v : v;
+      *y = a.round ? float(bfloat(o)) : o;
     }
-}
-
-// Y[b][n] (+)= the sum over splits s, in order, of P[s][b][n] (P = mma's
-// partial sums, rows a.N apart, splits a.partStride apart).
-kernel void mma_reduce(device const float *P [[buffer(0)]], device float *Y [[buffer(1)]],
-                       constant MatmulArgs &a [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {
-#pragma clang fp reassociate(off)
-  const uint n = id.x, b = id.y;
-  if (n >= a.N || b >= a.batch) return;
-  float s = 0.f;
-  for (uint i = 0; i < a.splits; ++i) s += P[ulong(i) * a.partStride + ulong(b) * a.N + n];
-  device float *y = Y + ulong(b) * a.yStride + n;
-  const float o = a.accumulate ? *y + s : s;
-  *y = a.round ? float(bfloat(o)) : o;
 }
 
 #define INSTANTIATE_MMA(T, NT) \
