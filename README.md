@@ -214,6 +214,9 @@ build/gorilla-alloy spec "Write a C++20 LRU cache." 256 --temperature 0.7 --top-
 
 # The short-prompt benchmark, 5 rounds of the prompts in tools/bench_prompts.json (`--prompts PATH` for others)
 build/gorilla-alloy bench --rounds 5 --out bench.jsonl
+
+# Reproducible A/B comparison (repeats the per-prompt nonce tag; `--seed` controls sampling only)
+build/gorilla-alloy bench --rounds 5 --nonce-seed 42 --out bench.jsonl
 ```
 
 Utility commands: `build/gorilla-alloy tokenize TEXT`, `build/gorilla-alloy bandwidth [GiB]`.

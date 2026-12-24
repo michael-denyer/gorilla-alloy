@@ -137,10 +137,12 @@ int usage() {
                "                             (default 7; 0: the selector's chain of 7), up to LOOKUP_ROWS of them the\n"
                "                             lookup chain's (default 15)\n"
                "  gorilla-alloy bench [--rounds N] [--rows R] [--max-tokens M] [--prompts PATH] [--out JSONL]\n"
-               "            [--lookup-rows N] [--adaptive-rows 0|1]\n"
+               "            [--lookup-rows N] [--adaptive-rows 0|1] [--nonce-seed N]\n"
                "            [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
                "                             decode, prefill and TTFT over the short prompts in PATH\n"
-               "                             (default tools/bench_prompts.json)\n"
+               "                             (default tools/bench_prompts.json); --nonce-seed N repeats the tag\n"
+               "                             before each prompt (unlike --seed, which sets sampling only); with\n"
+               "                             --adaptive-rows 1, repeatable counts also need --online-cost 0\n"
                "  gorilla-alloy serve [--host 127.0.0.1] [--port 8123] [--rows R] [--lookup-rows N]\n"
                "            [--cors-origin ORIGIN]\n"
                "                             OpenAI-compatible HTTP/1.1 server; web pages may use it only from\n"
@@ -631,6 +633,8 @@ int bench(const char *argv0, int argc, char **argv) {
       o.out = value();
     else if (flag == "--lookup-rows")
       o.policy.lookupRows = number<uint32_t>(flag, value());
+    else if (flag == "--nonce-seed")
+      o.nonceSeed = number<uint64_t>(flag, value());
     else if (flag == "--adaptive-rows")
       o.policy.cost.adaptive = zeroOrOne(flag, value());
     else if (flag == "--min-rows") {

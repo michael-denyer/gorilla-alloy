@@ -2,6 +2,8 @@
 
 #include "speculate.hpp"
 
+#include <cstdint>
+#include <optional>
 #include <string>
 
 namespace q4e {
@@ -11,6 +13,7 @@ struct BenchOptions {
   std::string out;                                  // JSON lines of each request, when set
   uint32_t rounds = 5;
   uint32_t maxTokens = 512;
+  std::optional<uint64_t> nonceSeed; // fixed PRNG seed for prompt nonces (random when unset)
   TreePolicy policy;
   SamplingParams sampling;
 };
