@@ -201,7 +201,17 @@ int main(int argc, char **argv) {
   Prefill pf(eng);
 
   // Warm-up (1 small run so Metal pipelines compile before timing).
+  // Regression: Engine::reset() must clear arrival counters left dirty by a failed dispatch.
+  std::memset(eng.s.hcDone.host, 2, Engine::kMaxRows * 4);
+  std::memset(eng.s.routeDone.host, 2, 4);
+  std::memset(eng.s.m2dCounters.host, 2, 256 * 4);
   eng.reset();
+  for (uint32_t i = 0; i < Engine::kMaxRows * 4; ++i)
+    if (eng.s.hcDone.host[i]) throw std::runtime_error("reset() left hcDone non-zero");
+  for (uint32_t i = 0; i < 4; ++i)
+    if (eng.s.routeDone.host[i]) throw std::runtime_error("reset() left routeDone non-zero");
+  for (uint32_t i = 0; i < 256 * 4; ++i)
+    if (eng.s.m2dCounters.host[i]) throw std::runtime_error("reset() left m2dCounters non-zero");
   pf.ingest(tokens.data(), std::min<uint32_t>(N, 64), chunkSize);
 
   // Reference 16-row path.
