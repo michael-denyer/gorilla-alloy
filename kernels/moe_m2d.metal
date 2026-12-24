@@ -13,6 +13,7 @@
 #pragma clang fp reassociate(off)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
+#include "iq_entry.h"
 #include "../src/kernel_args.h"
 #include "../src/quant_tables.h"
 #include "../src/types.h"
@@ -43,90 +44,9 @@ inline ushort2 m2d_lane_quad(ushort lane) {
                  ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
 }
 
-inline uint m2d_signs7(uint idx) { return idx | ((popcount(idx) & 1u) << 7); }
-
-inline void m2d_signed_entry(uint2 grid, uint signs, float s, thread half4 &lo, thread half4 &hi) {
-  const half sh = half(s);
-  const half4 g0 = half4(as_type<uchar4>(grid.x));
-  const half4 g1 = half4(as_type<uchar4>(grid.y));
-  lo = select(g0, -g0, bool4(signs & 1u, signs & 2u, signs & 4u, signs & 8u)) * sh;
-  hi = select(g1, -g1, bool4(signs & 16u, signs & 32u, signs & 64u, signs & 128u)) * sh;
-}
-
 inline uint m2d_spread1(uint b) { return (b & 0x55u) | ((b & 0xAAu) << 15); }
 inline uint m2d_spread2(uint u) { return (u & 0x3333u) | ((u & 0xCCCCu) << 14); }
 inline uint4 m2d_nibble_pairs(uint w) { return (uint4(w) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu; }
-
-// ---- Routed IQ entry-order format traits ----
-template <uint TYPE> struct MoeFmtTraits;
-
-template <> struct MoeFmtTraits<GGML_IQ2_XS> {
-  static constexpr constant uint P0 = 8u, P1 = 1u, MB = 2u;
-  struct SuperMeta { float d; };
-  static inline SuperMeta loadMeta(device const uchar *meta) {
-    return {float(*(device const half *)meta)};
-  }
-  static inline void decodeEntry(device const uchar *p0, device const uchar *p1, SuperMeta m,
-                                 uint /*jg*/, ushort l, thread half4 &lo, thread half4 &hi) {
-    const uint e = uint(*(device const ushort *)(p0 + 2u * l));
-    const uint sc = (uint(*p1) >> (4u * (l >> 1))) & 0xFu;
-    m2d_signed_entry(as_type<uint2>(kIQ2XSGrid[e & 511u]), m2d_signs7(e >> 9),
-                     m.d * float(1u + 2u * sc) * 0.125f, lo, hi);
-  }
-};
-
-template <> struct MoeFmtTraits<GGML_IQ2_S> {
-  static constexpr constant uint P0 = 8u, P1 = 2u, MB = 2u;
-  struct SuperMeta { float d; };
-  static inline SuperMeta loadMeta(device const uchar *meta) {
-    return {float(*(device const half *)meta)};
-  }
-  static inline void decodeEntry(device const uchar *p0, device const uchar *p1, SuperMeta m,
-                                 uint /*jg*/, ushort l, thread half4 &lo, thread half4 &hi) {
-    const uint qs_sg = uint(*(device const ushort *)(p0 + 2u * l));
-    const uint q = uint(*(device const ushort *)p1);
-    const uint sc = (q >> (8u + 4u * (l >> 1))) & 0xFu;
-    const uint idx = (qs_sg & 0xFFu) | (((q >> (2u * l)) & 3u) << 8);
-    m2d_signed_entry(as_type<uint2>(kIQ2SGrid[idx]), qs_sg >> 8,
-                     m.d * float(1u + 2u * sc) * 0.125f, lo, hi);
-  }
-};
-
-template <> struct MoeFmtTraits<GGML_IQ3_XXS> {
-  static constexpr constant uint P0 = 8u, P1 = 4u, MB = 2u;
-  struct SuperMeta { float d; };
-  static inline SuperMeta loadMeta(device const uchar *meta) {
-    return {float(*(device const half *)meta)};
-  }
-  static inline void decodeEntry(device const uchar *p0, device const uchar *p1, SuperMeta m,
-                                 uint /*jg*/, ushort l, thread half4 &lo, thread half4 &hi) {
-    const uint q = uint(*(device const ushort *)(p0 + 2u * l));
-    const uint aux = *(device const uint *)p1;
-    const uint sg = m2d_signs7((aux >> (7u * l)) & 127u);
-    const float s = m.d * float(1u + 2u * (aux >> 28)) * 0.25f;
-    m2d_signed_entry(uint2(kIQ3XXSGrid[q & 0xFFu], kIQ3XXSGrid[q >> 8]), sg, s, lo, hi);
-  }
-};
-
-template <> struct MoeFmtTraits<GGML_IQ3_S> {
-  static constexpr constant uint P0 = 12u, P1 = 1u, MB = 6u;
-  struct SuperMeta { float d; uint sc; };
-  static inline SuperMeta loadMeta(device const uchar *meta) {
-    const float d = float(*(device const half *)meta);
-    const uint sc = uint(*(device const ushort *)(meta + 2u)) | (uint(*(device const ushort *)(meta + 4u)) << 16);
-    return {d, sc};
-  }
-  static inline void decodeEntry(device const uchar *p0, device const uchar *p1, SuperMeta m,
-                                 uint jg, ushort l, thread half4 &lo, thread half4 &hi) {
-    const uint sc = (m.sc >> (4u * jg)) & 0xFu;
-    const uint q = uint(*(device const ushort *)(p0 + 2u * l));
-    const uint qh = uint(*p1);
-    const uint i0 = (q & 0xFFu) | (((qh >> (2u * l)) & 1u) << 8);
-    const uint i1 = (q >> 8) | (((qh >> (2u * l + 1u)) & 1u) << 8);
-    m2d_signed_entry(uint2(kIQ3SGrid[i0], kIQ3SGrid[i1]), uint(p0[8u + l]),
-                     m.d * float(1u + 2u * sc), lo, hi);
-  }
-};
 
 // ---- Shared expert chunk-order format traits (Q5_K, Q6_K, IQ4_XS) ----
 template <uint TYPE> struct SharedFmtTraits;
@@ -208,7 +128,7 @@ inline void moe_m2d_walk(device const uchar *p0, device const uchar *p1, device 
                          XPtr x0, XPtr x1,
                          uint expert, uint col0, uint N, uint K, ushort lane,
                          thread float (&out)[16]) {
-  using F = MoeFmtTraits<TYPE>;
+  using F = IqFmtTraits<TYPE>;
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;

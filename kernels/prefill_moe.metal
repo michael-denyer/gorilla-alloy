@@ -10,6 +10,7 @@
 #pragma clang fp reassociate(off)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
+#include "iq_entry.h"
 #include "prefill_args.h"
 #include "../src/quant_tables.h"
 #include "../src/types.h"
@@ -26,83 +27,10 @@ constant constexpr float kPmLog2e = 1.44269504089f;
 
 inline float pm_silu(float x) { return x / (1.f + fast::exp2(-kPmLog2e * x)); }
 inline float pm_sigm(float x) { return 1.f / (1.f + fast::exp2(-kPmLog2e * x)); }
-inline uint pm_signs7(uint idx) { return idx | ((popcount(idx) & 1u) << 7); }
-
 inline ushort2 pm_lane_quad(ushort lane) {
   return ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
                  ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
 }
-
-inline void pm_signed_entry(uint2 grid, uint signs, float s, thread half4 &lo, thread half4 &hi) {
-  lo = half4(float4(as_type<uchar4>(grid.x)) * s);
-  hi = half4(float4(as_type<uchar4>(grid.y)) * s);
-  lo = select(lo, -lo, bool4(signs & 1u, signs & 2u, signs & 4u, signs & 8u));
-  hi = select(hi, -hi, bool4(signs & 16u, signs & 32u, signs & 64u, signs & 128u));
-}
-
-template <uint TYPE> struct PmFmt;
-
-template <> struct PmFmt<GGML_IQ2_XS> {
-  static constexpr constant uint P0 = 8u, P1 = 1u, MB = 2u;
-  struct SuperMeta { float d; };
-  static inline SuperMeta loadMeta(device const uchar *meta) { return {float(*(device const half *)meta)}; }
-  static inline void decodeEntry(device const uchar *p0, device const uchar *p1, SuperMeta m,
-                                 uint, ushort l, thread half4 &lo, thread half4 &hi) {
-    const uint e = uint(*(device const ushort *)(p0 + 2u * l));
-    const uint sc = (uint(*p1) >> (4u * (l >> 1))) & 0xFu;
-    pm_signed_entry(as_type<uint2>(kIQ2XSGrid[e & 511u]), pm_signs7(e >> 9),
-                    m.d * float(1u + 2u * sc) * 0.125f, lo, hi);
-  }
-};
-
-template <> struct PmFmt<GGML_IQ2_S> {
-  static constexpr constant uint P0 = 8u, P1 = 2u, MB = 2u;
-  struct SuperMeta { float d; };
-  static inline SuperMeta loadMeta(device const uchar *meta) { return {float(*(device const half *)meta)}; }
-  static inline void decodeEntry(device const uchar *p0, device const uchar *p1, SuperMeta m,
-                                 uint, ushort l, thread half4 &lo, thread half4 &hi) {
-    const uint qs_sg = uint(*(device const ushort *)(p0 + 2u * l));
-    const uint q = uint(*(device const ushort *)p1);
-    const uint sc = (q >> (8u + 4u * (l >> 1))) & 0xFu;
-    const uint idx = (qs_sg & 0xFFu) | (((q >> (2u * l)) & 3u) << 8);
-    pm_signed_entry(as_type<uint2>(kIQ2SGrid[idx]), qs_sg >> 8,
-                    m.d * float(1u + 2u * sc) * 0.125f, lo, hi);
-  }
-};
-
-template <> struct PmFmt<GGML_IQ3_XXS> {
-  static constexpr constant uint P0 = 8u, P1 = 4u, MB = 2u;
-  struct SuperMeta { float d; };
-  static inline SuperMeta loadMeta(device const uchar *meta) { return {float(*(device const half *)meta)}; }
-  static inline void decodeEntry(device const uchar *p0, device const uchar *p1, SuperMeta m,
-                                 uint, ushort l, thread half4 &lo, thread half4 &hi) {
-    const uint q = uint(*(device const ushort *)(p0 + 2u * l));
-    const uint aux = *(device const uint *)p1;
-    const uint sg = pm_signs7((aux >> (7u * l)) & 127u);
-    const float s = m.d * float(1u + 2u * (aux >> 28)) * 0.25f;
-    pm_signed_entry(uint2(kIQ3XXSGrid[q & 0xFFu], kIQ3XXSGrid[q >> 8]), sg, s, lo, hi);
-  }
-};
-
-template <> struct PmFmt<GGML_IQ3_S> {
-  static constexpr constant uint P0 = 12u, P1 = 1u, MB = 6u;
-  struct SuperMeta { float d; uint sc; };
-  static inline SuperMeta loadMeta(device const uchar *meta) {
-    const float d = float(*(device const half *)meta);
-    const uint sc = uint(*(device const ushort *)(meta + 2u)) | (uint(*(device const ushort *)(meta + 4u)) << 16);
-    return {d, sc};
-  }
-  static inline void decodeEntry(device const uchar *p0, device const uchar *p1, SuperMeta m,
-                                 uint jg, ushort l, thread half4 &lo, thread half4 &hi) {
-    const uint sc = (m.sc >> (4u * jg)) & 0xFu;
-    const uint q = uint(*(device const ushort *)(p0 + 2u * l));
-    const uint qh = uint(*p1);
-    const uint i0 = (q & 0xFFu) | (((qh >> (2u * l)) & 1u) << 8);
-    const uint i1 = (q >> 8) | (((qh >> (2u * l + 1u)) & 1u) << 8);
-    pm_signed_entry(uint2(kIQ3SGrid[i0], kIQ3SGrid[i1]), uint(p0[8u + l]),
-                    m.d * float(1u + 2u * sc), lo, hi);
-  }
-};
 
 // 1. Exact BF16 -> FP32 router matmul: 32x64 tile, 8 SGs (simdgroup_float8x8, NO half rounding!).
 // Grid: (256 / 64, ceil(rows / 32)), Group: (256).
@@ -344,8 +272,8 @@ kernel void prefill_moe_gu_silu(device const uchar *gp0 [[buffer(0)]], device co
                                 device const uint *tileBuf [[buffer(8)]], device bfloat *actBf [[buffer(9)]],
                                 uint t [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
-  using FG = PmFmt<TG>;
-  using FU = PmFmt<TU>;
+  using FG = IqFmtTraits<TG>;
+  using FU = IqFmtTraits<TU>;
   const uint base = kPrefillTileHeader + t * 3u;
   const uint expert = tileBuf[base + 0u];
   const uint start = tileBuf[base + 1u];
@@ -494,7 +422,7 @@ kernel void prefill_moe_down(device const uchar *dp0 [[buffer(0)]], device const
                              device bfloat *expOutBf [[buffer(6)]],
                              uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
-  using F = PmFmt<TD>;
+  using F = IqFmtTraits<TD>;
   const uint base = kPrefillTileHeader + tg.x * 3u;
   const uint expert = tileBuf[base + 0u];
   const uint start = tileBuf[base + 1u];

@@ -34,7 +34,7 @@ void denseMatmul(Engine &eng, Encoder &enc, const Weight &w, BufView x, XType xT
   a.metaOff = w.m2d.metaOff;
   const std::string k = "dense_m2d_" + std::to_string(uint32_t(w.t->type)) +
                         (xType == XType::BF16 ? "_bf" : "_f32") + (rows <= 8 ? "_r8" : "_r16");
-  enc.dispatch(k, {w.m2d.buf, x, x, y, eng.s.m2dPartials, eng.s.m2dCounters}, size(w.N / 32, splits), size(256), &a,
+  enc.dispatch(k, {w.m2d.buf, x, y, eng.s.m2dPartials, eng.s.m2dCounters}, size(w.N / 32, splits), size(256), &a,
                sizeof a);
 }
 

@@ -2,6 +2,7 @@
 // the matrix unit's and plain FMA's peak rates, weight decode alone, and the
 // word decoders checked against the byte decoders they replaced.
 #include <metal_stdlib>
+#include "iq_entry.h"
 #include "quant.h"
 #include "../src/kernel_args.h"
 using namespace metal;
@@ -136,3 +137,49 @@ kernel void decode_diff(device const uchar *W [[buffer(0)]], device atomic_uint 
 #define INSTANTIATE_DIFF(T) INSTANTIATE_DIFF_(T)
 INSTANTIATE_DIFF(GGML_Q5_K)
 INSTANTIATE_DIFF(GGML_Q6_K)
+
+// Direct decoder probe for tools/moe_decode_test.mm: covers IqFmtTraits<TYPE>::decodeEntry
+// shared by moe_m2d.metal and prefill_moe.metal (not address arithmetic in moe_m2d_walk).
+// Grid: (K / 256, N, 1), Group: (32, 1, 1) where tid = jg * 4 + l.
+template <uint TYPE>
+kernel void moe_m2d_decode_probe(device const uchar *p0 [[buffer(0)]], device const uchar *p1 [[buffer(1)]],
+                                 device const uchar *meta [[buffer(2)]], device half *out [[buffer(3)]],
+                                 constant uint4 &dims [[buffer(4)]], // x=N, y=K, z=expert, w=0
+                                 uint2 tg [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+  using F = IqFmtTraits<TYPE>;
+  const uint N = dims.x, K = dims.y, expert = dims.z;
+  const uint u = tg.x, row = tg.y;
+  const uint jg = tid >> 2;
+  const ushort l = ushort(tid & 3u);
+  const uint G = K >> 5, U = K >> 8;
+  const uint tilesPerExp = N >> 6;
+  const ulong tileIdx = ulong(expert) * tilesPerExp + (row >> 6);
+  const uint rowInTile = row & 63u;
+  const uint g = u * 8u + jg;
+  const typename F::SuperMeta sm = F::loadMeta(meta + (tileIdx * U * kIqTileRows + rowInTile + u * kIqTileRows) * F::MB);
+  half4 lo, hi;
+  F::decodeEntry(p0 + (tileIdx * G * kIqTileRows + g * kIqTileRows + rowInTile) * F::P0,
+                 p1 + (tileIdx * G * kIqTileRows + g * kIqTileRows + rowInTile) * F::P1,
+                 sm, jg, l, lo, hi);
+  device half *dst = out + ulong(row) * K + ulong(g) * 32u + ulong(l) * 8u;
+  dst[0] = lo.x;
+  dst[1] = lo.y;
+  dst[2] = lo.z;
+  dst[3] = lo.w;
+  dst[4] = hi.x;
+  dst[5] = hi.y;
+  dst[6] = hi.z;
+  dst[7] = hi.w;
+}
+
+#define INST_M2D_DEC_PROBE_(T)                                                                    \
+  template [[host_name("moe_m2d_decode_probe_" #T)]] kernel void moe_m2d_decode_probe<T>(         \
+      device const uchar *, device const uchar *, device const uchar *, device half *,            \
+      constant uint4 &, uint2, uint);
+#define INST_M2D_DEC_PROBE(T) INST_M2D_DEC_PROBE_(T)
+
+INST_M2D_DEC_PROBE(GGML_IQ2_XS)
+INST_M2D_DEC_PROBE(GGML_IQ2_S)
+INST_M2D_DEC_PROBE(GGML_IQ3_XXS)
+INST_M2D_DEC_PROBE(GGML_IQ3_S)
