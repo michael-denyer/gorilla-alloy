@@ -353,7 +353,7 @@ kernel void dense_m2d_triple(device const uchar *W0 [[buffer(0)]], device float 
 }
 
 // Fused HC down projection (K=8192, N=256) + hc_low: writes s.lowBf16.
-// Exact 8 KB (ROW8) or 16 KB (ROW16) threadgroup memory.
+// Exact 8 KB (ROW8) or 16 KB (ROW16) threadgroup memory. xBf must hold at least kM rows (8 or 16) at xStride.
 // Grid: (N / 32, splits, 1), Group: (256, 1, 1).
 template <uint TYPE, bool ROW8>
 kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],

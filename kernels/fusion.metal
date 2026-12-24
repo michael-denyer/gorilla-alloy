@@ -28,10 +28,10 @@ inline void hc_finish_wnew(threadgroup float (&scratch)[5][8], float scale, uint
   const uint prev = atomic_fetch_add_explicit(done + row, 1u, memory_order_relaxed);
   if (prev == kFStreams - 1u) {
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-    atomic_store_explicit(done + row, 0u, memory_order_relaxed);
     const float4 tot =
         wPart[row * kFStreams + 0] + wPart[row * kFStreams + 1] + wPart[row * kFStreams + 2] + wPart[row * kFStreams + 3];
     for (uint j = 0; j < 4; ++j) wNew[row * kFStreams + j] = 2.f * f_sigm(tot[j] / float(kFStreams));
+    atomic_store_explicit(done + row, 0u, memory_order_relaxed);
   }
 }
 

@@ -117,6 +117,9 @@ void Engine::reset() {
       zeroBuf(st.qsaPending);
     }
     zeroBuf(s.pleHist, 9 * 8192 * 4);
+    zeroBuf(s.hcDone);
+    zeroBuf(s.routeDone);
+    zeroBuf(s.m2dCounters);
     [blit endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -521,7 +524,7 @@ void Engine::moe(Encoder &enc, uint32_t L, uint32_t rows) {
   const BufView ids = at(s.ids, uint64_t(L) * kMaxRows * 9);
   const BufView routerLogits = at(s.routerLogits, uint64_t(L) * kMaxRows * 256);
   enc.dispatch(rows <= 8 ? "moe_router_route_group_m2d_r8" : "moe_router_route_group_m2d_r16",
-               {w.routerBf16, s.x, w.sharedGate, routerLogits, ids, s.routeWeights, s.xBf16, s.groups, s.routeDone},
+               {w.routerBf16, w.sharedGate, routerLogits, ids, s.routeWeights, s.xBf16, s.groups, s.routeDone},
                size(32), size(256), &rows, sizeof rows);
   enc.moeM2dChained(w.gateM2d, w.upM2d, w.downM2d, w.gateSharedM2d, w.upSharedM2d, w.downSharedM2d,
                     s.xBf16, s.expActBf16, s.expOutBf16, s.groups);

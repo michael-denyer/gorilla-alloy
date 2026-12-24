@@ -508,12 +508,11 @@ inline uint2 m2d_mma_lane(uint lane) {
 // reduce in deterministic order 0..7 (100% exact BF16->FP32, 100% batch-invariant across T=1..16).
 template <uint T>
 kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(0)]],
-                                       device const float *x [[buffer(1)]],
-                                       device const float *sharedGate [[buffer(2)]],
-                                       device coherent(device) float *logits [[buffer(3)]],
-                                       device uint *ids [[buffer(4)]], device float *weights [[buffer(5)]],
-                                       device bfloat *xBf16 [[buffer(6)]], device uint *groups [[buffer(7)]],
-                                       device atomic_uint *done [[buffer(8)]], constant uint &rows [[buffer(9)]],
+                                       device const float *sharedGate [[buffer(1)]],
+                                       device coherent(device) float *logits [[buffer(2)]],
+                                       device uint *ids [[buffer(3)]], device float *weights [[buffer(4)]],
+                                       device const bfloat *xBf16 [[buffer(5)]], device uint *groups [[buffer(6)]],
+                                       device atomic_uint *done [[buffer(7)]], constant uint &rows [[buffer(8)]],
                                        uint tg [[threadgroup_position_in_grid]],
                                        uint tid [[thread_index_in_threadgroup]],
                                        uint simd [[simdgroup_index_in_threadgroup]],
@@ -606,7 +605,7 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
   }
 
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_device);
   if (tid == 0u) {
     const uint prev = atomic_fetch_add_explicit(done, 1u, memory_order_relaxed);
     isLast[0] = (prev == 31u) ? 1u : 0u;
@@ -781,12 +780,12 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
 }
 
 template [[host_name("moe_router_route_group_m2d_r8")]] kernel void moe_router_route_group_m2d<1u>(
-    device const bfloat *, device const float *, device const float *, device coherent(device) float *,
-    device uint *, device float *, device bfloat *, device uint *, device atomic_uint *, constant uint &,
+    device const bfloat *, device const float *, device coherent(device) float *,
+    device uint *, device float *, device const bfloat *, device uint *, device atomic_uint *, constant uint &,
     uint, uint, uint, uint);
 template [[host_name("moe_router_route_group_m2d_r16")]] kernel void moe_router_route_group_m2d<2u>(
-    device const bfloat *, device const float *, device const float *, device coherent(device) float *,
-    device uint *, device float *, device bfloat *, device uint *, device atomic_uint *, constant uint &,
+    device const bfloat *, device const float *, device coherent(device) float *,
+    device uint *, device float *, device const bfloat *, device uint *, device atomic_uint *, constant uint &,
     uint, uint, uint, uint);
 
 // Single-dispatch chained routed + shared MoE: gate/up + SwiGLU + down in 1 indirect dispatch.
