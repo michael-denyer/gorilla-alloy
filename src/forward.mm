@@ -17,16 +17,8 @@ uint32_t denseM2dSplits(uint32_t K, uint32_t N) {
   return splits;
 }
 
-void denseMatmul(Engine &eng, Encoder &enc, const Weight &w, BufView x, BufView y, uint32_t rows, uint32_t xStride,
-                 uint32_t yStride, bool round) {
-  BufView xBf{};
-  if (x.buffer == eng.s.x.buffer && x.offset == eng.s.x.offset)
-    xBf = eng.s.xBf16;
-  else if (x.buffer == eng.s.hOut.buffer && x.offset == eng.s.hOut.offset)
-    xBf = eng.s.hOutBf16;
-  else if (x.buffer == eng.s.gOut.buffer && x.offset == eng.s.gOut.offset)
-    xBf = eng.s.gOutBf16;
-  const bool useBf = xBf.buffer != nil;
+void denseMatmul(Engine &eng, Encoder &enc, const Weight &w, BufView x, bool xIsBf16, BufView y, uint32_t rows,
+                 uint32_t xStride, uint32_t yStride, bool round) {
   const uint32_t splits = denseM2dSplits(w.K, w.N);
   DenseM2dArgs a{};
   a.K = w.K;
@@ -39,59 +31,46 @@ void denseMatmul(Engine &eng, Encoder &enc, const Weight &w, BufView x, BufView 
   a.p1Off = w.m2d.p1Off;
   a.metaOff = w.m2d.metaOff;
   const std::string k =
-      "dense_m2d_" + std::to_string(uint32_t(w.t->type)) + (useBf ? "_bf" : "_f32") + (rows <= 8 ? "_r8" : "_r16");
-  enc.dispatch(k, {w.m2d.buf, useBf ? xBf : x, x, y, eng.s.m2dPartials, eng.s.m2dCounters}, size(w.N / 32, splits),
-               size(256), &a, sizeof a);
+      "dense_m2d_" + std::to_string(uint32_t(w.t->type)) + (xIsBf16 ? "_bf" : "_f32") + (rows <= 8 ? "_r8" : "_r16");
+  enc.dispatch(k, {w.m2d.buf, x, x, y, eng.s.m2dPartials, eng.s.m2dCounters}, size(w.N / 32, splits), size(256), &a,
+               sizeof a);
 }
 
-void denseM2dPair(Encoder &enc, const Weight &w0, BufView y0, const Weight &w1, BufView y1, BufView xBf,
-                  uint32_t rows) {
-  MultiM2dArgs a{};
-  a.K = w0.K;
-  a.rows = rows;
-  a.xStride = w0.K;
-  a.N[0] = w0.N;
-  a.N[1] = w1.N;
-  a.yStride[0] = w0.N;
-  a.yStride[1] = w1.N;
-  a.round[0] = 1;
-  a.round[1] = 1;
-  a.p1Off[0] = w0.m2d.p1Off;
-  a.p1Off[1] = w1.m2d.p1Off;
-  a.metaOff[0] = w0.m2d.metaOff;
-  a.metaOff[1] = w1.m2d.metaOff;
-  const uint32_t tgs = w0.N / 32 + w1.N / 32;
-  const std::string k = "dense_m2d_pair_" + std::to_string(uint32_t(w0.t->type)) + "_" +
-                        std::to_string(uint32_t(w1.t->type)) + (rows <= 8 ? "_bf_r8" : "_bf_r16");
-  enc.dispatch(k, {w0.m2d.buf, y0, w1.m2d.buf, y1, xBf}, size(tgs), size(256), &a, sizeof a);
-}
+struct DenseOutput {
+  const Weight &w;
+  BufView y;
+};
 
-void denseM2dTriple(Encoder &enc, const Weight &w0, BufView y0, const Weight &w1, BufView y1, const Weight &w2,
-                    BufView y2, BufView xBf, uint32_t rows) {
+void denseM2dMulti(Encoder &enc, std::initializer_list<DenseOutput> outs, BufView xBf, uint32_t rows) {
   MultiM2dArgs a{};
-  a.K = w0.K;
+  const DenseOutput *first = outs.begin();
+  a.K = first->w.K;
   a.rows = rows;
-  a.xStride = w0.K;
-  a.N[0] = w0.N;
-  a.N[1] = w1.N;
-  a.N[2] = w2.N;
-  a.yStride[0] = w0.N;
-  a.yStride[1] = w1.N;
-  a.yStride[2] = w2.N;
-  a.round[0] = 1;
-  a.round[1] = 1;
-  a.round[2] = 1;
-  a.p1Off[0] = w0.m2d.p1Off;
-  a.p1Off[1] = w1.m2d.p1Off;
-  a.p1Off[2] = w2.m2d.p1Off;
-  a.metaOff[0] = w0.m2d.metaOff;
-  a.metaOff[1] = w1.m2d.metaOff;
-  a.metaOff[2] = w2.m2d.metaOff;
-  const uint32_t tgs = w0.N / 32 + w1.N / 32 + w2.N / 32;
-  const std::string k = "dense_m2d_triple_" + std::to_string(uint32_t(w0.t->type)) + "_" +
-                        std::to_string(uint32_t(w1.t->type)) + "_" + std::to_string(uint32_t(w2.t->type)) +
-                        (rows <= 8 ? "_bf_r8" : "_bf_r16");
-  enc.dispatch(k, {w0.m2d.buf, y0, w1.m2d.buf, y1, w2.m2d.buf, y2, xBf}, size(tgs), size(256), &a, sizeof a);
+  a.xStride = first->w.K;
+  uint32_t tgs = 0;
+  std::string k = outs.size() == 2 ? "dense_m2d_pair" : "dense_m2d_triple";
+  std::vector<BufView> bufs;
+  bufs.reserve(outs.size() * 2 + 1);
+  size_t idx = 0;
+  for (const DenseOutput &o : outs) {
+    a.N[idx] = o.w.N;
+    a.yStride[idx] = o.w.N;
+    a.round[idx] = 1;
+    a.p1Off[idx] = o.w.m2d.p1Off;
+    a.metaOff[idx] = o.w.m2d.metaOff;
+    tgs += o.w.N / 32;
+    k += "_" + std::to_string(uint32_t(o.w.t->type));
+    bufs.push_back(o.w.m2d.buf);
+    bufs.push_back(o.y);
+    ++idx;
+  }
+  k += rows <= 8 ? "_bf_r8" : "_bf_r16";
+  bufs.push_back(xBf);
+  if (outs.size() == 2)
+    enc.dispatch(k, {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4]}, size(tgs), size(256), &a, sizeof a);
+  else
+    enc.dispatch(k, {bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6]}, size(tgs), size(256), &a,
+                 sizeof a);
 }
 } // namespace
 
@@ -176,7 +155,7 @@ void Engine::flushPending() {
       const BufView convOut{st.conv.buffer, st.conv.offset + uint64_t(parity_) * kConvHalfBytes, nullptr};
       enc.dispatch(t.fold > 8 ? "gdn_fused_r16" : "gdn_fused_r8",
                    {st.S, convIn, convOut, st.tape[parity_ ^ 1], st.tape[parity_], s.P, s.BA, w.ssmConv, w.ssmA,
-                    w.ssmDtBias, w.ssmNorm, s.hOut, s.hOutBf16},
+                    w.ssmDtBias, w.ssmNorm, s.hOutBf16},
                    size(32), size(256), &t, sizeof t);
     }
   }
@@ -364,7 +343,7 @@ void Engine::blocks(Encoder &enc, uint32_t L, uint32_t rows) {
   mix(enc, w.mixerHyper, rows, L >= 2, s.w1, s.w0);
   if (L >= 20 && L <= 36 && L % 4 == 0) {
     const uint32_t slot = (L - 20) / 4;
-    enc.dispatchThreads("capture_rows", {s.x, s.captures}, size(2048, rows), size(256), &slot, sizeof slot);
+    enc.dispatchThreads("capture_rows", {s.xBf16, s.captures}, size(2048, rows), size(256), &slot, sizeof slot);
   }
   if (w.attention)
     attention(enc, L, rows);
@@ -375,7 +354,7 @@ void Engine::blocks(Encoder &enc, uint32_t L, uint32_t rows) {
   if (L == 0) enc.dispatchThreads("hc_combine", {s.streams, s.branch, s.w1}, size(2048, rows), size(256));
 }
 
-// Mix into s.x and s.xBf16; with combine, s.branch * wPrev is added into the streams first.
+// Mix into s.xBf16; with combine, s.branch * wPrev is added into the streams first.
 void Engine::mix(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combine, BufView wPrev, BufView wNew) {
   const HcNormArgs a{combine, h.inject.buffer != nil};
   const char *hcKern = (h.inject.buffer && h.down.t->type == GgmlType::Q8_0) ? "hc_norm_q8_1bwl" : "hc_norm_f32_1bwl";
@@ -407,7 +386,7 @@ void Engine::mix(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combin
   ua.metaOff = h.up.m2d.metaOff;
   const std::string uk =
       "dense_m2d_hc_up_mix_" + std::to_string(uint32_t(h.up.t->type)) + (rows <= 8 ? "_r8" : "_r16");
-  enc.dispatch(uk, {h.up.m2d.buf, s.lowBf16, s.n, s.x, s.xBf16}, size(64), size(256), &ua, sizeof ua);
+  enc.dispatch(uk, {h.up.m2d.buf, s.lowBf16, s.n, s.xBf16}, size(64), size(256), &ua, sizeof ua);
 }
 
 void Engine::gdn(Encoder &enc, uint32_t L, uint32_t rows) {
@@ -416,20 +395,19 @@ void Engine::gdn(Encoder &enc, uint32_t L, uint32_t rows) {
   const BufView tape = st.tape[parity_], prev = st.tape[parity_ ^ 1];
   if (w.betaAlpha.t->type == GgmlType::Q8_0 &&
       (w.qkvGate.t->type == GgmlType::Q5_K || w.qkvGate.t->type == GgmlType::IQ4_XS)) {
-    denseM2dPair(enc, w.qkvGate, s.P, w.betaAlpha, s.BA, s.xBf16, rows);
+    denseM2dMulti(enc, {{w.qkvGate, s.P}, {w.betaAlpha, s.BA}}, s.xBf16, rows);
   } else {
-    denseMatmul(*this, enc, w.qkvGate, s.x, s.P, rows, 2048, 12288, true);
-    denseMatmul(*this, enc, w.betaAlpha, s.x, s.BA, rows, 2048, 64, true);
+    denseMatmul(*this, enc, w.qkvGate, s.xBf16, true, s.P, rows, 2048, 12288, true);
+    denseMatmul(*this, enc, w.betaAlpha, s.xBf16, true, s.BA, rows, 2048, 64, true);
   }
   constexpr uint64_t kConvHalfBytes = 3ull * 8192 * 2;
   const BufView convIn{st.conv.buffer, st.conv.offset + uint64_t(parity_ ^ 1) * kConvHalfBytes, nullptr};
   const BufView convOut{st.conv.buffer, st.conv.offset + uint64_t(parity_) * kConvHalfBytes, nullptr};
   const bool wide = rows > 8 || step_.fold > 8;
   enc.dispatch(wide ? "gdn_fused_r16" : "gdn_fused_r8",
-               {st.S, convIn, convOut, prev, tape, s.P, s.BA, w.ssmConv, w.ssmA, w.ssmDtBias, w.ssmNorm, s.hOut,
-                s.hOutBf16},
+               {st.S, convIn, convOut, prev, tape, s.P, s.BA, w.ssmConv, w.ssmA, w.ssmDtBias, w.ssmNorm, s.hOutBf16},
                size(32), size(256), &step_, sizeof step_);
-  denseMatmul(*this, enc, w.ssmOut, s.hOut, s.branch, rows, 4096, 2048, true);
+  denseMatmul(*this, enc, w.ssmOut, s.hOutBf16, true, s.branch, rows, 4096, 2048, true);
 }
 
 void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
@@ -438,15 +416,18 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
   if (moved_)
     enc.dispatchThreads("attn_commit", {st.kCodes, st.kScales, st.vCodes, st.vScales}, size(512), size(256), &step_,
                         sizeof step_);
-  const uint32_t qt = uint32_t(w.q.t->type), kt = uint32_t(w.k.t->type), vt = uint32_t(w.v.t->type);
-  const bool qkvCombo = (qt == 13 && kt == 14 && vt == 8) || (qt == 23 && kt == 14 && vt == 8) ||
-                        (qt == 23 && kt == 13 && vt == 14) || (qt == 23 && kt == 14 && vt == 14);
+  const GgmlType qt = w.q.t->type, kt = w.k.t->type, vt = w.v.t->type;
+  const bool qkvCombo =
+      (qt == GgmlType::Q5_K && kt == GgmlType::Q6_K && vt == GgmlType::Q8_0) ||
+      (qt == GgmlType::IQ4_XS && kt == GgmlType::Q6_K && vt == GgmlType::Q8_0) ||
+      (qt == GgmlType::IQ4_XS && kt == GgmlType::Q5_K && vt == GgmlType::Q6_K) ||
+      (qt == GgmlType::IQ4_XS && kt == GgmlType::Q6_K && vt == GgmlType::Q6_K);
   if (qkvCombo) {
-    denseM2dTriple(enc, w.q, s.Q, w.k, s.K, w.v, s.V, s.xBf16, rows);
+    denseM2dMulti(enc, {{w.q, s.Q}, {w.k, s.K}, {w.v, s.V}}, s.xBf16, rows);
   } else {
-    denseMatmul(*this, enc, w.q, s.x, s.Q, rows, 2048, 8192, true);
-    denseMatmul(*this, enc, w.k, s.x, s.K, rows, 2048, 512, true);
-    denseMatmul(*this, enc, w.v, s.x, s.V, rows, 2048, 512, true);
+    denseMatmul(*this, enc, w.q, s.xBf16, true, s.Q, rows, 2048, 8192, true);
+    denseMatmul(*this, enc, w.k, s.xBf16, true, s.K, rows, 2048, 512, true);
+    denseMatmul(*this, enc, w.v, s.xBf16, true, s.V, rows, 2048, 512, true);
   }
   enc.dispatch("attn_prepare",
                {s.Q, s.K, s.V, w.qNorm, w.kNorm, invFreq, s.qOut, st.kCodes, st.kScales, st.vCodes, st.vScales},
@@ -477,13 +458,12 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
     const uint32_t splits = (step_.position + maxDepth) / kAttnSplit + 1;
     if (splits == 1) {
       enc.dispatch("attn_decode_gqa8_direct",
-                   {s.qOut, st.kCodes, st.kScales, st.vCodes, st.vScales, s.Q, s.gOut, s.gOutBf16},
+                   {s.qOut, st.kCodes, st.kScales, st.vCodes, st.vScales, s.Q, s.gOutBf16},
                    MTLSizeMake(rows, 2, 1), size(256), &step_, sizeof step_);
     } else {
       enc.dispatch("attn_decode_gqa8", {s.qOut, st.kCodes, st.kScales, st.vCodes, st.vScales, s.attnPart},
                    MTLSizeMake(rows, 2, splits), size(256), &step_, sizeof step_);
-      enc.dispatch("attn_combine_f4", {s.attnPart, s.Q, s.gOut, s.gOutBf16}, size(rows, 16), size(32), &step_,
-                   sizeof step_);
+      enc.dispatch("attn_combine_f4", {s.attnPart, s.Q, s.gOutBf16}, size(rows, 16), size(32), &step_, sizeof step_);
     }
   } else {
     // 4-way K-split full N=32 matmul2d using s.attnPart as temp scratch, reduced in qsa_prep_commit_s4.
@@ -512,10 +492,10 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
     enc.dispatch("attn_decode_qsa_m2d_b16",
                  {s.qOut, st.kCodes, st.kScales, st.vCodes, st.vScales, s.qsaList, s.qsaCounts, s.attnPart},
                  MTLSizeMake(rows, 2, qsaSplits), size(256), &sa, sizeof sa);
-    enc.dispatch("attn_combine_qsa_f4", {s.attnPart, s.Q, s.qsaCounts, s.gOut, s.gOutBf16}, size(rows, 16), size(32),
+    enc.dispatch("attn_combine_qsa_f4", {s.attnPart, s.Q, s.qsaCounts, s.gOutBf16}, size(rows, 16), size(32),
                  &sa.qa, sizeof sa.qa);
   }
-  denseMatmul(*this, enc, w.o, s.gOut, s.branch, rows, 4096, 2048, true);
+  denseMatmul(*this, enc, w.o, s.gOutBf16, true, s.branch, rows, 4096, 2048, true);
 }
 
 // Slots row*9 + r: ranks 0..7 are routed experts, slot 8 the shared expert.
@@ -540,8 +520,8 @@ void Engine::pleHash(Encoder &enc, uint32_t rows) {
 void Engine::pleFromIdx(Encoder &enc, uint32_t rows) {
   const LayerWeights &w = layers[1];
   enc.dispatchThreads("ple_gather", {pleTable.view, s.pleIdx, s.pleRows}, size(64, rows), size(64));
-  denseMatmul(*this, enc, w.pleKey, s.pleRows, s.pleK, rows, 2048, 8192, true);
-  denseMatmul(*this, enc, w.pleValue, s.pleRows, s.pleV, rows, 2048, 2048, true);
+  denseMatmul(*this, enc, w.pleKey, s.pleRows, false, s.pleK, rows, 2048, 8192, true);
+  denseMatmul(*this, enc, w.pleValue, s.pleRows, false, s.pleV, rows, 2048, 2048, true);
   enc.dispatch("ple_gate",
                {s.streams, s.pleK, s.pleV, w.pleKeyNorm, w.pleQueryNorm, w.pleConvNorm, s.pleCin, s.pleGated},
                size(rows), size(256));
@@ -552,7 +532,7 @@ void Engine::pleFromIdx(Encoder &enc, uint32_t rows) {
 void Engine::head(Encoder &enc, uint32_t rows) {
   const uint32_t vocab = kVocab;
   mix(enc, finalHyper, rows, true, s.w1, s.w0);
-  denseMatmul(*this, enc, output, s.x, s.logits, rows, 2048, kVocab, false);
+  denseMatmul(*this, enc, output, s.xBf16, true, s.logits, rows, 2048, kVocab, false);
   enc.dispatch("argmax_rows_v4", {s.logits, s.argmax}, size(rows), size(1024), &vocab, sizeof vocab);
 }
 

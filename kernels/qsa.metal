@@ -707,11 +707,11 @@ kernel void qsa_select_compact(device const float *scores [[buffer(0)]], device 
   if (tid == 0) counts[r] = min(outOff, uint(kQsaMaxSelected));
 }
 
-// Merges attn_decode_qsa_m2d_b16 splits in split order and writes gated gOut + gOutBf.
+// Merges attn_decode_qsa_m2d_b16 splits in split order and writes gated gOutBf.
 // Grid: (rows, 16), Threadgroup: 32.
 kernel void attn_combine_qsa_f4(device const float *part [[buffer(0)]], device const float *Q [[buffer(1)]],
-                                device const uint *qsaCounts [[buffer(2)]], device float *gOut [[buffer(3)]],
-                                device bfloat *gOutBf [[buffer(4)]], constant QsaArgs &qa [[buffer(5)]],
+                                device const uint *qsaCounts [[buffer(2)]], device bfloat *gOutBf [[buffer(3)]],
+                                constant QsaArgs &qa [[buffer(4)]],
                                 uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   const uint r = tg.x, qh = tg.y;
   const uint splits = (qsaCounts[r] + qa.blocksPerSplit - 1) / qa.blocksPerSplit;
@@ -737,10 +737,7 @@ kernel void attn_combine_qsa_f4(device const float *part [[buffer(0)]], device c
                              bfloat(att0.z * qsa_sigm(gate0.z)), bfloat(att0.w * qsa_sigm(gate0.w)));
   const bfloat4 b1 = bfloat4(bfloat(att1.x * qsa_sigm(gate1.x)), bfloat(att1.y * qsa_sigm(gate1.y)),
                              bfloat(att1.z * qsa_sigm(gate1.z)), bfloat(att1.w * qsa_sigm(gate1.w)));
-  device float4 *out4 = reinterpret_cast<device float4 *>(gOut + ulong(r) * 4096 + qh * 256);
   device bfloat4 *outBf4 = reinterpret_cast<device bfloat4 *>(gOutBf + ulong(r) * 4096 + qh * 256);
-  out4[lane * 2] = float4(b0);
-  out4[lane * 2 + 1] = float4(b1);
   outBf4[lane * 2] = b0;
   outBf4[lane * 2 + 1] = b1;
 }

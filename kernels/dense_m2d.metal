@@ -468,8 +468,8 @@ kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device co
 // Grid: (2048 / 32 = 64, 1, 1), Group: (256, 1, 1). Each simdgroup handles 1 group (g = sg) of K=256.
 template <uint TYPE, bool ROW8>
 kernel void dense_m2d_hc_up_mix(device const uchar *W [[buffer(0)]], device const bfloat *lowBf [[buffer(1)]],
-                                device const bfloat *N_in [[buffer(2)]], device float *Y [[buffer(3)]],
-                                device bfloat *Ybf [[buffer(4)]], constant DenseM2dArgs &a [[buffer(5)]],
+                                device const bfloat *N_in [[buffer(2)]], device bfloat *Ybf [[buffer(3)]],
+                                constant DenseM2dArgs &a [[buffer(4)]],
                                 uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float parts[m2d::kSimds][ROW8 ? 8 : 16][m2d::kCols];
@@ -550,9 +550,7 @@ kernel void dense_m2d_hc_up_mix(device const uchar *W [[buffer(0)]], device cons
     const uint col = idx & 31;
     if (row >= a.rows) continue;
     const bfloat bv = bfloat(mixSum[o] * 0.25f);
-    const ulong dst = ulong(row) * 2048 + outCol0 + col;
-    Y[dst] = float(bv);
-    Ybf[dst] = bv;
+    Ybf[ulong(row) * 2048 + outCol0 + col] = bv;
   }
 }
 
@@ -561,7 +559,7 @@ kernel void dense_m2d_hc_up_mix(device const uchar *W [[buffer(0)]], device cons
       device const uchar *, device const bfloat *, device bfloat *,                                           \
       device coherent(device) float *, device atomic_uint *, constant DenseM2dArgs &, uint2, uint, uint);     \
   template [[host_name("dense_m2d_hc_up_mix_" #T "_" RSUF)]] kernel void dense_m2d_hc_up_mix<T, R8>(          \
-      device const uchar *, device const bfloat *, device const bfloat *, device float *, device bfloat *,    \
+      device const uchar *, device const bfloat *, device const bfloat *, device bfloat *,                    \
       constant DenseM2dArgs &, uint, uint, uint);
 #define INST_M2D_HC(T) INST_M2D_HC_(T, true, "r8") INST_M2D_HC_(T, false, "r16")
 

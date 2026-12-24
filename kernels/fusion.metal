@@ -177,11 +177,11 @@ kernel void hc_norm_q8_1bwl(device float *streams [[buffer(0)]], device const fl
 // into 4.1 KB TG memory once and reuse across all 8 query heads (8x less KV traffic).
 // Split s takes the row's tokens (the committed ones, then the row's path) from s * kAttnSplit on, and
 // writes its running max, sum and unnormalized outputs to part; a split past the last token writes nothing.
-// When Direct==true (splits==1), fuses sigmoid(gate) and writes gOut + gOutBf16 directly.
+// When Direct==true (splits==1), fuses sigmoid(gate) and writes gOutBf directly.
 template <bool Direct>
 inline void attn_decode_gqa8_impl(device const float *qIn, device const char *kCodes, device const float *kScales,
                                   device const char *vCodes, device const float *vScales, device float *part,
-                                  device const float *Q, device float *gOut, device bfloat *gOutBf,
+                                  device const float *Q, device bfloat *gOutBf,
                                   constant StepTree &step, threadgroup char4 *kTile, threadgroup char4 *vTile,
                                   threadgroup float *kSc, threadgroup float *vSc, uint3 tg, uint sg, uint lane) {
   const uint r = tg.x, kh = tg.y, qh = kh * 8 + sg, first = tg.z * kAttnSplit;
@@ -255,10 +255,7 @@ inline void attn_decode_gqa8_impl(device const float *qIn, device const char *kC
                                bfloat(att0.z * f_sigm(gate0.z)), bfloat(att0.w * f_sigm(gate0.w)));
     const bfloat4 b1 = bfloat4(bfloat(att1.x * f_sigm(gate1.x)), bfloat(att1.y * f_sigm(gate1.y)),
                                bfloat(att1.z * f_sigm(gate1.z)), bfloat(att1.w * f_sigm(gate1.w)));
-    device float4 *out4 = (device float4 *)(gOut + ulong(r) * 4096 + qh * 256);
     device bfloat4 *outBf4 = (device bfloat4 *)(gOutBf + ulong(r) * 4096 + qh * 256);
-    out4[lane * 2] = float4(b0);
-    out4[lane * 2 + 1] = float4(b1);
     outBf4[lane * 2] = b0;
     outBf4[lane * 2 + 1] = b1;
   } else {
@@ -279,15 +276,14 @@ kernel void attn_decode_gqa8(device const float *qIn [[buffer(0)]], device const
   threadgroup char4 vTile[8 * 64];
   threadgroup float kSc[8];
   threadgroup float vSc[8];
-  attn_decode_gqa8_impl<false>(qIn, kCodes, kScales, vCodes, vScales, part, nullptr, nullptr, nullptr, step,
+  attn_decode_gqa8_impl<false>(qIn, kCodes, kScales, vCodes, vScales, part, nullptr, nullptr, step,
                                kTile, vTile, kSc, vSc, tg, sg, lane);
 }
 
 kernel void attn_decode_gqa8_direct(device const float *qIn [[buffer(0)]], device const char *kCodes [[buffer(1)]],
                                     device const float *kScales [[buffer(2)]], device const char *vCodes [[buffer(3)]],
                                     device const float *vScales [[buffer(4)]], device const float *Q [[buffer(5)]],
-                                    device float *gOut [[buffer(6)]], device bfloat *gOutBf [[buffer(7)]],
-                                    constant StepTree &step [[buffer(8)]],
+                                    device bfloat *gOutBf [[buffer(6)]], constant StepTree &step [[buffer(7)]],
                                     uint3 tg [[threadgroup_position_in_grid]],
                                     uint sg [[simdgroup_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]]) {
@@ -295,16 +291,15 @@ kernel void attn_decode_gqa8_direct(device const float *qIn [[buffer(0)]], devic
   threadgroup char4 vTile[8 * 64];
   threadgroup float kSc[8];
   threadgroup float vSc[8];
-  attn_decode_gqa8_impl<true>(qIn, kCodes, kScales, vCodes, vScales, nullptr, Q, gOut, gOutBf, step,
+  attn_decode_gqa8_impl<true>(qIn, kCodes, kScales, vCodes, vScales, nullptr, Q, gOutBf, step,
                               kTile, vTile, kSc, vSc, tg, sg, lane);
 }
 
-// Merges a row's splits in order and writes bf16(bf16(O / l) * sigmoid(gate)) to gOut (F32) and gOutBf
-// (BF16). Grid: (rows, 16), Group: 32.
+// Merges a row's splits in order and writes bf16(bf16(O / l) * sigmoid(gate)) to gOutBf (BF16).
+// Grid: (rows, 16), Group: 32.
 kernel void attn_combine_f4(device const float *part [[buffer(0)]], device const float *Q [[buffer(1)]],
-                            device float *gOut [[buffer(2)]], device bfloat *gOutBf [[buffer(3)]],
-                            constant StepTree &step [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
-                            uint lane [[thread_index_in_simdgroup]]) {
+                            device bfloat *gOutBf [[buffer(2)]], constant StepTree &step [[buffer(3)]],
+                            uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   const uint r = tg.x, qh = tg.y;
   const uint splits = (step.position + step.depth[r]) / kAttnSplit + 1;
   device const float *in = part + (ulong(r) * 16 + qh) * kAttnSplits * kAttnPart;
@@ -329,10 +324,7 @@ kernel void attn_combine_f4(device const float *part [[buffer(0)]], device const
                              bfloat(att0.z * f_sigm(gate0.z)), bfloat(att0.w * f_sigm(gate0.w)));
   const bfloat4 b1 = bfloat4(bfloat(att1.x * f_sigm(gate1.x)), bfloat(att1.y * f_sigm(gate1.y)),
                              bfloat(att1.z * f_sigm(gate1.z)), bfloat(att1.w * f_sigm(gate1.w)));
-  device float4 *out4 = (device float4 *)(gOut + ulong(r) * 4096 + qh * 256);
   device bfloat4 *outBf4 = (device bfloat4 *)(gOutBf + ulong(r) * 4096 + qh * 256);
-  out4[lane * 2] = float4(b0);
-  out4[lane * 2 + 1] = float4(b1);
   outBf4[lane * 2] = b0;
   outBf4[lane * 2 + 1] = b1;
 }

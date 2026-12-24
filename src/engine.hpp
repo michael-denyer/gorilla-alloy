@@ -77,10 +77,10 @@ struct LayerState {
 // Step scratch for up to kMaxRows rows.
 struct Scratch {
   BufView tokens, before;
-  BufView streams, n, w0, w1, hcWPart, hcDone, lowBf16, x, xBf16, branch;
+  BufView streams, n, w0, w1, hcWPart, hcDone, lowBf16, xBf16, branch;
   BufView m2dPartials, m2dCounters; // single-pass K-split scratch for dense_m2d
-  BufView P, BA, hOut, hOutBf16;              // GDN
-  BufView Q, K, V, qOut, gOut, gOutBf16;      // attention
+  BufView P, BA, hOutBf16;          // GDN
+  BufView Q, K, V, qOut, gOutBf16;  // attention
   BufView attnPart;                 // [kMaxRows][16][kAttnMaxSplits][kAttnPart]: attn_decode_gqa8's splits
   // QSA indexer scratch (attention layers, shared across layers).
   BufView qsaQBf;                   // bfloat[kMaxRows][4][128]
