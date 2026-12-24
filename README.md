@@ -281,7 +281,7 @@ The variables in the table also work under their older names: `Q4E_MAX_CONTEXT`,
 
 ## How correctness is verified
 
-The original GGUF weights (Ora 3.5 bpw) are never re-quantized on disk and are decoded losslessly. Metal 4 `matmul2d` kernels round decoded weights to `half` (FP16) in the right-hand cooperative tensor before multiplying against `bfloat` activations with `float` accumulation (matching Splash and llama.cpp's Metal backend). The MoE router (`ffn_gate_inp`) and QSA indexer projections are converted exactly from `BF16` to `FP32`, and the GDN recurrent state `S` stays `fp32`.
+The original GGUF weights (Ora 3.5 bpw) are never re-quantized on disk and are decoded losslessly. Metal 4 `matmul2d` kernels round decoded weights to `half` (FP16) in the right-hand cooperative tensor before multiplying against `bfloat` activations with `float` accumulation (matching Splash and llama.cpp's Metal backend); decode's routed IQ kernels round the block scale to `half` first before scaling grid bytes, while prefill keeps `float` decode. The MoE router (`ffn_gate_inp`) and QSA indexer projections are converted exactly from `BF16` to `FP32`, and the GDN recurrent state `S` stays `fp32`.
 
 Every optimization is gated against automated tests:
 

@@ -46,10 +46,11 @@ inline ushort2 m2d_lane_quad(ushort lane) {
 inline uint m2d_signs7(uint idx) { return idx | ((popcount(idx) & 1u) << 7); }
 
 inline void m2d_signed_entry(uint2 grid, uint signs, float s, thread half4 &lo, thread half4 &hi) {
-  lo = half4(float4(as_type<uchar4>(grid.x)) * s);
-  hi = half4(float4(as_type<uchar4>(grid.y)) * s);
-  lo = select(lo, -lo, bool4(signs & 1u, signs & 2u, signs & 4u, signs & 8u));
-  hi = select(hi, -hi, bool4(signs & 16u, signs & 32u, signs & 64u, signs & 128u));
+  const half sh = half(s);
+  const half4 g0 = half4(as_type<uchar4>(grid.x));
+  const half4 g1 = half4(as_type<uchar4>(grid.y));
+  lo = select(g0, -g0, bool4(signs & 1u, signs & 2u, signs & 4u, signs & 8u)) * sh;
+  hi = select(g1, -g1, bool4(signs & 16u, signs & 32u, signs & 64u, signs & 128u)) * sh;
 }
 
 inline uint m2d_spread1(uint b) { return (b & 0x55u) | ((b & 0xAAu) << 15); }
