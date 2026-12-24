@@ -179,7 +179,7 @@ void probeDenseM2d(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelProb
     a.splits = 1;
     a.p1Off = m.m2d.p1Off;
     a.metaOff = m.m2d.metaOff;
-    enc.dispatch(p.kernel, {m.m2d.buf, bf ? xBf : xF32, xF32, p.out, unused, unused}, MTLSizeMake(N / 32, 1, 1),
+    enc.dispatch(p.kernel, {m.m2d.buf, bf ? xBf : xF32, p.out, unused, unused}, MTLSizeMake(N / 32, 1, 1),
                  MTLSizeMake(256, 1, 1), &a, sizeof a);
     probes.push_back(std::move(p));
   }

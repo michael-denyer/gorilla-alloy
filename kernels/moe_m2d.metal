@@ -900,3 +900,49 @@ INST_M2D_CHAIN_H(GGML_IQ3_XXS, GGML_IQ3_S,   GGML_IQ3_S,   GGML_Q5_K, GGML_Q5_K,
 INST_M2D_CHAIN_H(GGML_IQ2_S,   GGML_IQ3_XXS, GGML_IQ3_S,   GGML_Q5_K, GGML_Q5_K,   GGML_Q6_K) // L30..32,34
 INST_M2D_CHAIN_H(GGML_IQ2_S,   GGML_IQ3_XXS, GGML_IQ3_S,   GGML_Q5_K, GGML_Q5_K,   GGML_Q5_K) // L33
 INST_M2D_CHAIN_H(GGML_IQ3_XXS, GGML_IQ2_S,   GGML_IQ3_XXS, GGML_Q5_K, GGML_Q5_K,   GGML_Q6_K) // L35..39
+
+// Direct decoder probe for tools/moe_decode_test.mm: decodes (row, g, l) using the exact
+// MoeFmtTraits<TYPE> path used by moe_m2d_chained, writing 8 floats to out.
+// Grid: (K / 256, N, 1), Group: (32, 1, 1) where tid = jg * 4 + l.
+template <uint TYPE>
+kernel void moe_m2d_decode_probe(device const uchar *p0 [[buffer(0)]], device const uchar *p1 [[buffer(1)]],
+                                 device const uchar *meta [[buffer(2)]], device float *out [[buffer(3)]],
+                                 constant uint4 &dims [[buffer(4)]], // x=N, y=K, z=expert, w=0
+                                 uint2 tg [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+  using F = MoeFmtTraits<TYPE>;
+  const uint N = dims.x, K = dims.y, expert = dims.z;
+  const uint u = tg.x, row = tg.y;
+  const uint jg = tid >> 2;
+  const ushort l = ushort(tid & 3u);
+  const uint G = K >> 5, U = K >> 8;
+  const uint tilesPerExp = N >> 6;
+  const ulong tileIdx = ulong(expert) * tilesPerExp + (row >> 6);
+  const uint rowInTile = row & 63u;
+  const uint g = u * 8u + jg;
+  const typename F::SuperMeta sm = F::loadMeta(meta + (tileIdx * U * kM2dTileRows + rowInTile + u * kM2dTileRows) * F::MB);
+  half4 lo, hi;
+  F::decodeEntry(p0 + (tileIdx * G * kM2dTileRows + g * kM2dTileRows + rowInTile) * F::P0,
+                 p1 + (tileIdx * G * kM2dTileRows + g * kM2dTileRows + rowInTile) * F::P1,
+                 sm, jg, l, lo, hi);
+  device float *dst = out + ulong(row) * K + ulong(g) * 32u + ulong(l) * 8u;
+  dst[0] = float(lo.x);
+  dst[1] = float(lo.y);
+  dst[2] = float(lo.z);
+  dst[3] = float(lo.w);
+  dst[4] = float(hi.x);
+  dst[5] = float(hi.y);
+  dst[6] = float(hi.z);
+  dst[7] = float(hi.w);
+}
+
+#define INST_M2D_DEC_PROBE_(T)                                                                    \
+  template [[host_name("moe_m2d_decode_probe_" #T)]] kernel void moe_m2d_decode_probe<T>(         \
+      device const uchar *, device const uchar *, device const uchar *, device float *,           \
+      constant uint4 &, uint2, uint);
+#define INST_M2D_DEC_PROBE(T) INST_M2D_DEC_PROBE_(T)
+
+INST_M2D_DEC_PROBE(GGML_IQ2_XS)
+INST_M2D_DEC_PROBE(GGML_IQ2_S)
+INST_M2D_DEC_PROBE(GGML_IQ3_XXS)
+INST_M2D_DEC_PROBE(GGML_IQ3_S)
