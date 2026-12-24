@@ -1,5 +1,6 @@
 #pragma once
 
+#include "adaptive_cost.hpp"
 #include "draft.hpp"
 #include "generation_stats.hpp"
 #include "lookup.hpp"
@@ -31,17 +32,30 @@ struct TreePolicy {
   uint32_t lookupRows = Engine::kMaxRows - 1;
   // Adaptive VerifyBudget-style row selection (off by default until proven a
   // clear clock-normalized win). Prices each verify row T in units of draft time:
-  //   cost(T) = draftOverheadRatio + baseCostRatio + rowCostRatio * T + expertCostScale * E(T)
+  //   cost(T) = draftOverheadRatio + baseCostRatio + rowCostRatio * T
+  //           + expertCostScale * E(T) + (T > 8 ? r16CostRatio : 0)
   // where E(T) models expected distinct routed experts per layer.
+  // Fit to 12 T values in 1..16, scaled to a 16.66 ms T=8 step and a 1.48 ms draft;
+  // RMS 0.137 drafts (linear refit: 0.244). baseCostRatio is set from quieter in-place
+  // decoding (median verifyGpu/draft ~11.99 at T=8 minus expertCostScale * E(8)).
   bool adaptive = false;
   uint32_t minRows = 2;             // minimum draft rows when adaptive (T >= minRows + 1)
-  float baseCostRatio = 9.315f;     // fixed verify cost / draft time (from v/d curve)
-  float rowCostRatio = 0.535f;      // linear per-row verify cost / draft time
+  float baseCostRatio = 7.08f;      // fixed verify cost / draft time
+  float rowCostRatio = 0.0f;        // optional linear per-row verify cost / draft time (adds to expertCostScale)
   float draftOverheadRatio = 1.17f; // draft + tree + host overhead / draft time
-  float expertCostScale = 0.0f;     // optional distinct-expert byte cost / draft time per expert/layer
-  // When true, logs chosen verify row counts per cycle into GenerationStats.
-  bool onlineCost = true;           // blend online measured verifyGpu/draft ratio into baseCostRatio
+  float expertCostScale = 0.1585f;  // marginal cost per distinct expert / draft time, including per-row compute
+  // Extra step cost / draft time when T > 8 enters _r16 kernels (note: GDN also uses
+  // _r16 when the previous step accepted > 8 rows, src/forward.mm:405).
+  float r16CostRatio = 0.529f;
+  // When true, each reply starts at baseCostRatio and moves it 15% per cycle toward
+  // measured verifyGpu/draft minus the row, expert, and r16 terms.
+  bool onlineCost = true;
 };
+
+inline AdaptiveCostParams adaptiveCostParams(const TreePolicy &policy) {
+  return {policy.adaptive,           policy.minRows,         policy.baseCostRatio, policy.rowCostRatio,
+          policy.draftOverheadRatio, policy.expertCostScale, policy.r16CostRatio};
+}
 
 // The verify rows of one cycle: row 0 the anchor, every other row's parent before it.
 struct VerifyTree {
@@ -51,10 +65,6 @@ struct VerifyTree {
   std::vector<double> estimates;   // expected marginal acceptance prob per row (row 0 = 1.0)
   uint32_t lookupRows = 0;         // count of rows added by the lookup chain
 };
-
-// Predicts expected distinct routed experts per layer for T verify rows (fit to
-// real step_profile measurements: E(1)=8.0, E(8)=31.3, E(11)=37.6, E(16)=43.0).
-double expectedExpertsPerLayer(uint32_t verifyRows);
 
 // Selects the prefix size T* in [minRows+1 .. tree.tokens.size()] maximizing
 // expected tokens/cycle divided by priced step cost.

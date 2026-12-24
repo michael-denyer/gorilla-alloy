@@ -19,6 +19,8 @@ CASES = [
     ("bench --adaptive-rows yes", HOME, "--adaptive-rows: not 0 or 1: yes"),
     ("bench --temperature 0.7x", HOME, "--temperature: not a valid number: 0.7x"),
     ("bench --row-cost nan", HOME, "--row-cost: not a valid number: nan"),
+    ("bench --r16-cost -1", HOME, "--r16-cost: must not be negative: -1"),
+    ("bench --min-rows 4294967295", HOME, "--min-rows must be at most 15"),
     ("bench --base-cost -1", HOME, "--base-cost: must not be negative: -1"),
     ("bench --speed 1", HOME, "unknown flag --speed"),
     ("bandwidth nan", HOME, "GiB: not a valid number: nan"),

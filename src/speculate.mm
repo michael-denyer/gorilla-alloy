@@ -58,37 +58,10 @@ LookupAgreement tokenAgreement(uint32_t token, uint32_t depth, const DraftModel:
 
 } // namespace
 
-double expectedExpertsPerLayer(uint32_t verifyRows) {
-  // Smooth coupon-collector fit: 256 * (1 - (1 - 8/256)^p), calibrated to
-  // E(1)=8.0, E(8)=31.3, E(11)=37.6, E(16)=43.0 with effective correlation exponent.
-  if (verifyRows <= 1) return 8.0;
-  constexpr double kAlpha = 0.652;
-  const double eff = std::pow(double(verifyRows), kAlpha);
-  return 256.0 * (1.0 - std::pow(1.0 - 8.0 / 256.0, eff));
-}
-
 uint32_t selectAdaptiveRows(const VerifyTree &tree, const TreePolicy &policy, double baseCostRatio,
                             double rowCostRatio) {
-  const uint32_t maxT = uint32_t(tree.tokens.size());
-  if (!policy.adaptive || maxT <= 2 || tree.estimates.size() != maxT) return maxT;
-  const uint32_t minT = std::min(maxT, std::max<uint32_t>(2u, policy.minRows + 1u));
-  double cumYield = 0.0;
-  for (uint32_t r = 0; r < minT - 1; ++r) cumYield += tree.estimates[r];
-  uint32_t bestT = minT;
-  double bestScore = -1.0;
-  for (uint32_t T = minT; T <= maxT; ++T) {
-    cumYield += tree.estimates[T - 1];
-    const double expCost = policy.expertCostScale > 0.0f
-                               ? double(policy.expertCostScale) * expectedExpertsPerLayer(T)
-                               : 0.0;
-    const double cost = double(policy.draftOverheadRatio) + baseCostRatio + rowCostRatio * double(T) + expCost;
-    const double score = cost > 0.0 ? (cumYield / cost) : 0.0;
-    if (score > bestScore) {
-      bestScore = score;
-      bestT = T;
-    }
-  }
-  return bestT;
+  if (!policy.adaptive || tree.estimates.size() != tree.tokens.size()) return uint32_t(tree.tokens.size());
+  return selectAdaptiveRows(tree.estimates, adaptiveCostParams(policy), baseCostRatio, rowCostRatio);
 }
 
 VerifyTree buildVerify(const DraftModel::Lattice &l, uint32_t anchor, const LookupMatch &match,
@@ -341,14 +314,9 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     }
   };
   auto observeStepCost = [&](uint32_t T, double verifyGpuSec, double draftSec) {
-    if (!policy.adaptive || !policy.onlineCost || !(draftSec > 1e-5) || !(verifyGpuSec > 1e-4)) return;
-    const double ratio = verifyGpuSec / draftSec;
-    if (ratio < 3.0 || ratio > 40.0) return;
-    const double expCost = policy.expertCostScale > 0.0f
-                               ? double(policy.expertCostScale) * expectedExpertsPerLayer(T)
-                               : 0.0;
-    const double sampleBase = ratio - adaptiveSlope * double(T) - expCost;
-    if (sampleBase > 2.0 && sampleBase < 30.0) adaptiveBase = 0.85 * adaptiveBase + 0.15 * sampleBase;
+    if (!policy.adaptive || !policy.onlineCost) return;
+    adaptiveBase =
+        updateAdaptiveBase(adaptiveBase, adaptiveCostParams(policy), T, verifyGpuSec, draftSec, adaptiveSlope);
   };
 
   // Each cycle verifies a tree of the draft's proposal in one step of the target and commits the

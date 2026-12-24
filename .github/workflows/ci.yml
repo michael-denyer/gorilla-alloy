@@ -91,6 +91,10 @@ jobs:
           build/lookup_test
           clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -Werror \
             -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o build/adaptive_cost_test tools/adaptive_cost_test.cpp src/adaptive_cost.cpp
+          build/adaptive_cost_test
+          clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -Werror \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
             -o build/parser_test tools/parser_test.cpp src/gguf.cpp src/safetensors.cpp src/tokenizer.cpp
           build/parser_test
           clang++ -std=c++20 -O1 -g -Wall -Wextra -Wno-unused-parameter -Werror \
@@ -152,11 +156,13 @@ jobs:
           make -j"$(sysctl -n hw.ncpu)" WERROR=-Werror all \
             build/ane_test build/cache_test build/dequant_prop_test build/dequant_test build/draft_check \
             build/fault_inject.dylib build/greedy_trace build/layer_check build/layout_test \
-            build/lookup_test build/matmul_bench \
+            build/lookup_test build/adaptive_cost_test build/matmul_bench \
             build/matmul_test build/parser_test build/pinned_check build/prefill_check \
             build/sample_check build/sampling_prop_test build/server_proto_test build/step_profile build/tok_test
       - name: Test prompt lookup
         run: build/lookup_test
+      - name: Test adaptive-row cost model
+        run: build/adaptive_cost_test
       - name: Test that malformed model files are refused
         run: build/parser_test
       - name: Test HTTP/JSON server protocol handling
