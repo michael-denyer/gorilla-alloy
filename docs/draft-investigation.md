@@ -153,7 +153,27 @@ Exported cleanly on M5 Pro in **142.2 s (1,407 tok/s)** across **152 documents /
 
 Token mix: `docs_prose` **95,252 (47.6%)**, `cpp_src` **89,022 (44.5%)**, `onpolicy_heldout_*` **12,587 (6.3%)**, `onpolicy_bench_*` **3,139 (1.6%)**.
 
-> **Important train/eval hygiene:** `onpolicy_bench_*` was included in this prototype export only to verify extraction and alignment on the benchmark distribution. Exclude `onpolicy_bench_*` rows (via `doc_meta.jsonl`) before running any real training evaluated on `tools/bench_prompts.json`, and expand on-policy prose/math/json/sql rollouts for full training runs.
+> **Important train/eval hygiene:** `onpolicy_bench_*` was included in this prototype export only to verify extraction and alignment on the benchmark distribution. Exclude `onpolicy_bench_*` rows (via `doc_meta.jsonl`) before running any real training evaluated on `tools/bench_prompts.json`. A clean uncontaminated **250K-token** dataset (`kd_clean_250k`: **48,686 fresh on-policy tokens** from `tools/harvest_rollouts.py`, 0 bench/held-out leaks, `all: top-1 73.7% / top-32 95.5%`, `on-policy: top-1 87.5% / top-32 97.5%`) was used for the prototype training ablations below.
+
+### Prototype MPS Training Ablations (500 Steps, M5 Pro)
+
+Using `tools/train_dflash2_kd.py` (FP32 master weights, BF16 autocast, `batch_anchors=8`, `max_ctx=512`, `qat_frac=0.30`):
+
+- **v1 (`adapted_500`, 3m 10s):** unfrozen codebooks, `lr=3e-5`, `sel_weight=0.50`, `ce_weight=0.25`. Loss dropped `4.88 → 4.23–4.46` (`sel 2.39 → 1.78–1.97`), and flipping on `AF4G64`/`AF4G32` QAT at step 375 caused a **`+0.24` total loss shock** (`4.46 → 4.70`).
+- **v2 (`adapted_v2_500`, 2m 27s):** `--freeze-codebooks`, `lr=1.5e-5`, `sel_weight=0.10`, `ce_weight=0.10`, `--onpolicy-weight 8.0`, `--prose-weight 2.5`, pre-quantized frozen head cache. Live scale logging caught **`l_std` shrinking 18% (`2.59 → 2.13`) while `e_std` held (`3.59 → 3.68`)**, over-weighting `edges` inside `buildVerify`.
+- **v2 rescaled (`adapted_v2_500_cal`, zero retraining):** scaling `norm.weight × 1.216` and `hidden_projection.weight × 0.802` restored base `(l_std, e_std)` ratio and immediately cured `raw_top1` pruning (`69 → 55`).
+
+| Deterministic `draft_headroom` (6 bench prompts) | Base DFlash2 | v1 (`adapted_500`) | v2 (unscaled) | v2 (rescaled) |
+| --- | ---: | ---: | ---: | ---: |
+| Live pooled `acc/cyc` | **3.486** | 3.388 (−0.098) | 3.454 (−0.032) | **3.477** (−0.009) |
+| `code` / `json` / `math` / `prose` `acc/cyc` | `4.28 / 4.17 / 4.96 / 1.58` | `4.17 / 4.22 / 4.88 / 1.43` | `4.21 / 4.22 / 5.13 / 1.50` | **`4.38 / 4.28` / `4.96 / 1.57`** |
+| `prose` `p0` top-1 / top-4 | `62.1 / 85.7%` | `61.9 / 85.9%` | `63.1 / 87.1%` | **`63.3 / 87.1%`** |
+| `out_top16_in_narrow` misses | 132 | 126 | **118** | **124** |
+| `TF oracle_top16` | 5.50 | 5.50 | **5.51** | **5.51** |
+| `raw_top1` pruned out of tree-7 | **53** | 70 (+17) | 69 (+16) | **55 (+2)** |
+| `sel_top1` pruned out of tree-7 | **59** | 89 (+30) | 78 (+19) | 74 (+15) |
+
+**Key lesson:** Only 500 steps (~4,000 anchors, 1.6% of `kd_clean_250k`) already improved candidate recall (`out_top16_in_narrow: 132 → 118–124`) and pushed `prose p0` above `blk.40` MTP (`62.1% → 63.3%`, top-4 `85.7% → 87.1%`), **and** demonstrated that logit/edge scale preservation is mandatory when dropping into `buildVerify`'s fixed `kPrior`. Scaling KD+QAT on a larger on-policy corpus (1–2M tokens, 1× H100) or testing the **1-layer gated RMS-rescaled vertical loop** (Rank 3) are the two clear paths to clearing the `+0.20 acc/cyc` Go gate.
 
 ### Training & Stop/Go Gate (Not Yet Run)
 

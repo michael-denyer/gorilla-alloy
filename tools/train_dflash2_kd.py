@@ -336,6 +336,7 @@ class DFlash2Draft(nn.Module):
         blk_pos: torch.Tensor,  # [B, 8]
         head_narrow: torch.Tensor,  # [NARROW, H]
         qat: bool,
+        head_narrow_q: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hc = rms_norm(q_linear(ctx_caps, self.fc, qat), self.hidden_norm)
         h = torch.cat([anchor_emb.unsqueeze(1), mask_emb.view(1, 1, H).expand(hc.shape[0], PROPOSALS, H)], dim=1)
@@ -343,7 +344,8 @@ class DFlash2Draft(nn.Module):
             ck, cv = layer.context_kv(hc, ctx_pos, self.inv_freq, qat)
             h = layer.forward_block(h, ck, cv, ctx_mask, blk_pos, self.inv_freq, qat)
         normed = rms_norm(h[:, 1:, :], self.norm)  # [B, 7, H]
-        logits = q_linear(normed, head_narrow, qat, group=32)  # [B, 7, NARROW]
+        hw = head_narrow_q if (qat and head_narrow_q is not None) else head_narrow
+        logits = F.linear(normed, hw.to(normed.dtype))  # [B, 7, NARROW]
         sel = q_linear(normed, self.sel_proj, qat)  # [B, 7, SEL]
         return logits, sel
 
@@ -532,6 +534,8 @@ def compute_loss(
         "kl": float(kl_loss.detach()),
         "ce": float(ce_loss.detach()),
         "sel": float(sel_loss.detach()),
+        "l_std": float(unary.detach().std()),
+        "e_std": float(edge.detach().std()),
     }
 
 
@@ -550,6 +554,8 @@ def main() -> None:
     ap.add_argument("--ce-weight", type=float, default=0.25)
     ap.add_argument("--sel-weight", type=float, default=0.50)
     ap.add_argument("--qat-frac", type=float, default=0.30, help="fraction of final steps using AF4 STE")
+    ap.add_argument("--freeze-codebooks", action="store_true", help="keep pred/succ codebooks frozen")
+    ap.add_argument("--freeze-selector", action="store_true", help="keep codebooks and selector projection frozen")
     ap.add_argument("--cap-noise", type=float, default=0.0, help="relative Gaussian noise on captures")
     ap.add_argument("--prose-weight", type=float, default=2.0)
     ap.add_argument("--onpolicy-weight", type=float, default=3.0)
@@ -570,8 +576,21 @@ def main() -> None:
 
     print(f"Loading base DFlash2 from {args.draft}...")
     model = DFlash2Draft(args.draft).to(device)
+    if args.freeze_codebooks or args.freeze_selector:
+        model.pred_cb.requires_grad_(False)
+        model.succ_cb.requires_grad_(False)
+        print("Frozen: candidate_selector.{predecessor,successor}_codebook")
+    if args.freeze_selector:
+        model.sel_proj.requires_grad_(False)
+        print("Frozen: candidate_selector.hidden_projection.weight")
     model.train()
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
+    # Pre-quantize frozen target narrow head once (saves ~0.2s/step during QAT).
+    head_narrow_q = None
+    if args.qat_frac > 0.0:
+        with torch.no_grad():
+            head_narrow_q = ste_af4_quant(head_narrow, 32)
     warmup = max(1, args.steps // 20)
 
     def lr_at(step: int) -> float:
@@ -583,7 +602,7 @@ def main() -> None:
     pos_weights = torch.ones(PROPOSALS, device=device)
     qat_start = int(args.steps * (1.0 - args.qat_frac))
     t0 = time.time()
-    running = {"loss": 0.0, "kl": 0.0, "ce": 0.0, "sel": 0.0}
+    running = {"loss": 0.0, "kl": 0.0, "ce": 0.0, "sel": 0.0, "l_std": 0.0, "e_std": 0.0}
 
     for step in range(args.steps):
         lr = lr_at(step)
@@ -608,12 +627,13 @@ def main() -> None:
                 batch["blk_pos"],
                 head_narrow,
                 qat,
+                head_narrow_q,
             )
         loss, stats = compute_loss(
             model, logits, sel, batch, args.kd_temp, args.ce_weight, args.sel_weight, pos_weights
         )
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         opt.step()
 
         for k in running:
@@ -624,7 +644,8 @@ def main() -> None:
             print(
                 f"step {step + 1:5d}/{args.steps} | qat={int(qat)} lr={lr:.2e} | "
                 f"loss={running['loss']/denom:.4f} kl={running['kl']/denom:.4f} "
-                f"ce={running['ce']/denom:.4f} sel={running['sel']/denom:.4f} | {dt:.1f}s",
+                f"ce={running['ce']/denom:.4f} sel={running['sel']/denom:.4f} "
+                f"l_std={running['l_std']/denom:.2f} e_std={running['e_std']/denom:.2f} | {dt:.1f}s",
                 flush=True,
             )
             running = {k: 0.0 for k in running}
