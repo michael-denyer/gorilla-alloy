@@ -46,10 +46,11 @@ inline ushort2 m2d_lane_quad(ushort lane) {
 inline uint m2d_signs7(uint idx) { return idx | ((popcount(idx) & 1u) << 7); }
 
 inline void m2d_signed_entry(uint2 grid, uint signs, float s, thread half4 &lo, thread half4 &hi) {
-  lo = half4(float4(as_type<uchar4>(grid.x)) * s);
-  hi = half4(float4(as_type<uchar4>(grid.y)) * s);
-  lo = select(lo, -lo, bool4(signs & 1u, signs & 2u, signs & 4u, signs & 8u));
-  hi = select(hi, -hi, bool4(signs & 16u, signs & 32u, signs & 64u, signs & 128u));
+  const half sh = half(s);
+  const half4 g0 = half4(as_type<uchar4>(grid.x));
+  const half4 g1 = half4(as_type<uchar4>(grid.y));
+  lo = select(g0, -g0, bool4(signs & 1u, signs & 2u, signs & 4u, signs & 8u)) * sh;
+  hi = select(g1, -g1, bool4(signs & 16u, signs & 32u, signs & 64u, signs & 128u)) * sh;
 }
 
 inline uint m2d_spread1(uint b) { return (b & 0x55u) | ((b & 0xAAu) << 15); }
@@ -70,7 +71,7 @@ template <> struct MoeFmtTraits<GGML_IQ2_XS> {
     const uint e = uint(*(device const ushort *)(p0 + 2u * l));
     const uint sc = (uint(*p1) >> (4u * (l >> 1))) & 0xFu;
     m2d_signed_entry(as_type<uint2>(kIQ2XSGrid[e & 511u]), m2d_signs7(e >> 9),
-                     m.d * float(1u + 2u * sc) * 0.125f, lo, hi);
+                     m.d * float((sc << 1) | 1u) * 0.125f, lo, hi);
   }
 };
 
@@ -87,7 +88,7 @@ template <> struct MoeFmtTraits<GGML_IQ2_S> {
     const uint sc = (q >> (8u + 4u * (l >> 1))) & 0xFu;
     const uint idx = (qs_sg & 0xFFu) | (((q >> (2u * l)) & 3u) << 8);
     m2d_signed_entry(as_type<uint2>(kIQ2SGrid[idx]), qs_sg >> 8,
-                     m.d * float(1u + 2u * sc) * 0.125f, lo, hi);
+                     m.d * float((sc << 1) | 1u) * 0.125f, lo, hi);
   }
 };
 
@@ -102,7 +103,7 @@ template <> struct MoeFmtTraits<GGML_IQ3_XXS> {
     const uint q = uint(*(device const ushort *)(p0 + 2u * l));
     const uint aux = *(device const uint *)p1;
     const uint sg = m2d_signs7((aux >> (7u * l)) & 127u);
-    const float s = m.d * float(1u + 2u * (aux >> 28)) * 0.25f;
+    const float s = m.d * float(((aux >> 28) << 1) | 1u) * 0.25f;
     m2d_signed_entry(uint2(kIQ3XXSGrid[q & 0xFFu], kIQ3XXSGrid[q >> 8]), sg, s, lo, hi);
   }
 };
@@ -123,7 +124,7 @@ template <> struct MoeFmtTraits<GGML_IQ3_S> {
     const uint i0 = (q & 0xFFu) | (((qh >> (2u * l)) & 1u) << 8);
     const uint i1 = (q >> 8) | (((qh >> (2u * l + 1u)) & 1u) << 8);
     m2d_signed_entry(uint2(kIQ3SGrid[i0], kIQ3SGrid[i1]), uint(p0[8u + l]),
-                     m.d * float(1u + 2u * sc), lo, hi);
+                     m.d * float((sc << 1) | 1u), lo, hi);
   }
 };
 
