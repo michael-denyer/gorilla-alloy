@@ -1,0 +1,24 @@
+{"prompt": "Explain to a new backend engineer why idempotency keys matter in distributed payment APIs, with concrete failure examples."}
+{"prompt": "Write a clear, concise overview of how TCP congestion control evolved from Tahoe and Reno to CUBIC and BBR."}
+{"prompt": "Describe the trade-offs between write-through, write-back, and write-around CPU caches in plain language."}
+{"prompt": "Write a short essay on why software estimates are systematically optimistic and what teams can do about it."}
+{"prompt": "Explain how garbage collection pause times affect tail latency in interactive web services, comparing tracing GC and reference counting."}
+{"prompt": "Summarize the main differences between optimistic and pessimistic concurrency control in relational databases."}
+{"prompt": "Explain why floating-point addition is not associative and how that causes subtle bugs in parallel reductions."}
+{"prompt": "Describe how public-key infrastructure establishes trust in HTTPS certificates from root authorities down to a browser."}
+{"prompt": "Write a practical guide for reviewing pull requests that catches real bugs without slowing the team down."}
+{"prompt": "Explain the difference between throughput, latency, and tail latency using a busy coffee shop analogy."}
+{"prompt": "Describe what happens step by step when a Linux process forks, calls execve, and exits."}
+{"prompt": "Explain why log-structured merge trees handle heavy write workloads better than B-trees, and what they give up on reads."}
+{"prompt": "Write a Python function that parses a cron expression into the next five matching UTC datetimes. Include type hints and doctests."}
+{"prompt": "Return a JSON array of 10 fictional library books with title, author, year, genres, and available boolean."}
+{"prompt": "Given tables users(id, email), sessions(id, user_id, started_at, ended_at), write a PostgreSQL query finding users active on 7 consecutive days."}
+{"prompt": "A train travels 180 km at 90 km/h and returns the same distance at 60 km/h. What is the average speed for the round trip? Show steps."}
+{"prompt": "Write a C++20 function that trims leading and trailing ASCII whitespace from a std::string_view without allocating."}
+{"prompt": "Return a JSON object describing a REST API schema for a todo service with endpoints, methods, status codes, and example payloads."}
+{"prompt": "Write a Rust function that merges overlapping half-open integer intervals and includes unit tests."}
+{"prompt": "Solve for x: 3(2x - 5) + 4 = 2(x + 7) - 9, showing every algebraic step."}
+{"prompt": "Write a PostgreSQL query computing a 7-day rolling revenue sum per region from daily_sales(day, region, revenue)."}
+{"prompt": "Implement a TypeScript LRU cache class with generic key/value types and O(1) get and set operations."}
+{"prompt": "Rewrite this Python function to handle empty lists and return the median without mutating the input:\n\ndef find_med(xs):\n    xs.sort()\n    return xs[len(xs)//2]"}
+{"prompt": "Write a Go function that retries an HTTP GET with exponential backoff, jitter, and context cancellation."}
