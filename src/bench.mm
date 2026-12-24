@@ -200,7 +200,9 @@ int runBench(Engine &target, DraftModel &draft, const BenchOptions &options) {
   if (prompts.empty()) throw std::runtime_error("no short prompts in " + options.prompts);
   Tokenizer tok(target.model());
   Speculator spec(target, draft);
-  std::mt19937_64 rng(options.nonceSeed ? *options.nonceSeed : uint64_t(std::random_device{}()));
+  const uint64_t nonceSeed = options.nonceSeed ? *options.nonceSeed : uint64_t(std::random_device{}());
+  std::mt19937_64 rng(nonceSeed);
+  std::printf("nonce seed %llu\n", static_cast<unsigned long long>(nonceSeed));
   FILE *out = options.out.empty() ? nullptr : std::fopen(options.out.c_str(), "w");
   if (!options.out.empty() && !out) throw std::runtime_error("cannot write " + options.out);
   const auto none = [](uint32_t) { return true; };
@@ -236,11 +238,12 @@ int runBench(Engine &target, DraftModel &draft, const BenchOptions &options) {
       std::fflush(stdout);
       if (out)
         std::fprintf(out,
-                     "{\"round\": %u, \"category\": \"%s\", \"prompt_tokens\": %u, \"completion_tokens\": %u, "
+                     "{\"round\": %u, \"nonce_seed\": %llu, \"category\": \"%s\", \"prompt_tokens\": %u, \"completion_tokens\": %u, "
                      "\"finish_reason\": \"%s\", \"ttft_s\": %.6f, \"prefill_tps\": %.3f, \"decode_tps\": %.3f, "
                      "\"decode_s\": %.6f, \"cycles\": %u, \"draft_n\": %u, \"draft_accepted\": %u, "
                      "\"draft_s\": %.6f, \"tree_s\": %.6f, \"verify_s\": %.6f, \"verify_gpu_s\": %.6f}\n",
-                     round, p.category.c_str(), st.promptTokens, st.generated, st.stopped ? "stop" : "length", st.ttft,
+                     round, static_cast<unsigned long long>(nonceSeed), p.category.c_str(), st.promptTokens,
+                     st.generated, st.stopped ? "stop" : "length", st.ttft,
                      prefillTps, decodeTps, st.decode, st.cycles, st.drafted, st.accepted, st.draftTime, st.buildTime,
                      st.verifyTime, st.verifyGpuTime);
     }
