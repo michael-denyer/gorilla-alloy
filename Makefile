@@ -89,6 +89,7 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/serve
 # A layer_check of one layer copies only that layer's weights (about 2 GB), so four run at once.
 test-full: all test $(BUILD)/layer_check $(BUILD)/pinned_check $(BUILD)/cache_test $(BUILD)/fault_inject.dylib
 	for l in $$(seq 0 39); do $(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib bits:$$l || exit 1; done
+	LAYER_CHECK_LONG=2100 $(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib bits:3
 	seq 0 39 | xargs -P 4 -n 1 sh -c '$(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $$0 > $(BUILD)/layer_check_$$0.out || { cat $(BUILD)/layer_check_$$0.out; exit 1; }'
 	$(BUILD)/layer_check $(GGUF) $(BUILD)/gorilla-alloy.metallib head
 	$(BUILD)/pinned_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE 30

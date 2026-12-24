@@ -107,7 +107,7 @@ struct EngineOptions {
   bool allLayers = true;
   std::vector<uint32_t> layers; // bound when allLayers is false
   bool globals = true;          // final mix and head, and the tables when not copying
-  uint32_t maxContext = 0;      // KV and QSA capacity; 0: $GORILLA_ALLOY_MAX_CONTEXT, else kDefaultMaxContext
+  uint32_t maxContext = 0;      // KV and QSA capacity; 0: kDefaultMaxContext
   bool useCache = true;         // persistent on-disk repack cache (--no-cache / GORILLA_ALLOY_NO_CACHE=1 disables)
   std::string cacheDir;         // override cache directory (--cache-dir PATH / GORILLA_ALLOY_CACHE_DIR)
 };

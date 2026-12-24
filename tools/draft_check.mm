@@ -2,6 +2,8 @@
 // draft_check GGUF METALLIB DRAFT
 //   The head start: over random verify steps, proposeAhead has to follow the path the target takes and to give,
 //   bit for bit, the lattice that accept and propose give without it. A reply that takes other rows must not go on.
+//   Then a long prompt: read in chunks, or put back from a snapshot, it has to give the same lattice as 16 rows at a
+//   time.
 // draft_check GGUF METALLIB DRAFT --reference TEXT
 //   The lattices after the target has read a text file, against the CPU reference (src/draft_ref.cpp) with the
 //   same 4-bit weights.
@@ -31,10 +33,15 @@ constexpr uint32_t kRows = Engine::kMaxRows, kStops[] = {248044, 248046};
 // Of a lattice's largest value: about twice what a correct build reaches on LICENSE.
 constexpr double kReferenceLimit = 0.03;
 
-void addContext(Gpu &gpu, DraftModel &draft, BufView captures, uint32_t rows) {
+void addContext(Gpu &gpu, DraftModel &draft, BufView captures, uint32_t rows, uint32_t following = 0) {
   Encoder enc(gpu);
-  draft.addContext(enc, captures, rows);
+  draft.addContext(enc, captures, rows, following);
   enc.finish();
+}
+
+void fillRandom(BufView captures, uint32_t rows, std::mt19937 &rng) {
+  auto *values = reinterpret_cast<float *>(captures.host);
+  for (uint32_t i = 0; i < rows * W; ++i) values[i] = float(int32_t(rng())) * 0x1p-31f;
 }
 
 // The GPU's copy of the target's token embedding.
@@ -98,6 +105,32 @@ uint32_t misjudged(DraftModel &draft, BufView argmax, BufView captures) {
          !stops({0, 1}, 6);
 }
 
+// How many of 2 lattices after a long prompt are wrong: once read in two chunks, and once put back from a snapshot.
+// The chunks are longer together than the draft's window of 2,048 positions, so the first one's start is skipped.
+uint32_t longPrompt(Gpu &gpu, DraftModel &chunked, DraftModel &plain, std::mt19937 &rng) {
+  constexpr uint32_t rows = 1100, anchor = 5;
+  const BufView captures = gpu.alloc(uint64_t(rows) * W * 4, "chunk");
+  chunked.reset();
+  plain.reset();
+  for (const uint32_t following : {rows, 0u}) {
+    fillRandom(captures, rows, rng);
+    addContext(gpu, chunked, captures, rows, following);
+    for (uint32_t r = 0; r < rows; r += kRows)
+      addContext(gpu, plain, at(captures, uint64_t(r) * W), std::min(kRows, rows - r));
+  }
+  const DraftModel::Lattice expected = plain.propose(anchor);
+  const auto differs = [&] {
+    const DraftModel::Lattice got = chunked.propose(anchor);
+    return std::memcmp(&got, &expected, sizeof got) != 0;
+  };
+  DraftModel::Snapshot snapshot;
+  chunked.saveSnapshot(snapshot);
+  const uint32_t read = differs();
+  addContext(gpu, chunked, captures, rows); // writes over about half of the window
+  chunked.restoreSnapshot(snapshot);
+  return read + differs();
+}
+
 int headStart(Gpu &gpu, const GgufModel &model, const Safetensors &weights) {
   const BufView embedding = embeddingOf(gpu, model);
   DraftModel plain(gpu, weights, model, embedding), ahead(gpu, weights, model, embedding);
@@ -105,10 +138,7 @@ int headStart(Gpu &gpu, const GgufModel &model, const Safetensors &weights) {
                 copied = gpu.alloc(uint64_t(kRows) * W * 4, "copied");
   auto *next = reinterpret_cast<uint32_t *>(argmax.host);
   std::mt19937 rng(1);
-  const auto fill = [&] {
-    auto *values = reinterpret_cast<float *>(captures.host);
-    for (uint32_t i = 0; i < kRows * W; ++i) values[i] = float(int32_t(rng())) * 0x1p-31f;
-  };
+  const auto fill = [&] { fillRandom(captures, kRows, rng); };
 
   fill();
   const uint32_t wrong = misjudged(ahead, argmax, captures);
@@ -144,7 +174,10 @@ int headStart(Gpu &gpu, const GgufModel &model, const Safetensors &weights) {
     }
   }
   std::printf("head start: %u of %u lattices differ from those without it\n", differ, steps);
-  return differ || wrong ? 1 : 0;
+
+  const uint32_t prompts = longPrompt(gpu, ahead, plain, rng);
+  std::printf("long prompt: %u of 2 lattices differ from the one after its rows 16 at a time\n", prompts);
+  return differ || wrong || prompts ? 1 : 0;
 }
 
 double gap(double a, double b) {
