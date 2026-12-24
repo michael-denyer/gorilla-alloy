@@ -416,27 +416,31 @@ inline void moe_m2d_gu_tile(device const uchar *gp0, device const uchar *gp1, de
       const bfloat4 ga = *(threadgroup bfloat4 *)(&tgGate[coord.y][coord.x]);
       const bfloat4 gb = *(threadgroup bfloat4 *)(&tgGate[coord.y][coord.x + 16u]);
       device coherent(device) bfloat *p = actBf16 + ulong(firstSlot + coord.y) * 512u + col0 + coord.x;
-      p[0]  = bfloat(float(bfloat(sums[0]))  * m2d_silu(float(ga.x)));
-      p[1]  = bfloat(float(bfloat(sums[1]))  * m2d_silu(float(ga.y)));
-      p[2]  = bfloat(float(bfloat(sums[2]))  * m2d_silu(float(ga.z)));
-      p[3]  = bfloat(float(bfloat(sums[3]))  * m2d_silu(float(ga.w)));
-      p[16] = bfloat(float(bfloat(sums[8]))  * m2d_silu(float(gb.x)));
-      p[17] = bfloat(float(bfloat(sums[9]))  * m2d_silu(float(gb.y)));
-      p[18] = bfloat(float(bfloat(sums[10])) * m2d_silu(float(gb.z)));
-      p[19] = bfloat(float(bfloat(sums[11])) * m2d_silu(float(gb.w)));
+      *(device coherent(device) bfloat4 *)(p) =
+          bfloat4(bfloat(float(bfloat(sums[0])) * m2d_silu(float(ga.x))),
+                  bfloat(float(bfloat(sums[1])) * m2d_silu(float(ga.y))),
+                  bfloat(float(bfloat(sums[2])) * m2d_silu(float(ga.z))),
+                  bfloat(float(bfloat(sums[3])) * m2d_silu(float(ga.w))));
+      *(device coherent(device) bfloat4 *)(p + 16) =
+          bfloat4(bfloat(float(bfloat(sums[8])) * m2d_silu(float(gb.x))),
+                  bfloat(float(bfloat(sums[9])) * m2d_silu(float(gb.y))),
+                  bfloat(float(bfloat(sums[10])) * m2d_silu(float(gb.z))),
+                  bfloat(float(bfloat(sums[11])) * m2d_silu(float(gb.w))));
     }
     if (uint(coord.y) + 8u < nRows) {
       const bfloat4 ga = *(threadgroup bfloat4 *)(&tgGate[coord.y + 8u][coord.x]);
       const bfloat4 gb = *(threadgroup bfloat4 *)(&tgGate[coord.y + 8u][coord.x + 16u]);
       device coherent(device) bfloat *p = actBf16 + ulong(firstSlot + coord.y + 8u) * 512u + col0 + coord.x;
-      p[0]  = bfloat(float(bfloat(sums[4]))  * m2d_silu(float(ga.x)));
-      p[1]  = bfloat(float(bfloat(sums[5]))  * m2d_silu(float(ga.y)));
-      p[2]  = bfloat(float(bfloat(sums[6]))  * m2d_silu(float(ga.z)));
-      p[3]  = bfloat(float(bfloat(sums[7]))  * m2d_silu(float(ga.w)));
-      p[16] = bfloat(float(bfloat(sums[12])) * m2d_silu(float(gb.x)));
-      p[17] = bfloat(float(bfloat(sums[13])) * m2d_silu(float(gb.y)));
-      p[18] = bfloat(float(bfloat(sums[14])) * m2d_silu(float(gb.z)));
-      p[19] = bfloat(float(bfloat(sums[15])) * m2d_silu(float(gb.w)));
+      *(device coherent(device) bfloat4 *)(p) =
+          bfloat4(bfloat(float(bfloat(sums[4])) * m2d_silu(float(ga.x))),
+                  bfloat(float(bfloat(sums[5])) * m2d_silu(float(ga.y))),
+                  bfloat(float(bfloat(sums[6])) * m2d_silu(float(ga.z))),
+                  bfloat(float(bfloat(sums[7])) * m2d_silu(float(ga.w))));
+      *(device coherent(device) bfloat4 *)(p + 16) =
+          bfloat4(bfloat(float(bfloat(sums[12])) * m2d_silu(float(gb.x))),
+                  bfloat(float(bfloat(sums[13])) * m2d_silu(float(gb.y))),
+                  bfloat(float(bfloat(sums[14])) * m2d_silu(float(gb.z))),
+                  bfloat(float(bfloat(sums[15])) * m2d_silu(float(gb.w))));
     }
   }
 }

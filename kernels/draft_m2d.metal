@@ -139,8 +139,11 @@ inline void draft_m2d_af4_impl(device const uchar *W, device const bfloat *X, de
   }
 
 DEF_DRAFT_AF4(draft_m2d_af4_sg8_r8, 8, 0, 8)
+DEF_DRAFT_AF4(draft_m2d_af4_sg16_r8, 16, 0, 8)
+DEF_DRAFT_AF4(draft_m2d_af4_sg32_r8, 32, 0, 8)
 DEF_DRAFT_AF4(draft_m2d_af4_sg8_r16, 8, 0, 16)
 DEF_DRAFT_AF4(draft_m2d_af4_f32_sg8_r8, 8, 1, 8)
+DEF_DRAFT_AF4(draft_m2d_af4_f32_sg32_r8, 32, 1, 8)
 
 // AF4G32 super-tile [N/32][K/32] (640 bytes each = 5.0 bpw):
 //   [0..127]   half2 meta[32]     (scale, bias) per col

@@ -120,9 +120,9 @@ void rmsBf16(Encoder &enc, BufView x, BufView w, BufView out, uint32_t rows, uin
 }
 
 void m2d(Encoder &enc, const char *kernel, std::initializer_list<BufView> buffers, uint32_t K, uint32_t N,
-         uint32_t rows) {
+         uint32_t rows, uint32_t threads = 256) {
   const DraftM2dArgs a{K, N, rows, K, N};
-  enc.dispatch(kernel, buffers, MTLSizeMake(N / 32u, 1, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
+  enc.dispatch(kernel, buffers, MTLSizeMake(N / 32u, 1, 1), MTLSizeMake(threads, 1, 1), &a, sizeof a);
 }
 
 void conv1RmsBf16(Encoder &enc, BufView in, BufView dyn, BufView base, BufView res, BufView w, BufView hOut,
@@ -352,7 +352,12 @@ void DraftModel::encodeContext(Encoder &enc, const DraftStart *known, BufView ca
 void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
   constexpr uint32_t R = kRows, P = kProposals;
   const auto matAf4 = [&](const Af4Mat &w, BufView x, BufView y) {
-    m2d(enc, "draft_m2d_af4_sg8_r8", {w.tile, x, y}, w.K, w.N, R);
+    if (w.N <= 512u)
+      m2d(enc, "draft_m2d_af4_sg32_r8", {w.tile, x, y}, w.K, w.N, R, 1024);
+    else if (w.K == 2048u)
+      m2d(enc, "draft_m2d_af4_sg16_r8", {w.tile, x, y}, w.K, w.N, R, 512);
+    else
+      m2d(enc, "draft_m2d_af4_sg8_r8", {w.tile, x, y}, w.K, w.N, R);
   };
 
   dispatchFrom(enc, known, "draft_embed_anchor", {embedding_, bHIn_}, MTLSizeMake(2, 1, 1), MTLSizeMake(256, 1, 1));
@@ -384,7 +389,7 @@ void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
                MTLSizeMake(96, 1, 1), &ta, sizeof ta);
   enc.dispatch("draft_topk16_merge256", {topkTmpI256_, topkTmpV256_, ids_, vals_}, MTLSizeMake(P, 1, 1),
                MTLSizeMake(256, 1, 1));
-  m2d(enc, "draft_m2d_af4_f32_sg8_r8", {af4Sel_.tile, normedProp, sel_}, H, kSel, P);
+  m2d(enc, "draft_m2d_af4_f32_sg32_r8", {af4Sel_.tile, normedProp, sel_}, H, kSel, P, 1024);
   dispatchFrom(enc, known, "draft_edges", {ids_, sel_, predecessors_, successors_, edges_}, MTLSizeMake(1, 1, P),
                MTLSizeMake(16, 16, 1));
 }
