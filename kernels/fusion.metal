@@ -19,7 +19,7 @@ inline float f_sigm(float x) { return 1.f / (1.f + fast::exp2(-kFLog2e * x)); }
 // Issues all loads before the combine store, uses one barrier, and finishes wNew
 // in a single warp (tid < 32) via xor+simd_sum.
 kernel void hc_norm_f32_1bwl(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
-                             device const float *inject [[buffer(2)]], device float *n [[buffer(3)]],
+                             device const float *inject [[buffer(2)]], device bfloat *n [[buffer(3)]],
                              device float *wNew [[buffer(4)]], device const float *branch [[buffer(5)]],
                              device const float *wPrev [[buffer(6)]], constant HcNormArgs &a [[buffer(7)]],
                              uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -35,7 +35,7 @@ kernel void hc_norm_f32_1bwl(device float *streams [[buffer(0)]], device const f
 
   device float4 *st4 = (device float4 *)(streams + ulong(row) * kFWidth);
   device const float4 *nm4 = (device const float4 *)norm;
-  device float4 *n4 = (device float4 *)(n + ulong(row) * kFWidth);
+  device bfloat4 *n4 = (device bfloat4 *)(n + ulong(row) * kFWidth);
 
   float4 x0 = st4[c0 >> 2];
   float4 x1 = st4[c1 >> 2];
@@ -74,8 +74,8 @@ kernel void hc_norm_f32_1bwl(device float *streams [[buffer(0)]], device const f
   const float scale = rsqrt(ssTot / float(kFHidden) + kFEps);
   const bfloat4 nb0 = bfloat4(bfloat(xn0.x * scale), bfloat(xn0.y * scale), bfloat(xn0.z * scale), bfloat(xn0.w * scale));
   const bfloat4 nb1 = bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale));
-  n4[c0 >> 2] = float4(nb0);
-  n4[c1 >> 2] = float4(nb1);
+  n4[c0 >> 2] = nb0;
+  n4[c1 >> 2] = nb1;
   if (!a.inject || tid >= 32) return;
   const uint st = tid >> 3;
   const uint k = tid & 7;
@@ -94,7 +94,7 @@ kernel void hc_norm_f32_1bwl(device float *streams [[buffer(0)]], device const f
 // inject layout: uint4 qs[2048] (4 char4s per 4-element group, 32768 B) | half4 scales[256] (2048 B).
 // 3.76x smaller inject bandwidth (34.8 KB vs 128 KB) and 4x fewer inject load instructions.
 kernel void hc_norm_q8_1bwl(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
-                            device const uchar *inject [[buffer(2)]], device float *n [[buffer(3)]],
+                            device const uchar *inject [[buffer(2)]], device bfloat *n [[buffer(3)]],
                             device float *wNew [[buffer(4)]], device const float *branch [[buffer(5)]],
                             device const float *wPrev [[buffer(6)]], constant HcNormArgs &a [[buffer(7)]],
                             uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -110,7 +110,7 @@ kernel void hc_norm_q8_1bwl(device float *streams [[buffer(0)]], device const fl
 
   device float4 *st4 = (device float4 *)(streams + ulong(row) * kFWidth);
   device const float4 *nm4 = (device const float4 *)norm;
-  device float4 *n4 = (device float4 *)(n + ulong(row) * kFWidth);
+  device bfloat4 *n4 = (device bfloat4 *)(n + ulong(row) * kFWidth);
 
   float4 x0 = st4[c0 >> 2];
   float4 x1 = st4[c1 >> 2];
@@ -153,8 +153,8 @@ kernel void hc_norm_q8_1bwl(device float *streams [[buffer(0)]], device const fl
   const float scale = rsqrt(ssTot / float(kFHidden) + kFEps);
   const bfloat4 nb0 = bfloat4(bfloat(xn0.x * scale), bfloat(xn0.y * scale), bfloat(xn0.z * scale), bfloat(xn0.w * scale));
   const bfloat4 nb1 = bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale));
-  n4[c0 >> 2] = float4(nb0);
-  n4[c1 >> 2] = float4(nb1);
+  n4[c0 >> 2] = nb0;
+  n4[c1 >> 2] = nb1;
   if (!a.inject || tid >= 32) return;
   const uint st = tid >> 3;
   const uint k = tid & 7;

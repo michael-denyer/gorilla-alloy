@@ -338,7 +338,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.tokens = f(R, "tokens");
   s.before = f(2 * R, "before");
   s.streams = f(R * 8192, "streams");
-  s.n = f(R * 8192, "n");
+  s.n = gpu_->alloc(uint64_t(R) * 8192 * 2, "n");
   s.w0 = f(R * 4, "w0");
   s.w1 = f(R * 4, "w1");
   s.lowBf16 = gpu_->alloc(uint64_t(R) * 256 * 2, "low-bf16");

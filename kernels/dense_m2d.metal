@@ -19,7 +19,6 @@ namespace m2d {
 
 constant constexpr uint kSimds = 8;
 constant constexpr uint kCols = 32;
-constant constexpr uint kRows = 16;
 
 // Apple10/Apple11 matmul2d(16, 32, 16) lane quad coordinates (x in {0,4,8,12}, y in 0..7).
 inline ushort2 lane_xy(ushort lane) {
@@ -357,7 +356,7 @@ kernel void dense_m2d_triple(device const uchar *W0 [[buffer(0)]], device float 
 // Exact 8 KB (ROW8) or 16 KB (ROW16) threadgroup memory.
 // Grid: (N / 32, splits, 1), Group: (256, 1, 1).
 template <uint TYPE, bool ROW8>
-kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device const float *xF32 [[buffer(1)]],
+kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
                                   device bfloat *Ybf [[buffer(2)]],
                                   device coherent(device) float *partials [[buffer(3)]],
                                   device atomic_uint *counters [[buffer(4)]], constant DenseM2dArgs &a [[buffer(5)]],
@@ -366,7 +365,8 @@ kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device co
   threadgroup m2d::FoldBuf<ROW8> fb;
   const uint tid = sg * 32 + lane;
 
-  constexpr auto desc = matmul2d_descriptor(m2d::kRows, m2d::kCols, 16, false, true, false,
+  constexpr int kM = ROW8 ? 8 : 16;
+  constexpr auto desc = matmul2d_descriptor(kM, m2d::kCols, 16, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
 
@@ -388,16 +388,12 @@ kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device co
 
   auto r0 = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto r1 = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-  auto l0 = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
-  auto l1 = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
-  auto acc = op.template get_destination_cooperative_tensor<decltype(l0), decltype(r0), float>();
+  device bfloat *xBfMut = const_cast<device bfloat *>(xBf);
+  const array<int, 2> stContig{1, int(a.xStride)};
+  auto sampleA = tensor(xBfMut, extents<int, 16, kM>(), stContig);
+  auto acc = op.template get_destination_cooperative_tensor<decltype(sampleA), decltype(r0), float>();
 #pragma unroll
   for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
-
-  const uint row0Idx = min(uint(xy.y), a.rows - 1u);
-  const uint row1Idx = ROW8 ? 0u : min(uint(xy.y) + 8u, a.rows - 1u);
-  device const float *xr0 = xF32 + ulong(row0Idx) * a.xStride + xy.x;
-  device const float *xr1 = xF32 + ulong(row1Idx) * a.xStride + xy.x;
 
   for (uint g = begin + sg; g < end; g += m2d::kSimds) {
     device const uchar *g0 = c0 + ulong(g) * (64u * FI::P0);
@@ -413,29 +409,10 @@ kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device co
         r1[4 * j + i] = hi[i];
       }
     }
-    const bfloat4 b00 = bfloat4(*(device const float4 *)(xr0 + g * 32));
-    const bfloat4 b10 = bfloat4(*(device const float4 *)(xr0 + g * 32 + 16));
-    if constexpr (ROW8) {
-#pragma unroll
-      for (ushort i = 0; i < 4; ++i) {
-        l0[i] = b00[i];
-        l0[4 + i] = 0.0bf;
-        l1[i] = b10[i];
-        l1[4 + i] = 0.0bf;
-      }
-    } else {
-      const bfloat4 b01 = bfloat4(*(device const float4 *)(xr1 + g * 32));
-      const bfloat4 b11 = bfloat4(*(device const float4 *)(xr1 + g * 32 + 16));
-#pragma unroll
-      for (ushort i = 0; i < 4; ++i) {
-        l0[i] = b00[i];
-        l0[4 + i] = b01[i];
-        l1[i] = b10[i];
-        l1[4 + i] = b11[i];
-      }
-    }
-    op.run(l0, r0, acc);
-    op.run(l1, r1, acc);
+    auto a0 = tensor(xBfMut + g * 32, extents<int, 16, kM>(), stContig);
+    auto a1 = tensor(xBfMut + g * 32 + 16, extents<int, 16, kM>(), stContig);
+    op.run(a0, r0, acc);
+    op.run(a1, r1, acc);
   }
 
   m2d::store_parts<ROW8>(acc, fb.parts, sg, xy);
@@ -491,7 +468,7 @@ kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device co
 // Grid: (2048 / 32 = 64, 1, 1), Group: (256, 1, 1). Each simdgroup handles 1 group (g = sg) of K=256.
 template <uint TYPE, bool ROW8>
 kernel void dense_m2d_hc_up_mix(device const uchar *W [[buffer(0)]], device const bfloat *lowBf [[buffer(1)]],
-                                device const float *N_in [[buffer(2)]], device float *Y [[buffer(3)]],
+                                device const bfloat *N_in [[buffer(2)]], device float *Y [[buffer(3)]],
                                 device bfloat *Ybf [[buffer(4)]], constant DenseM2dArgs &a [[buffer(5)]],
                                 uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
@@ -562,7 +539,7 @@ kernel void dense_m2d_hc_up_mix(device const uchar *W [[buffer(0)]], device cons
       float total = 0.0f;
       for (uint s = 0; s < m2d::kSimds; ++s) total += parts[s][row][col];
       const float g = float(bfloat(total));
-      mixSum[o] += N_in[ulong(row) * 8192 + scol0 + col] * (1.f / (1.f + fast::exp2(-1.44269504089f * g)));
+      mixSum[o] += float(N_in[ulong(row) * 8192 + scol0 + col]) * (1.f / (1.f + fast::exp2(-1.44269504089f * g)));
     }
   }
 
@@ -581,10 +558,10 @@ kernel void dense_m2d_hc_up_mix(device const uchar *W [[buffer(0)]], device cons
 
 #define INST_M2D_HC_(T, R8, RSUF)                                                                             \
   template [[host_name("dense_m2d_hc_down_low_" #T "_" RSUF)]] kernel void dense_m2d_hc_down_low<T, R8>(      \
-      device const uchar *, device const float *, device bfloat *,                                            \
+      device const uchar *, device const bfloat *, device bfloat *,                                           \
       device coherent(device) float *, device atomic_uint *, constant DenseM2dArgs &, uint2, uint, uint);     \
   template [[host_name("dense_m2d_hc_up_mix_" #T "_" RSUF)]] kernel void dense_m2d_hc_up_mix<T, R8>(          \
-      device const uchar *, device const bfloat *, device const float *, device float *, device bfloat *,     \
+      device const uchar *, device const bfloat *, device const bfloat *, device float *, device bfloat *,    \
       constant DenseM2dArgs &, uint, uint, uint);
 #define INST_M2D_HC(T) INST_M2D_HC_(T, true, "r8") INST_M2D_HC_(T, false, "r16")
 
