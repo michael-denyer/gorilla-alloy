@@ -120,9 +120,16 @@ void rmsBf16(Encoder &enc, BufView x, BufView w, BufView out, uint32_t rows, uin
 }
 
 void m2d(Encoder &enc, const char *kernel, std::initializer_list<BufView> buffers, uint32_t K, uint32_t N,
-         uint32_t rows) {
+         uint32_t rows, uint32_t sg = 8) {
   const DraftM2dArgs a{K, N, rows, K, N};
-  enc.dispatch(kernel, buffers, MTLSizeMake(N / 32u, 1, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
+  enc.dispatch(kernel, buffers, MTLSizeMake(N / 32u, 1, 1), MTLSizeMake(sg * 32u, 1, 1), &a, sizeof a);
+}
+
+void m2dAf4(Encoder &enc, bool f32, uint32_t sg, std::initializer_list<BufView> buffers, uint32_t K, uint32_t N,
+            uint32_t rows) {
+  const std::string kernel = std::string(f32 ? "draft_m2d_af4_f32_sg" : "draft_m2d_af4_sg") + std::to_string(sg) +
+                             (rows <= 8u ? "_r8" : "_r16");
+  m2d(enc, kernel.c_str(), buffers, K, N, rows, sg);
 }
 
 void conv1RmsBf16(Encoder &enc, BufView in, BufView dyn, BufView base, BufView res, BufView w, BufView hOut,
@@ -152,31 +159,42 @@ void copyRings(Gpu &gpu, BufView k, BufView v, BufView toK, BufView toV, uint64_
 }
 } // namespace
 
-// draft_m2d for 8 and 16 rows. Every 64-weight group holds the codes 0 and 15, so the
-// packing's step is 1/16 and each weight, (code - 8) / 16, is exact.
+// draft_m2d for 8 and 16 rows (sg8/sg16 bf16 and sg16 f32). Every 64-weight group holds the codes 0 and 15, so the
+// packing's step is 1/16 and each weight, (code - 8) / 16, is exact. K=2048 gives 32 weight groups so all 16
+// simdgroups in sg16 do work.
 void checkDraftKernels(Gpu &gpu) {
-  constexpr uint32_t K = 512, N = 64;
+  constexpr uint32_t K = 2048, N = 64;
   ProbeRng rng;
   std::vector<float> w(N * K);
   for (uint32_t i = 0; i < N * K; ++i) w[i] = float(i % 64 < 2 ? (i % 64) * 15 : rng.in(0, 15)) / 16.0f - 0.5f;
   const BufView tile = probeBuffer(gpu, uint64_t(N / 32) * (K / 64) * 1152);
   for (uint32_t n = 0; n < N; ++n) packAf4TileRowF32(&w[n * K], K, n & 31u, tile.host, n >> 5);
-  Encoder enc(gpu);
-  std::vector<KernelProbe> probes;
-  for (const uint32_t rows : {8u, 16u}) {
-    std::vector<float> x(rows * K);
-    for (float &v : x) v = rng.eighth();
-    KernelProbe p{rows <= 8 ? "draft_m2d_af4_sg8_r8" : "draft_m2d_af4_sg8_r16", probeBuffer(gpu, rows * N * 2), true,
-                  std::vector<float>(rows * N), 1e-3};
+  std::vector<float> x8(8 * K), x16(16 * K);
+  for (float &v : x8) v = rng.eighth();
+  for (float &v : x16) v = rng.eighth();
+  const BufView bx8 = bf16ProbeBuffer(gpu, x8), bx16 = bf16ProbeBuffer(gpu, x16);
+  auto ref = [&](const std::vector<float> &x, uint32_t rows, bool bf16) {
+    std::vector<float> out(rows * N);
     for (uint32_t r = 0; r < rows; ++r)
       for (uint32_t n = 0; n < N; ++n) {
         double s = 0;
         for (uint32_t k = 0; k < K; ++k) s += double(x[r * K + k]) * w[n * K + k];
-        p.expected[r * N + n] = roundBf16(float(s));
+        out[r * N + n] = bf16 ? roundBf16(float(s)) : float(s);
       }
-    const DraftM2dArgs a{K, N, rows, K, N};
-    enc.dispatch(p.kernel, {tile, bf16ProbeBuffer(gpu, x), p.out}, MTLSizeMake(N / 32, 1, 1), MTLSizeMake(256, 1, 1),
-                 &a, sizeof a);
+    return out;
+  };
+  Encoder enc(gpu);
+  std::vector<KernelProbe> probes;
+  struct Case {
+    const char *name;
+    uint32_t rows, sg;
+    bool bf16;
+  };
+  for (const Case c : {Case{"draft_m2d_af4_sg8_r8", 8, 8, true}, Case{"draft_m2d_af4_sg16_r8", 8, 16, true},
+                       Case{"draft_m2d_af4_f32_sg16_r8", 8, 16, false}, Case{"draft_m2d_af4_sg8_r16", 16, 8, true}}) {
+    KernelProbe p{c.name, probeBuffer(gpu, uint64_t(c.rows) * N * (c.bf16 ? 2 : 4)), c.bf16,
+                  ref(c.rows <= 8 ? x8 : x16, c.rows, c.bf16), 1e-3};
+    m2dAf4(enc, !c.bf16, c.sg, {tile, c.rows <= 8 ? bx8 : bx16, p.out}, K, N, c.rows);
     probes.push_back(std::move(p));
   }
   requireProbes(enc, probes);
@@ -352,7 +370,7 @@ void DraftModel::encodeContext(Encoder &enc, const DraftStart *known, BufView ca
 void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
   constexpr uint32_t R = kRows, P = kProposals;
   const auto matAf4 = [&](const Af4Mat &w, BufView x, BufView y) {
-    m2d(enc, "draft_m2d_af4_sg8_r8", {w.tile, x, y}, w.K, w.N, R);
+    m2dAf4(enc, false, w.K == 2048u ? 16u : 8u, {w.tile, x, y}, w.K, w.N, R);
   };
 
   dispatchFrom(enc, known, "draft_embed_anchor", {embedding_, bHIn_}, MTLSizeMake(2, 1, 1), MTLSizeMake(256, 1, 1));
@@ -384,7 +402,7 @@ void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
                MTLSizeMake(96, 1, 1), &ta, sizeof ta);
   enc.dispatch("draft_topk16_merge256", {topkTmpI256_, topkTmpV256_, ids_, vals_}, MTLSizeMake(P, 1, 1),
                MTLSizeMake(256, 1, 1));
-  m2d(enc, "draft_m2d_af4_f32_sg8_r8", {af4Sel_.tile, normedProp, sel_}, H, kSel, P);
+  m2dAf4(enc, true, 16u, {af4Sel_.tile, normedProp, sel_}, H, kSel, P);
   dispatchFrom(enc, known, "draft_edges", {ids_, sel_, predecessors_, successors_, edges_}, MTLSizeMake(1, 1, P),
                MTLSizeMake(16, 16, 1));
 }
