@@ -225,11 +225,14 @@ int runBench(Engine &target, DraftModel &draft, const BenchOptions &options) {
       const double perCycle = st.cycles ? 1e3 / st.cycles : 0;
       std::printf("round %u %-6s prompt %3u  tokens %3u%s  TTFT %6.1f ms  prefill %6.0f tok/s  decode %6.1f tok/s  "
                   "%3u cycles, %4.2f accepted a cycle, %u of %u drafts accepted; a cycle %.2f ms draft, %.3f ms "
-                  "tree, %.2f ms verify (%.2f GPU)\n",
+                  "tree, %.2f ms verify (%.2f GPU)",
                   round, p.category.c_str(), st.promptTokens, st.generated, st.stopped ? " (stop)" : "       ",
                   st.ttft * 1e3, prefillTps, decodeTps, st.cycles, st.cycles ? double(st.accepted) / st.cycles : 0.0,
                   st.accepted, st.drafted, st.draftTime * perCycle, st.buildTime * perCycle,
                   st.verifyTime * perCycle, st.verifyGpuTime * perCycle);
+      if (options.policy.cost.adaptive && options.policy.onlineCost && st.onlineCostRejected)
+        std::printf(" [%u cost samples rejected]", st.onlineCostRejected);
+      std::printf("\n");
       std::fflush(stdout);
       if (out)
         std::fprintf(out,

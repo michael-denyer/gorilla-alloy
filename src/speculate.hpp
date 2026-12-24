@@ -34,28 +34,15 @@ struct TreePolicy {
   // clear clock-normalized win). Prices each verify row T in units of draft time:
   //   cost(T) = draftOverheadRatio + baseCostRatio + rowCostRatio * T
   //           + expertCostScale * E(T) + (T > 8 ? r16CostRatio : 0)
-  // where E(T) models expected distinct routed experts per layer.
-  // Fit to 12 T values in 1..16, scaled to a 16.66 ms T=8 step and a 1.48 ms draft;
-  // RMS 0.137 drafts (linear refit: 0.244). baseCostRatio is set from quieter in-place
-  // decoding (median verifyGpu/draft ~11.99 at T=8 minus expertCostScale * E(8)).
-  bool adaptive = false;
-  uint32_t minRows = 2;             // minimum draft rows when adaptive (T >= minRows + 1)
-  float baseCostRatio = 7.08f;      // fixed verify cost / draft time
-  float rowCostRatio = 0.0f;        // optional linear per-row verify cost / draft time (adds to expertCostScale)
-  float draftOverheadRatio = 1.17f; // draft + tree + host overhead / draft time
-  float expertCostScale = 0.1585f;  // marginal cost per distinct expert / draft time, including per-row compute
-  // Extra step cost / draft time when T > 8 enters _r16 kernels (note: GDN also uses
-  // _r16 when the previous step accepted > 8 rows, src/forward.mm:405).
-  float r16CostRatio = 0.529f;
-  // When true, each reply starts at baseCostRatio and moves it 15% per cycle toward
+  // Fit to 12 T values in 1..16, scaled to a 16.66 ms T=8 step and a 1.48 ms draft:
+  // fitted base 6.317, RMS 0.137 drafts (linear refit: 0.244). Shipped base 7.08 is
+  // set from the in-place median 11.99 at T=8 (71 cases, builds may differ).
+  // Note: GDN also uses _r16 when the previous step accepted > 8 rows (src/forward.mm:405).
+  AdaptiveCostParams cost;
+  // When true, each reply starts at cost.baseCostRatio and moves it 15% per cycle toward
   // measured verifyGpu/draft minus the row, expert, and r16 terms.
   bool onlineCost = true;
 };
-
-inline AdaptiveCostParams adaptiveCostParams(const TreePolicy &policy) {
-  return {policy.adaptive,           policy.minRows,         policy.baseCostRatio, policy.rowCostRatio,
-          policy.draftOverheadRatio, policy.expertCostScale, policy.r16CostRatio};
-}
 
 // The verify rows of one cycle: row 0 the anchor, every other row's parent before it.
 struct VerifyTree {
@@ -66,10 +53,9 @@ struct VerifyTree {
   uint32_t lookupRows = 0;         // count of rows added by the lookup chain
 };
 
-// Selects the prefix size T* in [minRows+1 .. tree.tokens.size()] maximizing
+// Selects the prefix size T* in [cost.minRows+1 .. tree.tokens.size()] maximizing
 // expected tokens/cycle divided by priced step cost.
-uint32_t selectAdaptiveRows(const VerifyTree &tree, const TreePolicy &policy, double baseCostRatio,
-                            double rowCostRatio);
+uint32_t selectAdaptiveRows(const VerifyTree &tree, const TreePolicy &policy, double baseCostRatio);
 
 // Best-first tree of the lattice's candidates (or the selector's chain).
 VerifyTree buildTree(const DraftModel::Lattice &lattice, uint32_t anchor, const TreePolicy &policy);

@@ -167,9 +167,10 @@ int usage() {
                "                             how often the draft proposes the next tokens of the CPU reference\n"
                "  gorilla-alloy bench [--min-rows N] [--base-cost C] [--row-cost C] [--expert-cost C] [--r16-cost C]\n"
                "                      [--online-cost 0|1]\n"
-               "                             with --adaptive-rows 1: --row-cost adds to --expert-cost (use\n"
-               "                             --expert-cost 0 --r16-cost 0 for a linear model); --base-cost fades\n"
-               "                             each cycle unless --online-cost 0\n");
+               "                             with --adaptive-rows 1: the fewest draft rows and the costs that set their\n"
+               "                             number, in draft times; --row-cost adds to --expert-cost (use\n"
+               "                             --expert-cost 0 --r16-cost 0 for a linear model); --r16-cost needs --rows\n"
+               "                             above 7; --base-cost fades each cycle unless --online-cost 0\n");
   return 2;
 }
 
@@ -631,20 +632,20 @@ int bench(const char *argv0, int argc, char **argv) {
     else if (flag == "--lookup-rows")
       o.policy.lookupRows = number<uint32_t>(flag, value());
     else if (flag == "--adaptive-rows")
-      o.policy.adaptive = zeroOrOne(flag, value());
+      o.policy.cost.adaptive = zeroOrOne(flag, value());
     else if (flag == "--min-rows") {
       const uint32_t v = number<uint32_t>(flag, value());
       if (v >= Engine::kMaxRows)
         throw std::runtime_error("bench: --min-rows must be at most " + std::to_string(Engine::kMaxRows - 1));
-      o.policy.minRows = v;
+      o.policy.cost.minRows = v;
     } else if (flag == "--row-cost")
-      o.policy.rowCostRatio = nonNegative<float>(flag, value());
+      o.policy.cost.rowCostRatio = nonNegative<float>(flag, value());
     else if (flag == "--base-cost")
-      o.policy.baseCostRatio = nonNegative<float>(flag, value());
+      o.policy.cost.baseCostRatio = nonNegative<float>(flag, value());
     else if (flag == "--expert-cost")
-      o.policy.expertCostScale = nonNegative<float>(flag, value());
+      o.policy.cost.expertCostScale = nonNegative<float>(flag, value());
     else if (flag == "--r16-cost")
-      o.policy.r16CostRatio = nonNegative<float>(flag, value());
+      o.policy.cost.r16CostRatio = nonNegative<float>(flag, value());
     else if (flag == "--online-cost")
       o.policy.onlineCost = zeroOrOne(flag, value());
     else

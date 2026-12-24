@@ -58,10 +58,9 @@ LookupAgreement tokenAgreement(uint32_t token, uint32_t depth, const DraftModel:
 
 } // namespace
 
-uint32_t selectAdaptiveRows(const VerifyTree &tree, const TreePolicy &policy, double baseCostRatio,
-                            double rowCostRatio) {
-  if (!policy.adaptive || tree.estimates.size() != tree.tokens.size()) return uint32_t(tree.tokens.size());
-  return selectAdaptiveRows(tree.estimates, adaptiveCostParams(policy), baseCostRatio, rowCostRatio);
+uint32_t selectAdaptiveRows(const VerifyTree &tree, const TreePolicy &policy, double baseCostRatio) {
+  if (!policy.cost.adaptive || tree.estimates.size() != tree.tokens.size()) return uint32_t(tree.tokens.size());
+  return selectAdaptiveRows(tree.estimates, policy.cost, baseCostRatio);
 }
 
 VerifyTree buildVerify(const DraftModel::Lattice &l, uint32_t anchor, const LookupMatch &match,
@@ -298,11 +297,10 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   lookup.append(next);
   st.firstEmission = st.generated;
 
-  double adaptiveBase = double(policy.baseCostRatio);
-  const double adaptiveSlope = double(policy.rowCostRatio);
+  double adaptiveBase = double(policy.cost.baseCostRatio);
   auto trimTree = [&](VerifyTree &tree) {
-    if (!policy.adaptive) return;
-    const uint32_t keepT = selectAdaptiveRows(tree, policy, adaptiveBase, adaptiveSlope);
+    if (!policy.cost.adaptive) return;
+    const uint32_t keepT = selectAdaptiveRows(tree, policy, adaptiveBase);
     if (keepT < tree.tokens.size()) {
       tree.tokens.resize(keepT);
       tree.parents.resize(keepT);
@@ -314,9 +312,10 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     }
   };
   auto observeStepCost = [&](uint32_t T, double verifyGpuSec, double draftSec) {
-    if (!policy.adaptive || !policy.onlineCost) return;
-    adaptiveBase =
-        updateAdaptiveBase(adaptiveBase, adaptiveCostParams(policy), T, verifyGpuSec, draftSec, adaptiveSlope);
+    if (!policy.cost.adaptive || !policy.onlineCost) return;
+    bool accepted = false;
+    adaptiveBase = updateAdaptiveBase(adaptiveBase, policy.cost, T, verifyGpuSec, draftSec, &accepted);
+    if (!accepted) ++st.onlineCostRejected;
   };
 
   // Each cycle verifies a tree of the draft's proposal in one step of the target and commits the
