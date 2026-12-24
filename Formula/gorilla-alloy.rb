@@ -2,7 +2,7 @@ class GorillaAlloy < Formula
   desc "Bare-metal Metal 4 inference engine for Qwen4-35B-A3B on Apple Silicon"
   homepage "https://github.com/michael-denyer/gorilla-alloy"
   url "https://github.com/michael-denyer/gorilla-alloy/releases/download/v0.3.0/gorilla-alloy-0.3.0-arm64-macos.tar.gz"
-  sha256 "28b0b2d9f5d7cf6dbf6b4d674dfeeab6c71534d690da302fc4da68deb897fc22"
+  sha256 "9e4a5b9ebd13f9797f78eaefc23d3fe0bb042d9327a7408b1cc711eddc8d8002"
   license "Apache-2.0"
   head "https://github.com/michael-denyer/gorilla-alloy.git", branch: "main"
 
