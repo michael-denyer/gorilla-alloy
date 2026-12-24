@@ -502,18 +502,17 @@ inline uint2 m2d_mma_lane(uint lane) {
 }
 
 // Fused exact BF16->FP32 router matmul (simdgroup_float8x8, 8 in-TG K-splits) + shared-expert scalar gate
-// + x->xBf16 + last-TG parallel top-8 routing (ties to the lower id), shared+routed grouping, indirect grid,
-// and counter zeroing.
+// + last-TG parallel top-8 routing (ties to the lower id), shared+routed grouping, indirect grid,
+// and counter zeroing. Reads xBf16 directly (dense_m2d_hc_up_mix guarantees s.x == float(s.xBf16)).
 // Grid: (32), group: (256). Each TG owns 8 experts; its 8 simdgroups split K=2048 into 8x256 chunks and
 // reduce in deterministic order 0..7 (100% exact BF16->FP32, 100% batch-invariant across T=1..16).
 template <uint T>
 kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(0)]],
-                                       device const float *x [[buffer(1)]],
-                                       device const float *sharedGate [[buffer(2)]],
-                                       device coherent(device) float *logits [[buffer(3)]],
-                                       device uint *ids [[buffer(4)]], device float *weights [[buffer(5)]],
-                                       device bfloat *xBf16 [[buffer(6)]], device uint *groups [[buffer(7)]],
-                                       device atomic_uint *done [[buffer(8)]], constant uint &rows [[buffer(9)]],
+                                       device const float *sharedGate [[buffer(1)]],
+                                       device coherent(device) float *logits [[buffer(2)]],
+                                       device uint *ids [[buffer(3)]], device float *weights [[buffer(4)]],
+                                       device const bfloat *xBf16 [[buffer(5)]], device uint *groups [[buffer(6)]],
+                                       device atomic_uint *done [[buffer(7)]], constant uint &rows [[buffer(8)]],
                                        uint tg [[threadgroup_position_in_grid]],
                                        uint tid [[thread_index_in_threadgroup]],
                                        uint simd [[simdgroup_index_in_threadgroup]],
@@ -526,10 +525,10 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
   const uint fm = f.x, fn = f.y, c = fn >> 1;
   const uint row0 = tg * 8u;
   device const bfloat *wr = routerBf16 + ulong(row0 + fm) * 2048u;
-  device const float *xr[T * 2];
+  device const bfloat *xr[T * 2];
 #pragma unroll
   for (uint i = 0; i < T * 2; ++i)
-    xr[i] = x + ulong(min((i >> 1) * 8u + fn + (i & 1u), rows - 1u)) * 2048u + 32u * (fm >> 1) + 16u * (fm & 1u);
+    xr[i] = xBf16 + ulong(min((i >> 1) * 8u + fn + (i & 1u), rows - 1u)) * 2048u + 32u * (fm >> 1) + 16u * (fm & 1u);
 
   float2 acc[T];
 #pragma unroll
@@ -553,8 +552,8 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
       d.thread_elements()[0] = acc[t].x;
       d.thread_elements()[1] = acc[t].y;
       for (uint j4 = 0; j4 < 16u; j4 += 4u) {
-        const float4 x0 = float4(*(device const packed_float4 *)(xr[t * 2u] + k0 + j4));
-        const float4 x1 = float4(*(device const packed_float4 *)(xr[t * 2u + 1u] + k0 + j4));
+        const float4 x0 = float4(*(device const packed_bfloat4 *)(xr[t * 2u] + k0 + j4));
+        const float4 x1 = float4(*(device const packed_bfloat4 *)(xr[t * 2u + 1u] + k0 + j4));
 #pragma unroll
         for (uint jj = 0; jj < 4u; ++jj) {
           simdgroup_float8x8 m, xm;
@@ -592,9 +591,7 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
     const ulong rowOff = ulong(tg) * 2048u;
     for (uint i = 0; i < 8u; ++i) {
       const uint d = tid + 256u * i;
-      const float xv = x[rowOff + d];
-      xBf16[rowOff + d] = bfloat(xv);
-      part += xv * sharedGate[d];
+      part += float(xBf16[rowOff + d]) * sharedGate[d];
     }
     const float pv = simd_sum(part);
     if (lane == 0u) sgScratch[simd] = pv;
@@ -783,12 +780,12 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
 }
 
 template [[host_name("moe_router_route_group_m2d_r8")]] kernel void moe_router_route_group_m2d<1u>(
-    device const bfloat *, device const float *, device const float *, device coherent(device) float *,
-    device uint *, device float *, device bfloat *, device uint *, device atomic_uint *, constant uint &,
+    device const bfloat *, device const float *, device coherent(device) float *,
+    device uint *, device float *, device const bfloat *, device uint *, device atomic_uint *, constant uint &,
     uint, uint, uint, uint);
 template [[host_name("moe_router_route_group_m2d_r16")]] kernel void moe_router_route_group_m2d<2u>(
-    device const bfloat *, device const float *, device const float *, device coherent(device) float *,
-    device uint *, device float *, device bfloat *, device uint *, device atomic_uint *, constant uint &,
+    device const bfloat *, device const float *, device coherent(device) float *,
+    device uint *, device float *, device const bfloat *, device uint *, device atomic_uint *, constant uint &,
     uint, uint, uint, uint);
 
 // Single-dispatch chained routed + shared MoE: gate/up + SwiGLU + down in 1 indirect dispatch.
