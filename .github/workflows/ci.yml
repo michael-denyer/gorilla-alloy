@@ -147,8 +147,10 @@ jobs:
           make WERROR=-Werror dmg
           dmg_mount="$RUNNER_TEMP/dmg-mount"
           mkdir -p "$dmg_mount"
-          hdiutil attach dist/*.dmg -nobrowse -readonly -mountpoint "$dmg_mount"
-          trap 'hdiutil detach "$dmg_mount" || true' EXIT
+          # diskutil can mount a damaged image without an error, so check the checksums first.
+          hdiutil verify dist/*.dmg
+          diskutil image attach --mountOptions nobrowse --readOnly --mountPoint "$dmg_mount" dist/*.dmg
+          trap 'diskutil eject "$dmg_mount" || true' EXIT
           plist="$dmg_mount/Gorilla Alloy.app/Contents/Info.plist"
           plutil -lint "$plist"
           plutil -extract LSMinimumSystemVersion raw "$plist"
