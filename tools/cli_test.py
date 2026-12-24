@@ -15,6 +15,7 @@ MODEL = "/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/"
 CASES = [
     ("bench --rounds", HOME, "missing value for --rounds"),
     ("bench --rounds five", HOME, "--rounds: not a valid number: five"),
+    ("bench --nonce-seed abc", HOME, "--nonce-seed: not a valid number: abc"),
     ("bench --rows -1", HOME, "--rows: not a valid number: -1"),
     ("bench --adaptive-rows yes", HOME, "--adaptive-rows: not 0 or 1: yes"),
     ("bench --temperature 0.7x", HOME, "--temperature: not a valid number: 0.7x"),

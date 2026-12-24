@@ -200,7 +200,7 @@ int runBench(Engine &target, DraftModel &draft, const BenchOptions &options) {
   if (prompts.empty()) throw std::runtime_error("no short prompts in " + options.prompts);
   Tokenizer tok(target.model());
   Speculator spec(target, draft);
-  std::mt19937_64 rng(std::random_device{}());
+  std::mt19937_64 rng(options.nonceSeed ? *options.nonceSeed : uint64_t(std::random_device{}()));
   FILE *out = options.out.empty() ? nullptr : std::fopen(options.out.c_str(), "w");
   if (!options.out.empty() && !out) throw std::runtime_error("cannot write " + options.out);
   const auto none = [](uint32_t) { return true; };
