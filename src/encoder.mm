@@ -1,27 +1,6 @@
 #include "encoder.hpp"
 
-#include <stdexcept>
-
 namespace q4e {
-
-namespace {
-uint32_t batchKernel(uint32_t rows) {
-  for (uint32_t b : {1u, 2u, 4u, 8u, 16u})
-    if (rows <= b) return b;
-  throw std::runtime_error("matmul batch above 16 rows");
-}
-constexpr uint32_t kSimdsPerGroup = 4, kRowsPerSimd = 4;
-// The matrix kernels split K until a matmul has about this many simdgroups.
-constexpr uint32_t kMmaTargetSimds = 640;
-
-// A weight's name without its block number: "blk.12.ffn_up_exps.weight" is "ffn_up_exps.weight".
-std::string weightName(const Weight &w) {
-  const std::string &n = w.t->name;
-  if (n.rfind("blk.", 0) != 0) return n;
-  const size_t dot = n.find('.', 4);
-  return dot == std::string::npos ? n : n.substr(dot + 1);
-}
-} // namespace
 
 Encoder::Encoder(Engine &e) : Encoder(e.gpu()) {}
 
@@ -85,59 +64,6 @@ void Encoder::dispatchIndirect(const std::string &kernel, std::initializer_list<
                           indirectBufferOffset:indirect.offset + indirectOffset
                          threadsPerThreadgroup:group];
   profiled(kernel);
-}
-
-void Encoder::matmul(const Weight &w, BufView x, BufView y, uint32_t rows, uint32_t xStride, uint32_t yStride,
-                     bool round, bool accumulate) {
-  MatmulArgs a{};
-  a.K = w.K;
-  a.N = w.N;
-  a.rowBytes = w.rowBytes;
-  a.batch = rows;
-  a.xStride = xStride;
-  a.yStride = yStride;
-  a.accumulate = accumulate;
-  a.round = round;
-  if (w.K % 128 != 0) {
-    const uint32_t L = std::min(32u, w.K / 32), G = 32 / L;
-    const uint32_t perGroup = kRowsPerSimd * G * kSimdsPerGroup;
-    const std::string kernel = "matmul_" + std::to_string(uint32_t(w.t->type)) + "_" + std::to_string(batchKernel(rows));
-    bind(kernel, {w.view, x, y}, &a, sizeof a);
-    [enc_ dispatchThreadgroups:MTLSizeMake((w.N + perGroup - 1) / perGroup, 1, 1)
-         threadsPerThreadgroup:MTLSizeMake(32 * kSimdsPerGroup, 1, 1)];
-    profiled(kernel + " " + weightName(w));
-    return;
-  }
-  if (rows > 16) throw std::runtime_error("matmul batch above 16 rows");
-  // The split depends on the matrix's shape alone, so a row's result does not depend on the batch.
-  const uint32_t simds = (w.N + 7) / 8, slices = w.K / 128;
-  uint32_t splits = 1;
-  while (splits * 2 <= slices && simds * splits * 2 <= kMmaTargetSimds) splits *= 2;
-  const std::string kernel = "mma_" + std::to_string(uint32_t(w.t->type)) + (rows <= 8 ? "_1" : "_2");
-  const std::string key = kernel + " " + weightName(w);
-  const MTLSize grid = MTLSizeMake((simds + 3) / 4, splits, 1), group = MTLSizeMake(32 * kSimdsPerGroup, 1, 1);
-  if (splits == 1) {
-    bind(kernel, {w.view, x, y}, &a, sizeof a);
-    [enc_ dispatchThreadgroups:grid threadsPerThreadgroup:group];
-    profiled(key);
-    return;
-  }
-  BufView partials = gpu_.partials();
-  if (uint64_t(splits) * 16 * w.N * sizeof(float) > Gpu::kPartialBytes)
-    throw std::runtime_error("matmul partial sums exceed their scratch: " + w.t->name);
-  MatmulArgs p = a;
-  p.kSlices = (slices + splits - 1) / splits;
-  p.partStride = uint64_t(16) * w.N;
-  p.yStride = w.N;
-  bind(kernel, {w.view, x, partials}, &p, sizeof p);
-  [enc_ dispatchThreadgroups:grid threadsPerThreadgroup:group];
-  profiled(key);
-  MatmulArgs r = a;
-  r.splits = splits;
-  r.partStride = p.partStride;
-  bind("mma_reduce", {partials, y}, &r, sizeof r);
-  [enc_ dispatchThreads:MTLSizeMake(w.N, rows, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-  profiled("mma_reduce " + weightName(w));
 }
 
 void Encoder::moeM2dChained(const MoeNativePlanes &g, const MoeNativePlanes &u, const MoeNativePlanes &d,

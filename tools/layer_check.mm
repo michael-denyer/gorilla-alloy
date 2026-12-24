@@ -120,7 +120,16 @@ std::vector<Snap> runStep(Engine &e, ref::Model &r, uint32_t L, const Step &st, 
   }
   const auto take = [&] {
     const auto v = [&](BufView b, uint32_t n) { return std::vector<float>(f(b), f(b) + n); };
-    return Snap{v(e.s.streams, rows * W), v(e.s.x, rows * H), v(e.s.branch, rows * H), v(e.s.w0, rows * 4),
+    const auto vBf = [&](BufView b, uint32_t n) {
+      std::vector<float> out(n);
+      const auto *p = reinterpret_cast<const uint16_t *>(b.host);
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t bits = uint32_t(p[i]) << 16;
+        std::memcpy(&out[i], &bits, 4);
+      }
+      return out;
+    };
+    return Snap{v(e.s.streams, rows * W), vBf(e.s.xBf16, rows * H), v(e.s.branch, rows * H), v(e.s.w0, rows * 4),
                 v(e.s.w1, rows * 4)};
   };
   double gpuMs = 0;

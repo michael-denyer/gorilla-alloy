@@ -345,7 +345,6 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.hcWPart = gpu_->alloc(uint64_t(R) * 4 * 16, "hc-w-part");
   s.hcDone = f(R, "hc-done");
   s.lowBf16 = gpu_->alloc(uint64_t(R) * 256 * 2, "low-bf16");
-  s.x = f(R * kHidden, "x");
   s.xBf16 = gpu_->alloc(uint64_t(R) * kHidden * 2, "x-bf16");
   s.m2dPartials = gpu_->alloc(2u << 20, "m2d-partials");
   s.m2dCounters = gpu_->alloc(256u * 4u, "m2d-counters");
@@ -370,13 +369,11 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.argmax = f(R, "argmax");
   s.P = f(R * 12288, "gdn-p");
   s.BA = f(R * 64, "gdn-ba");
-  s.hOut = f(R * 4096, "gdn-h");
   s.hOutBf16 = gpu_->alloc(uint64_t(R) * 4096 * 2, "gdn-h-bf16");
   s.Q = f(R * 8192, "attn-q");
   s.K = f(R * 512, "attn-k");
   s.V = f(R * 512, "attn-v");
   s.qOut = f(R * 4096, "attn-qn");
-  s.gOut = f(R * 4096, "attn-g");
   s.gOutBf16 = gpu_->alloc(uint64_t(R) * 4096 * 2, "attn-g-bf16");
   s.attnPart = f(uint64_t(R) * 16 * kAttnMaxSplits * kAttnPart, "attn-part");
   s.qsaQBf = gpu_->alloc(uint64_t(R) * kQsaHeads * kQsaDim * 2, "qsa-q-bf");

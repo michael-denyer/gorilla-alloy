@@ -18,10 +18,6 @@ public:
   explicit Encoder(Gpu &gpu);
   ~Encoder();
 
-  // Y[b][n] (+)= W[n] . X[b], b < rows. X and Y are F32 with the given strides;
-  // round stores bf16-rounded values.
-  void matmul(const Weight &w, BufView x, BufView y, uint32_t rows, uint32_t xStride, uint32_t yStride,
-              bool round, bool accumulate = false);
   void moeM2dChained(const MoeNativePlanes &g, const MoeNativePlanes &u, const MoeNativePlanes &d,
                      const MoeNativePlanes &sg, const MoeNativePlanes &su, const MoeNativePlanes &sd,
                      BufView xBf16, BufView actBf16, BufView expOutBf16, BufView groups);

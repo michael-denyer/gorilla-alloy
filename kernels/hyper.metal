@@ -54,10 +54,10 @@ kernel void hc_low(device float *low [[buffer(0)]], uint i [[thread_position_in_
   low[i] = bf16r(silu(bf16r(low[i]) / float(kStreams)));
 }
 
-// The draft's features: x rows into slot `slot` of captures [rows][5][2048]. Grid: (2048, rows).
-kernel void capture_rows(device const float *x [[buffer(0)]], device float *captures [[buffer(1)]],
+// The draft's features: xBf rows into slot `slot` of captures [rows][5][2048]. Grid: (2048, rows).
+kernel void capture_rows(device const bfloat *xBf [[buffer(0)]], device float *captures [[buffer(1)]],
                          constant uint &slot [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
-  captures[(ulong(gid.y) * 5 + slot) * kHidden + gid.x] = x[ulong(gid.y) * kHidden + gid.x];
+  captures[(ulong(gid.y) * 5 + slot) * kHidden + gid.x] = float(xBf[ulong(gid.y) * kHidden + gid.x]);
 }
 
 // ---- PLE (layer 1) ----

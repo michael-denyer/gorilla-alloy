@@ -96,7 +96,7 @@ template <uint Rows, uint Simdgroups, bool StagePrev = true>
 inline void gdn_fused_impl(device float *S, device const bfloat *convIn, device bfloat *convOut,
                            device const uchar *prevTape, device uchar *stepTape, device const float *P,
                            device const float *BA, device const float *ssmConv, device const float *ssmA,
-                           device const float *dtBias, device const float *ssmNorm, device float *hOut,
+                           device const float *dtBias, device const float *ssmNorm,
                            device bfloat *hOutBf, constant StepTree &step, uint tv, uint sg, uint lane,
                            threadgroup GdnShared<Rows, StagePrev> &sh) {
   static_assert((Rows == 8 || Rows == 16) && Simdgroups == 8, "8 simdgroups per threadgroup");
@@ -313,7 +313,6 @@ inline void gdn_fused_impl(device float *S, device const bfloat *convIn, device 
                                   bfloat(n1 / (1.f + fast::exp2(-kGdnLog2e * z.y))),
                                   bfloat(n2 / (1.f + fast::exp2(-kGdnLog2e * z.z))),
                                   bfloat(n3 / (1.f + fast::exp2(-kGdnLog2e * z.w))));
-    ((device float4 *)(hOut + ulong(r) * 4096 + tv * kGdnHeadDim))[lane] = float4(outBf);
     ((device bfloat4 *)(hOutBf + ulong(r) * 4096 + tv * kGdnHeadDim))[lane] = outBf;
   }
 }
@@ -324,13 +323,13 @@ inline void gdn_fused_impl(device float *S, device const bfloat *convIn, device 
                    device uchar *stepTape [[buffer(4)]], device const float *P [[buffer(5)]], \
                    device const float *BA [[buffer(6)]], device const float *ssmConv [[buffer(7)]], \
                    device const float *ssmA [[buffer(8)]], device const float *dtBias [[buffer(9)]], \
-                   device const float *ssmNorm [[buffer(10)]], device float *hOut [[buffer(11)]], \
-                   device bfloat *hOutBf [[buffer(12)]], constant StepTree &step [[buffer(13)]], \
+                   device const float *ssmNorm [[buffer(10)]], \
+                   device bfloat *hOutBf [[buffer(11)]], constant StepTree &step [[buffer(12)]], \
                    uint tv [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
                    uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup GdnShared<Rows, StagePrev> sh; \
     gdn_fused_impl<Rows, Simdgroups, StagePrev>(S, convIn, convOut, prevTape, stepTape, P, BA, ssmConv, ssmA, \
-                                                dtBias, ssmNorm, hOut, hOutBf, step, tv, sg, lane, sh); \
+                                                dtBias, ssmNorm, hOutBf, step, tv, sg, lane, sh); \
   }
 
 GDN_FUSED_KERNEL(gdn_fused_r8, 8, 8, true)
