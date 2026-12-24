@@ -1,4 +1,4 @@
-// The DFlash2 draft (docs/spec/quant_draft_verify.md §2) on Metal 4 matmul2d(16, 32, 16), with BF16 activations
+// The DFlash2 draft (docs/spec/quant_draft_verify.md §2) on Metal 4 matmul2d(8 or 16, 32, 16), with BF16 activations
 // and 4-bit weights: AF4G64 body, AF4G32 head.
 // Lane quad mapping for Apple10 matmul2d(16, 32, 16) follows splash
 // (https://github.com/incoai/splash, Apache-2.0, runtime/metal/kernels/common/matmul_lanes.h).
@@ -16,7 +16,7 @@ inline ushort2 m2d_lane_quad(ushort lane) {
 }
 
 // AF4G64 super-tile [N/32][K/64] (1152 bytes each = 4.5 bpw):
-//   [0..127]    uint meta[32]        bfloat scale (lo16), bfloat bias (hi16) per col
+//   [0..127]    uint meta[32]        half scale (lo16), half bias (hi16) per col
 //   [128..1151] uint codes[2][4][32] [half 0..1][chunk 0..3][col 0..31], 8 nibbles/uint
 //
 // Each threadgroup computes 1 tile of 32 output columns for up to 16 rows using SG

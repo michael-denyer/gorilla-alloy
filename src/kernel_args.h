@@ -153,9 +153,9 @@ struct DraftAcceptArgs {
 // <|endoftext|> or <|im_end|>.
 inline bool isStopToken(u32 token) { return token == 248044 || token == 248046; }
 
-// The longest path of a verify tree along which each row holds the target's own next token, at most `most`
-// rows. next[r] is the target's token after row r. Fills in `path` and returns its length. The host finds the
-// rows that a reply takes with it, and draft_accept the rows that the draft goes on from.
+// The longest path of a verify tree along which each row holds the target's own next token and no stop token, at
+// most `most` rows. next[r] is the target's token after row r. Fills in `path` and returns its length. The host
+// finds the rows that a reply takes with it, and draft_accept the rows that the draft goes on from.
 template <class Tokens, class Parents, class Next, class Path>
 inline u32 acceptedPath(u32 rows, u32 most, Tokens tokens, Parents parents, Next next, Path path) {
   u32 n = 1, row = 0;

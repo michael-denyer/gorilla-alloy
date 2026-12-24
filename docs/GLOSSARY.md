@@ -18,6 +18,6 @@ The words that the code and the documents use for speculative decoding.
 
 **Verify step**: one pass of the target over a verify tree. It gives each row's captures and the target's own next token after the row.
 
-**Accepted path**: the rows of a verify tree that the reply takes. It starts at the anchor and goes on for as long as a next row holds the token that the target chose. The target's token after the last of these rows is the next anchor.
+**Accepted path**: the rows of a verify tree that the reply takes. It starts at the anchor and goes on for as long as a next row holds the token that the target chose, and this is not a stop token. The target's token after the last of these rows is the next anchor.
 
 **Head start**: at temperature 0, the draft's next pass is queued on the GPU right behind the verify step. The GPU then finds the accepted path itself and goes on to the next lattice without waiting for the CPU. If the CPU finds another path, the reply ends with an error.
