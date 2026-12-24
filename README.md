@@ -2,7 +2,7 @@
   <img src="assets/logo.png" width="560" alt="gorilla-alloy: forged Metal 4 inference, Apple Silicon. Beside the name, the head of a gorilla made of metal plates.">
 </p>
 
-<p align="center"><a href="https://github.com/michael-denyer/gorilla-alloy/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-C2591A" alt=""></a>&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0F766E" alt=""></a>&nbsp;<img src="https://img.shields.io/badge/Apple_Silicon-Metal_4-1C1917?logo=apple&logoColor=white" alt="">&nbsp;<img src="https://img.shields.io/badge/C%2B%2B20_%2F_Obj--C%2B%2B-0_runtime_deps-475569" alt=""></p>
+<p align="center"><a href="https://github.com/michael-denyer/gorilla-alloy/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/release-v0.3.0-C2591A" alt=""></a>&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0F766E" alt=""></a>&nbsp;<img src="https://img.shields.io/badge/Apple_Silicon-Metal_4-1C1917?logo=apple&logoColor=white" alt="">&nbsp;<img src="https://img.shields.io/badge/C%2B%2B20_%2F_Obj--C%2B%2B-0_runtime_deps-475569" alt=""></p>
 
 <p align="center">
   <a href="#what-is-gorilla-alloy"><strong>What it is</strong></a> &nbsp;·&nbsp;
@@ -168,7 +168,7 @@ brew install michael-denyer/tap/gorilla-alloy
 
 **macOS DMG:**
 
-Download `gorilla-alloy-0.2.0-arm64.dmg` from [GitHub Releases](https://github.com/michael-denyer/gorilla-alloy/releases), open it, and either:
+Download `gorilla-alloy-0.3.0-arm64.dmg` from [GitHub Releases](https://github.com/michael-denyer/gorilla-alloy/releases), open it, and either:
 
 - Drag **Gorilla Alloy.app** to **Applications** (launching it opens Terminal with `gorilla-alloy` on `PATH`), or
 - Double-click **Install CLI.command** to install the binary and Metal 4 shader library into `/usr/local` (or `~/.local` if `/usr/local` is not writable).
