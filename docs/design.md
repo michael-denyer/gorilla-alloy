@@ -64,7 +64,7 @@ Speculative verification preserves the exact target distribution over any verify
 ## Correctness plan
 
 1. CPU dequantization matches libggml bit for bit (`make test`, `tools/dequant_test.cpp`).
-2. The reference kernels in `kernels/matmul.metal`, which no step of the engine runs, match the CPU to F32 rounding for every type (`tools/matmul_test.mm`).
+2. The reference kernels in `kernels/matmul.metal`, which no step of the engine runs, match the CPU to F32 rounding for every type (`tools/matmul_test.mm`). The shared routed IQ `half4` decoders in `kernels/iq_entry.h` (used by `moe_m2d.metal` and `prefill_moe.metal`) match `half(half(s) * g)` exactly for the first and last experts of each type (`tools/moe_decode_test.mm`).
 3. The tokenizer matches HF `tokenizers` (`tools/tok_test.cpp`).
 4. A slow CPU forward pass, built from the spec in `docs/spec/`, checks the GPU forward layer by layer.
 5. Greedy tokens against splash on the bench prompts, with the logit margin reported at any divergence.

@@ -300,7 +300,7 @@ inline void run_tile(device const uchar *wBase, ulong p1Off, ulong metaOff, devi
 
 } // namespace m2d
 
-// Single-matrix dense matmul2d kernels (BF16 or F32 activations, 6 buffers: no unused dummy input binding).
+// Single-matrix dense matmul2d kernels (BF16 or F32 activations).
 // Grid: (N / 32, splits, 1), Group: (256, 1, 1).
 template <uint TYPE, bool ROW8>
 kernel void dense_m2d_bf(device const uchar *W [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
