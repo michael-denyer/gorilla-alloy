@@ -18,6 +18,7 @@
 #include "../src/engine.hpp"
 #include "../src/gguf.hpp"
 #include "../src/json.hpp"
+#include "../src/kernel_args.h"
 #include "../src/lookup.hpp"
 #include "../src/prefill.hpp"
 #include "../src/safetensors.hpp"
@@ -25,11 +26,14 @@
 #include "../src/tokenizer.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
-#include <sstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -41,9 +45,16 @@ namespace {
 constexpr uint32_t kNarrowLow = 95744;
 constexpr uint32_t kNarrowHigh = 248000;
 constexpr uint32_t kCaptureWidth = DraftModel::kCaptureWidth;
-constexpr uint32_t kStopA = 248044, kStopB = 248046;
 
-bool isStop(uint32_t t) { return t == kStopA || t == kStopB; }
+uint32_t parseUint32(const char *s, const char *name) {
+  if (!s || !*s || *s == '-') throw std::runtime_error(std::string("invalid ") + name + ": " + (s ? s : ""));
+  char *end = nullptr;
+  errno = 0;
+  const unsigned long long v = std::strtoull(s, &end, 10);
+  if (errno != 0 || !end || *end != '\0' || v > std::numeric_limits<uint32_t>::max())
+    throw std::runtime_error(std::string("invalid ") + name + ": " + s);
+  return uint32_t(v);
+}
 
 // Round-to-nearest-even float32 -> bfloat16 bits.
 uint16_t f32ToBf16(float x) {
@@ -61,24 +72,8 @@ void appendCapturesBf16(const float *src, uint32_t rows, std::vector<uint16_t> &
   for (size_t i = 0; i < n; ++i) dst[base + i] = f32ToBf16(src[i]);
 }
 
-std::pair<std::vector<uint32_t>, uint32_t> greedyPathLocal(const VerifyTree &t, uint32_t maxAccept,
-                                                           const uint32_t *argmax) {
-  std::vector<uint32_t> path{0};
-  uint32_t row = 0;
-  while (path.size() < maxAccept) {
-    const uint32_t tok = argmax[row];
-    bool found = false;
-    for (uint32_t r = row + 1; r < t.tokens.size(); ++r) {
-      if (t.parents[r] == int32_t(row) && t.tokens[r] == tok) {
-        path.push_back(r);
-        row = r;
-        found = true;
-        break;
-      }
-    }
-    if (!found) return {path, tok};
-  }
-  return {path, argmax[row]};
+void closeChecked(FILE *f, const std::string &path) {
+  if (std::fclose(f) != 0) throw std::runtime_error("close failed for " + path);
 }
 
 int exportIo(const std::string &ggufPath, const std::string &outPath) {
@@ -100,11 +95,13 @@ int exportIo(const std::string &ggufPath, const std::string &outPath) {
   // Pad header to 8-byte alignment with spaces.
   while (header.size() % 8 != 0) header.push_back(' ');
 
-  FILE *f = std::fopen(outPath.c_str(), "wb");
-  if (!f) throw std::runtime_error("cannot open " + outPath);
+  const std::string tmpPath = outPath + ".tmp";
+  FILE *f = std::fopen(tmpPath.c_str(), "wb");
+  if (!f) throw std::runtime_error("cannot open " + tmpPath);
   const uint64_t hlen = header.size();
   if (std::fwrite(&hlen, 8, 1, f) != 1 || std::fwrite(header.data(), 1, header.size(), f) != header.size()) {
     std::fclose(f);
+    std::filesystem::remove(tmpPath);
     throw std::runtime_error("write header failed");
   }
 
@@ -115,13 +112,15 @@ int exportIo(const std::string &ggufPath, const std::string &outPath) {
     for (uint64_t i = 0; i < H; ++i) rowB[i] = f32ToBf16(rowF[i]);
     if (std::fwrite(rowB.data(), 2, H, f) != H) {
       std::fclose(f);
+      std::filesystem::remove(tmpPath);
       throw std::runtime_error("write row failed");
     }
   };
   for (uint64_t r = 0; r < V; ++r) writeRow(embd, r);
   for (uint64_t r = 0; r < kNarrowLow; ++r) writeRow(head, r);
   for (uint64_t r = kNarrowHigh; r < V; ++r) writeRow(head, r);
-  std::fclose(f);
+  closeChecked(f, tmpPath);
+  std::filesystem::rename(tmpPath, outPath);
   std::printf("wrote %s: embed_tokens [%llu,%llu] + narrow_head [%llu,%llu] BF16 (%.1f MiB)\n", outPath.c_str(),
               static_cast<unsigned long long>(V), static_cast<unsigned long long>(H),
               static_cast<unsigned long long>(narrowV), static_cast<unsigned long long>(H),
@@ -155,24 +154,36 @@ int exportData(const std::string &ggufPath, const std::string &metallibPath, con
   eo.maxContext = 4096;
   Engine eng(ggufPath, metallibPath, eo);
   Tokenizer tok(eng.model());
+
+  // Tokenize and validate every prompt before opening the output file.
+  std::vector<std::vector<uint32_t>> tokenized;
+  tokenized.reserve(prompts.size());
+  for (size_t idx = 0; idx < prompts.size(); ++idx) {
+    std::vector<uint32_t> ids = chatTokens(tok, prompts[idx]);
+    if (ids.size() + maxTokens + Engine::kMaxRows > eng.maxContext())
+      throw std::runtime_error("prompt " + std::to_string(idx) + " too long for maxContext=4096");
+    tokenized.push_back(std::move(ids));
+  }
+
   Safetensors draftSt(draftPath);
   DraftModel draft(eng.gpu(), draftSt, eng.model(), eng.embedding.view);
   Prefill prefill(eng);
   TreePolicy policy{};
 
-  FILE *f = std::fopen(outPath.c_str(), "wb");
-  if (!f) throw std::runtime_error("cannot open " + outPath);
-  const uint32_t hdr[3] = {1u, uint32_t(prompts.size()), kCaptureWidth};
-  if (std::fwrite("GDEX", 1, 4, f) != 4 || std::fwrite(hdr, 4, 3, f) != 3) {
+  const std::string tmpPath = outPath + ".tmp";
+  FILE *f = std::fopen(tmpPath.c_str(), "wb");
+  if (!f) throw std::runtime_error("cannot open " + tmpPath);
+  auto failFile = [&](const std::string &msg) -> void {
     std::fclose(f);
-    throw std::runtime_error("write header failed");
-  }
+    std::filesystem::remove(tmpPath);
+    throw std::runtime_error(msg);
+  };
+  const uint32_t hdr[3] = {1u, 0u, kCaptureWidth};
+  if (std::fwrite("GDEX", 1, 4, f) != 4 || std::fwrite(hdr, 4, 3, f) != 3) failFile("write header failed");
 
   uint64_t totalToks = 0;
-  for (size_t idx = 0; idx < prompts.size(); ++idx) {
-    const std::vector<uint32_t> promptIds = chatTokens(tok, prompts[idx]);
-    if (promptIds.size() + maxTokens + Engine::kMaxRows > eng.maxContext())
-      throw std::runtime_error("prompt too long for maxContext=4096");
+  for (size_t idx = 0; idx < tokenized.size(); ++idx) {
+    const std::vector<uint32_t> &promptIds = tokenized[idx];
     eng.reset();
     draft.reset();
     LookupIndex lookup;
@@ -202,13 +213,13 @@ int exportData(const std::string &ggufPath, const std::string &metallibPath, con
         },
         0, flushLastCap);
     flushLastCap();
-    if (!first) throw std::runtime_error("prefill cancelled unexpectedly");
+    if (!first) failFile("prefill cancelled unexpectedly");
 
     uint32_t next = *first;
     uint32_t generated = 0;
     bool done = (maxTokens == 0);
     if (!done) {
-      if (isStop(next)) {
+      if (isStopToken(next)) {
         done = true;
       } else {
         seqIds.push_back(next);
@@ -232,8 +243,12 @@ int exportData(const std::string &ggufPath, const std::string &metallibPath, con
       draft.proposeAhead(step, maxAccept);
       ticket.wait();
 
-      const auto [path, following] =
-          greedyPathLocal(tree, maxAccept, reinterpret_cast<const uint32_t *>(eng.s.argmax.host));
+      const uint32_t *argmax = reinterpret_cast<const uint32_t *>(eng.s.argmax.host);
+      std::vector<uint32_t> path(tree.tokens.size());
+      path.resize(acceptedPath(uint32_t(path.size()), maxAccept, tree.tokens.data(), tree.parents.data(), argmax,
+                               path.data()));
+      const uint32_t following = argmax[path.back()];
+
       // Append captures for every accepted row (aligned with seqIds[len-1] before emitting `following`).
       const float *capHost = reinterpret_cast<const float *>(eng.s.captures.host);
       for (uint32_t r : path) appendCapturesBf16(capHost + size_t(r) * kCaptureWidth, 1, seqCaps);
@@ -247,7 +262,7 @@ int exportData(const std::string &ggufPath, const std::string &metallibPath, con
       emitted.push_back(next = following);
       for (uint32_t t : emitted) {
         if (done) break;
-        if (isStop(t)) {
+        if (isStopToken(t)) {
           done = true;
           break;
         }
@@ -265,16 +280,17 @@ int exportData(const std::string &ggufPath, const std::string &metallibPath, con
     const uint32_t totalLen = std::min<uint32_t>(uint32_t(seqIds.size()), capRows);
     const uint32_t meta[2] = {uint32_t(promptIds.size()), totalLen};
     if (std::fwrite(meta, 4, 2, f) != 2 || std::fwrite(seqIds.data(), 4, totalLen, f) != totalLen ||
-        std::fwrite(seqCaps.data(), 2, size_t(totalLen) * kCaptureWidth, f) != size_t(totalLen) * kCaptureWidth) {
-      std::fclose(f);
-      throw std::runtime_error("write sequence failed");
-    }
+        std::fwrite(seqCaps.data(), 2, size_t(totalLen) * kCaptureWidth, f) != size_t(totalLen) * kCaptureWidth)
+      failFile("write sequence failed");
     totalToks += totalLen;
-    std::fprintf(stderr, "[%zu/%zu] prompt=%u gen=%u saved=%u\n", idx + 1, prompts.size(),
+    std::fprintf(stderr, "[%zu/%zu] prompt=%u gen=%u saved=%u\n", idx + 1, tokenized.size(),
                  uint32_t(promptIds.size()), generated, totalLen);
   }
-  std::fclose(f);
-  std::printf("wrote %s: %zu sequences, %llu captured tokens\n", outPath.c_str(), prompts.size(),
+  const uint32_t nSeqs = uint32_t(tokenized.size());
+  if (std::fseek(f, 8, SEEK_SET) != 0 || std::fwrite(&nSeqs, 4, 1, f) != 1) failFile("patch header failed");
+  closeChecked(f, tmpPath);
+  std::filesystem::rename(tmpPath, outPath);
+  std::printf("wrote %s: %zu sequences, %llu captured tokens\n", outPath.c_str(), tokenized.size(),
               static_cast<unsigned long long>(totalToks));
   return 0;
 }
@@ -284,14 +300,14 @@ int exportData(const std::string &ggufPath, const std::string &metallibPath, con
 int main(int argc, char **argv) {
   try {
     if (argc >= 2 && std::string(argv[1]) == "io" && argc == 4) return exportIo(argv[2], argv[3]);
-    if (argc >= 6 && std::string(argv[1]) == "data") {
+    if (argc >= 7 && std::string(argv[1]) == "data") {
       uint32_t maxTokens = 256, maxPrompts = 0;
       for (int i = 7; i < argc; ++i) {
         const std::string flag = argv[i];
         if (flag == "--max-tokens" && i + 1 < argc)
-          maxTokens = uint32_t(std::stoul(argv[++i]));
+          maxTokens = parseUint32(argv[++i], "--max-tokens");
         else if (flag == "--max-prompts" && i + 1 < argc)
-          maxPrompts = uint32_t(std::stoul(argv[++i]));
+          maxPrompts = parseUint32(argv[++i], "--max-prompts");
         else
           throw std::runtime_error("unknown flag: " + flag);
       }

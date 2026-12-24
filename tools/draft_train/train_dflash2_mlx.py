@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["mlx>=0.20", "numpy>=1.26"]
+# dependencies = ["mlx>=0.22", "numpy>=1.26"]
 # ///
 """Fine-tune DFlash2 on target-captured GDEX datasets using Apple MLX.
 
@@ -37,6 +37,7 @@ PROPOSALS = BLOCK - 1
 MASK_ID = 248077
 EPS = 1e-6
 ROPE_THETA = 1e7
+WINDOW = 2048
 NARROW_LOW = 95744
 NARROW_HIGH = 248000
 NARROW_V = NARROW_LOW + (248320 - NARROW_HIGH)
@@ -193,11 +194,11 @@ class DFlash2Layer(nn.Module):
         q_t = q.transpose(0, 2, 1, 3)  # [B, HEADS, 8, D]
 
         scores = (q_t.astype(mx.float32) @ k_rep.astype(mx.float32).transpose(0, 1, 3, 2)) / math.sqrt(HEAD_DIM)
-        # Mask: for block row r at abs pos (a+r), allow context j < a and block j <= r.
+        # Mask: for block row r at abs pos (a+r), allow context j < a within the 2,048 sliding window and block j <= r.
         ctx_j = mx.arange(s_len, dtype=mx.int32)[None, None, :]  # [1, 1, S]
-        ctx_ok = ctx_j < anchor_pos[:, None, None]  # [B, 1, S]
-        ctx_ok = mx.broadcast_to(ctx_ok, (b_sz, r_len, s_len))
         blk_r = mx.arange(r_len, dtype=mx.int32)[None, :, None]
+        anc = anchor_pos[:, None, None]
+        ctx_ok = mx.broadcast_to((ctx_j < anc) & (ctx_j + WINDOW > anc + blk_r), (b_sz, r_len, s_len))
         blk_j = mx.arange(r_len, dtype=mx.int32)[None, None, :]
         blk_ok = mx.broadcast_to(blk_j <= blk_r, (b_sz, r_len, r_len))
         valid = mx.concatenate([ctx_ok, blk_ok], axis=-1)[:, None, :, :]  # [B, 1, 8, S+8]
@@ -272,7 +273,8 @@ def load_weights_into(model: DFlash2Model, ckpt_path: Path) -> dict[str, np.ndar
     raw = read_safetensors_bf16(ckpt_path)
 
     def get_mx(name: str) -> mx.array:
-        return bf16_u16_to_mx(raw[name])
+        # Keep float32 master weights so AdamW updates don't round away in BF16; export rounds back to BF16.
+        return bf16_u16_to_mx(raw[name]).astype(mx.float32)
 
     model.fc.weight = get_mx("fc.weight")
     model.hidden_norm.weight = get_mx("hidden_norm.weight")
@@ -355,34 +357,66 @@ def export_model(model: DFlash2Model, raw_orig: dict[str, np.ndarray], out_dir: 
         shutil.copy2(src_dir / "config.json", out_dir / "config.json")
 
 
+def load_selector(
+    raw_orig: dict[str, np.ndarray],
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Load frozen candidate selector tensors (proj, pred codebook, narrow succ codebook) as float32."""
+    proj = bf16_u16_to_mx(raw_orig["candidate_selector.hidden_projection.weight"]).astype(mx.float32)
+    pred = bf16_u16_to_mx(raw_orig["candidate_selector.predecessor_codebook"]).astype(mx.float32)
+    succ_full = raw_orig["candidate_selector.successor_codebook"]
+    succ_narrow = np.concatenate([succ_full[:NARROW_LOW], succ_full[NARROW_HIGH:]], axis=0)
+    return proj, pred, bf16_u16_to_mx(succ_narrow).astype(mx.float32)
+
+
+def compute_logits(
+    normed: mx.array,
+    head_mx: mx.array,
+    prev_ids: mx.array,
+    sel_proj: mx.array,
+    sel_pred: mx.array,
+    sel_succ_narrow: mx.array,
+) -> mx.array:
+    """Head logits plus frozen candidate-selector edge score matching src/draft_ref.cpp."""
+    base = (normed @ head_mx.T).astype(mx.float32)
+    sel = normed @ sel_proj.T
+    edge = (sel * sel_pred[prev_ids]) @ sel_succ_narrow.T
+    return base + edge.astype(mx.float32)
+
+
 def eval_seqs(
     model: DFlash2Model,
     seqs: list[tuple[int, np.ndarray, np.ndarray]],
     embed_mx: mx.array,
     head_mx: mx.array,
+    sel_proj: mx.array,
+    sel_pred: mx.array,
+    sel_succ_narrow: mx.array,
     cos_tbl: mx.array,
     sin_tbl: mx.array,
     anchors_per_seq: int,
-) -> tuple[float, list[float]]:
+) -> tuple[float, list[float], int]:
     if not seqs:
-        return 0.0, [0.0] * PROPOSALS
+        return 0.0, [0.0] * PROPOSALS, 0
     mask_emb = embed_mx[MASK_ID]
     total_loss = 0.0
     total_cnt = 0
+    used_anchors = 0
     hits = [0] * PROPOSALS
     cnts = [0] * PROPOSALS
 
     for prompt_len, ids, caps_u16 in seqs:
-        max_a = len(ids) - BLOCK
+        max_a = len(ids) - BLOCK + 1
         start_a = max(1, prompt_len)
         if max_a <= start_a:
             continue
         anchors = np.linspace(start_a, max_a - 1, num=min(anchors_per_seq, max_a - start_a), dtype=np.int32)
-        caps_mx = bf16_u16_to_mx(caps_u16)
-        anc_emb = embed_mx[mx.array(ids[anchors])]
+        used_anchors += len(anchors)
+        caps_mx = bf16_u16_to_mx(caps_u16).astype(mx.float32)
+        anc_emb = embed_mx[mx.array(ids[anchors])].astype(mx.float32)
         anc_pos = mx.array(anchors, dtype=mx.int32)
-        normed = model.forward_seq(caps_mx, anc_emb, mask_emb, anc_pos, cos_tbl, sin_tbl)
-        logits = (normed @ head_mx.T).astype(mx.float32)  # [B, 7, NARROW_V]
+        normed = model.forward_seq(caps_mx, anc_emb, mask_emb.astype(mx.float32), anc_pos, cos_tbl, sin_tbl)
+        prev_ids = np.stack([ids[anchors + p] for p in range(PROPOSALS)], axis=1).astype(np.int32)
+        logits = compute_logits(normed, head_mx, mx.array(prev_ids), sel_proj, sel_pred, sel_succ_narrow)
         preds = np.array(mx.argmax(logits, axis=-1))
 
         targets = np.full((len(anchors), PROPOSALS), -1, dtype=np.int32)
@@ -401,7 +435,7 @@ def eval_seqs(
             cnts[p] += int(vm.sum())
     mean_loss = total_loss / max(1, total_cnt)
     accs = [hits[p] / max(1, cnts[p]) for p in range(PROPOSALS)]
-    return mean_loss, accs
+    return mean_loss, accs, used_anchors
 
 
 def main() -> None:
@@ -431,44 +465,62 @@ def main() -> None:
     print(f"Loaded {len(seqs)} seqs (train={len(train_set)}, eval={len(eval_set)}, max_len={max_len})")
     io_tensors = read_safetensors_bf16(args.io)
     embed_mx = bf16_u16_to_mx(io_tensors["embed_tokens"])
-    head_mx = bf16_u16_to_mx(io_tensors["narrow_head"])
+    head_mx = bf16_u16_to_mx(io_tensors["narrow_head"]).astype(mx.float32)
 
     model = DFlash2Model()
     raw_orig = load_weights_into(model, args.draft)
+    sel_proj, sel_pred, sel_succ_narrow = load_selector(raw_orig)
     cos_tbl, sin_tbl = precompute_rope(max_len)
-    mx.eval(model.parameters(), embed_mx, head_mx)
+    mx.eval(model.parameters(), embed_mx, head_mx, sel_proj, sel_pred, sel_succ_narrow)
 
     ev_set = eval_set if eval_set else train_set
-    base_loss, base_accs = eval_seqs(model, ev_set, embed_mx, head_mx, cos_tbl, sin_tbl, args.anchors_per_seq)
+    base_loss, base_accs, ev_anchors = eval_seqs(
+        model, ev_set, embed_mx, head_mx, sel_proj, sel_pred, sel_succ_narrow, cos_tbl, sin_tbl, args.anchors_per_seq
+    )
+    if ev_anchors == 0:
+        raise SystemExit("no usable eval anchors (sequences shorter than prompt_len + 8)")
     print(f"baseline eval loss={base_loss:.4f}  p0..6 top1={[round(100 * a, 1) for a in base_accs]}%")
     if args.verify_only:
         return
 
-    mask_emb = embed_mx[MASK_ID]
+    mask_emb = embed_mx[MASK_ID].astype(mx.float32)
 
-    def loss_fn(m: DFlash2Model, caps_mx: mx.array, anc_emb: mx.array, anc_pos: mx.array, tgt: mx.array, w: mx.array):
+    def loss_fn(
+        m: DFlash2Model,
+        caps_mx: mx.array,
+        anc_emb: mx.array,
+        anc_pos: mx.array,
+        prev_ids: mx.array,
+        tgt: mx.array,
+        w: mx.array,
+    ):
         normed = m.forward_seq(caps_mx, anc_emb, mask_emb, anc_pos, cos_tbl, sin_tbl)
-        logits = (normed @ head_mx.T).astype(mx.float32)
+        logits = compute_logits(normed, head_mx, prev_ids, sel_proj, sel_pred, sel_succ_narrow)
         ce = nn.losses.cross_entropy(logits, tgt, reduction="none")
         denom = mx.maximum(mx.sum(w), mx.array(1.0, dtype=mx.float32))
         return mx.sum(ce * w) / denom
 
     loss_and_grad = nn.value_and_grad(model, loss_fn)
-    total_steps = args.epochs * len(train_set)
+    usable_train = sum(1 for prompt_len, ids, _ in train_set if len(ids) - BLOCK + 1 > max(1, prompt_len))
+    if usable_train == 0:
+        raise SystemExit("no usable training anchors (sequences shorter than prompt_len + 8)")
+    total_steps = args.epochs * usable_train
     lr_sched = optim.cosine_decay(args.lr, max(1, total_steps))
-    opt = optim.AdamW(learning_rate=lr_sched, weight_decay=0.01)
+    opt = optim.AdamW(learning_rate=lr_sched, weight_decay=0.01, bias_correction=True)
 
     step = 0
     for epoch in range(args.epochs):
         ep_loss = 0.0
+        ep_steps = 0
         for i in rng.permutation(len(train_set)):
             prompt_len, ids, caps_u16 = train_set[int(i)]
-            max_a = len(ids) - BLOCK
+            max_a = len(ids) - BLOCK + 1
             start_a = max(1, prompt_len)
             if max_a <= start_a:
                 continue
             k = min(args.anchors_per_seq, max_a - start_a)
             anchors = rng.choice(np.arange(start_a, max_a, dtype=np.int32), size=k, replace=False)
+            prev_ids = np.stack([ids[anchors + p] for p in range(PROPOSALS)], axis=1).astype(np.int32)
             targets = np.full((k, PROPOSALS), -1, dtype=np.int32)
             for bi, a in enumerate(anchors):
                 for p in range(PROPOSALS):
@@ -476,18 +528,32 @@ def main() -> None:
             valid = (targets >= 0).astype(np.float32)
             safe_t = np.where(targets >= 0, targets, 0)
 
-            caps_mx = bf16_u16_to_mx(caps_u16)
-            anc_emb = embed_mx[mx.array(ids[anchors])]
+            caps_mx = bf16_u16_to_mx(caps_u16).astype(mx.float32)
+            anc_emb = embed_mx[mx.array(ids[anchors])].astype(mx.float32)
             anc_pos = mx.array(anchors, dtype=mx.int32)
-            loss, grads = loss_and_grad(model, caps_mx, anc_emb, anc_pos, mx.array(safe_t), mx.array(valid))
+            loss, grads = loss_and_grad(
+                model, caps_mx, anc_emb, anc_pos, mx.array(prev_ids), mx.array(safe_t), mx.array(valid)
+            )
             grads, _ = optim.clip_grad_norm(grads, max_norm=1.0)
             opt.update(model, grads)
             mx.eval(model.parameters(), opt.state, loss)
             ep_loss += float(loss.item())
+            ep_steps += 1
             step += 1
-        ev_loss, ev_accs = eval_seqs(model, ev_set, embed_mx, head_mx, cos_tbl, sin_tbl, args.anchors_per_seq)
+        ev_loss, ev_accs, _ = eval_seqs(
+            model,
+            ev_set,
+            embed_mx,
+            head_mx,
+            sel_proj,
+            sel_pred,
+            sel_succ_narrow,
+            cos_tbl,
+            sin_tbl,
+            args.anchors_per_seq,
+        )
         print(
-            f"epoch {epoch + 1}/{args.epochs} (step {step}) train_loss={ep_loss / max(1, len(train_set)):.4f} "
+            f"epoch {epoch + 1}/{args.epochs} (step {step}) train_loss={ep_loss / max(1, ep_steps):.4f} "
             f"eval_loss={ev_loss:.4f}  p0..6 top1={[round(100 * a, 1) for a in ev_accs]}%"
         )
 

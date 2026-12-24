@@ -1,6 +1,6 @@
 # Fine-tuning DFlash2 for `gorilla-alloy`
 
-On `Qwen4-35B-A3B-Ora-3.5bpw`, stock DFlash2 accepts `62–82%` of drafts on `code`, `json`, `math`, and `edit`, but only **`24.9%` on `prose`**. This directory provides a minimal end-to-end MLX fine-tuning pipeline directly against the quantized target's own captures and greedy tokens.
+On `Qwen4-35B-A3B-Ora-3.5bpw`, stock DFlash2 accepts far fewer draft tokens on `prose` than on `code`, `json`, `math`, or `edit` (see `docs/results.md`, e.g. `v0.2.0`: `2.73` tokens/cycle on `prose` vs `4.68–6.06` on the other five prompts). This directory provides a minimal end-to-end MLX fine-tuning pipeline directly against the quantized target's own captures and greedy tokens.
 
 ## Files
 
@@ -18,9 +18,10 @@ On `Qwen4-35B-A3B-Ora-3.5bpw`, stock DFlash2 accepts `62–82%` of drafts on `co
    make -j"$(sysctl -n hw.ncpu)" WERROR=-Werror build/gorilla-alloy build/gorilla-alloy.metallib build/draft_export
    ```
 
-2. Export target I/O tables once (~1.4 GiB) and capture a dataset:
+2. Export target I/O tables once (~1.31 GiB / 1,345 MiB) and capture a dataset:
 
    ```sh
+   mkdir -p /tmp/dflash_work
    GGUF=<path-to-00001-of-00002.gguf>
    DRAFT=<path-to-stock-DFlash2-model.safetensors>
 
@@ -50,5 +51,7 @@ On `Qwen4-35B-A3B-Ora-3.5bpw`, stock DFlash2 accepts `62–82%` of drafts on `co
 ## Notes
 
 - Only tokens in DFlash2's narrow vocabulary (`[0..95743] ∪ [248000..248319]`) contribute to the cross-entropy loss; out-of-range tokens are masked out.
-- `candidate_selector.predecessor_codebook`, `candidate_selector.successor_codebook`, and `candidate_selector.hidden_projection.weight` stay frozen and are copied verbatim into the output checkpoint.
+- `candidate_selector.predecessor_codebook`, `candidate_selector.successor_codebook`, and `candidate_selector.hidden_projection.weight` stay frozen and are copied verbatim into the output checkpoint. The trainer includes the frozen edge score term alongside the narrow head logits during both loss computation and reported top-1 accuracy.
+- Training loads BF16 weights into float32 master copies (so small AdamW updates are not rounded away) and rounds back to BF16 on export. Because `gorilla-alloy` packs the draft to 4-bit at load time, judge real gains with `bench` rather than trainer loss alone.
+- Captures cost `20.5 KB` per token, and `train_dflash2_mlx.py` currently loads the full `GDEX` file into RAM (~12 GB disk and RAM for ~2,000 prompts).
 - A weaker or fine-tuned draft can only change speed (acceptance rate), never greedy or sampled target output.
