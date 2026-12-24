@@ -63,14 +63,14 @@ inline void decode_chunk<GGML_IQ4_XS>(device const uchar *g0, device const uchar
   hi = half4(half2(float2(lut[b.z]) * sc), half2(float2(lut[b.w]) * sc));
 }
 
-template <>
-inline void decode_chunk<GGML_Q5_K>(device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort jg,
-                                    ushort j, threadgroup const half2 *, thread half4 &lo, thread half4 &hi) {
+template <bool JG_LT4>
+inline void decode_q5k(device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort jg,
+                       ushort j, thread half4 &lo, thread half4 &hi) {
   const uint w0 = *(device const uint *)(g0 + (8 * j) * 16);
   const uint b1 = g1[(8 * j) * 4];
   const uint4 hdr = *(device const uint4 *)(gm + (8 * j) * 16);
   uint sc, mn;
-  if (jg < 4) {
+  if constexpr (JG_LT4) {
     const uint sh = 8u * jg;
     sc = (hdr.y >> sh) & 63u;
     mn = (hdr.z >> sh) & 63u;
@@ -90,6 +90,13 @@ inline void decode_chunk<GGML_Q5_K>(device const uchar *g0, device const uchar *
   const float2 c3f = float2(as_type<half2>(q5.w | 0x64006400u) - half2(1024.0h));
   lo = half4(half2(fma(c0f, float2(s), float2(m))), half2(fma(c1f, float2(s), float2(m))));
   hi = half4(half2(fma(c2f, float2(s), float2(m))), half2(fma(c3f, float2(s), float2(m))));
+}
+
+template <>
+inline void decode_chunk<GGML_Q5_K>(device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort jg,
+                                    ushort j, threadgroup const half2 *, thread half4 &lo, thread half4 &hi) {
+  if (jg < 4) decode_q5k<true>(g0, g1, gm, jg, j, lo, hi);
+  else        decode_q5k<false>(g0, g1, gm, jg, j, lo, hi);
 }
 
 template <>
@@ -196,52 +203,66 @@ inline void run_tile(device const uchar *wBase, ulong p1Off, ulong metaOff, devi
   device const float *xr0 = xF32 + ulong(row0Idx) * xStride + xy.x;
   device const float *xr1 = xF32 + ulong(row1Idx) * xStride + xy.x;
 
-  for (uint g = begin + sg; g < end; g += kSimds) {
-    device const uchar *g0 = c0 + ulong(g) * (64u * FI::P0);
-    device const uchar *g1 = c1 + ulong(g) * (64u * FI::P1);
-    device const uchar *gm = cm + ulong(g / FI::MG) * (64u * FI::MB);
+  // jg is invariant across the K loop (g steps by 8); hoist Q5_K's sub-block branch out of the loop.
+  const auto run_k = [&](auto decode_fn) {
+    for (uint g = begin + sg; g < end; g += kSimds) {
+      device const uchar *g0 = c0 + ulong(g) * (64u * FI::P0);
+      device const uchar *g1 = c1 + ulong(g) * (64u * FI::P1);
+      device const uchar *gm = cm + ulong(g / FI::MG) * (64u * FI::MB);
 #pragma unroll
-    for (ushort j = 0; j < 4; ++j) {
-      half4 lo, hi;
-      decode_chunk<TYPE>(g0, g1, gm, jg, j, fb.lut, lo, hi);
-#pragma unroll
-      for (ushort i = 0; i < 4; ++i) {
-        r0[4 * j + i] = lo[i];
-        r1[4 * j + i] = hi[i];
-      }
-    }
-    if constexpr (X_BF16) {
-      auto a0 = tensor(xBfMut + g * 32, extents<int, 16, kM>(), stContig);
-      auto a1 = tensor(xBfMut + g * 32 + 16, extents<int, 16, kM>(), stContig);
-      op.run(a0, r0, acc);
-      op.run(a1, r1, acc);
-    } else {
-      auto l0 = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
-      auto l1 = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
-      const bfloat4 b00 = bfloat4(*(device const float4 *)(xr0 + g * 32));
-      const bfloat4 b10 = bfloat4(*(device const float4 *)(xr0 + g * 32 + 16));
-      if constexpr (ROW8) {
+      for (ushort j = 0; j < 4; ++j) {
+        half4 lo, hi;
+        decode_fn(g0, g1, gm, j, lo, hi);
 #pragma unroll
         for (ushort i = 0; i < 4; ++i) {
-          l0[i] = b00[i];
-          l0[4 + i] = 0.0bf;
-          l1[i] = b10[i];
-          l1[4 + i] = 0.0bf;
+          r0[4 * j + i] = lo[i];
+          r1[4 * j + i] = hi[i];
         }
+      }
+      if constexpr (X_BF16) {
+        auto a0 = tensor(xBfMut + g * 32, extents<int, 16, kM>(), stContig);
+        auto a1 = tensor(xBfMut + g * 32 + 16, extents<int, 16, kM>(), stContig);
+        op.run(a0, r0, acc);
+        op.run(a1, r1, acc);
       } else {
-        const bfloat4 b01 = bfloat4(*(device const float4 *)(xr1 + g * 32));
-        const bfloat4 b11 = bfloat4(*(device const float4 *)(xr1 + g * 32 + 16));
+        auto l0 = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+        auto l1 = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+        const bfloat4 b00 = bfloat4(*(device const float4 *)(xr0 + g * 32));
+        const bfloat4 b10 = bfloat4(*(device const float4 *)(xr0 + g * 32 + 16));
+        if constexpr (ROW8) {
 #pragma unroll
-        for (ushort i = 0; i < 4; ++i) {
-          l0[i] = b00[i];
-          l0[4 + i] = b01[i];
-          l1[i] = b10[i];
-          l1[4 + i] = b11[i];
+          for (ushort i = 0; i < 4; ++i) {
+            l0[i] = b00[i];
+            l0[4 + i] = 0.0bf;
+            l1[i] = b10[i];
+            l1[4 + i] = 0.0bf;
+          }
+        } else {
+          const bfloat4 b01 = bfloat4(*(device const float4 *)(xr1 + g * 32));
+          const bfloat4 b11 = bfloat4(*(device const float4 *)(xr1 + g * 32 + 16));
+#pragma unroll
+          for (ushort i = 0; i < 4; ++i) {
+            l0[i] = b00[i];
+            l0[4 + i] = b01[i];
+            l1[i] = b10[i];
+            l1[4 + i] = b11[i];
+          }
         }
+        op.run(l0, r0, acc);
+        op.run(l1, r1, acc);
       }
-      op.run(l0, r0, acc);
-      op.run(l1, r1, acc);
     }
+  };
+  if constexpr (TYPE == GGML_Q5_K) {
+    if (jg < 4)
+      run_k([&](device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort j, thread half4 &lo,
+                thread half4 &hi) { decode_q5k<true>(g0, g1, gm, jg, j, lo, hi); });
+    else
+      run_k([&](device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort j, thread half4 &lo,
+                thread half4 &hi) { decode_q5k<false>(g0, g1, gm, jg, j, lo, hi); });
+  } else {
+    run_k([&](device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort j, thread half4 &lo,
+              thread half4 &hi) { decode_chunk<TYPE>(g0, g1, gm, jg, j, fb.lut, lo, hi); });
   }
 
   // Ensure all simdgroups finished reading fb.lut before overwriting fb.parts.
