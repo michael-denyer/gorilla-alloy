@@ -79,17 +79,17 @@ inline void decode_chunk<GGML_Q5_K>(device const uchar *g0, device const uchar *
     sc = (w & 0xFu) | (((hdr.y >> sh) >> 6) & 3u) << 4;
     mn = ((w >> 4) & 0xFu) | (((hdr.z >> sh) >> 6) & 3u) << 4;
   }
-  const half s = as_type<half>(ushort(hdr.x & 0xFFFFu)) * half(sc);
-  const half m = -as_type<half>(ushort(hdr.x >> 16)) * half(mn);
+  const float s = float(as_type<half>(ushort(hdr.x & 0xFFFFu))) * float(sc);
+  const float m = -float(as_type<half>(ushort(hdr.x >> 16))) * float(mn);
   const uint sp = (b1 & 0x55u) | ((b1 & 0xAAu) << 15);
   const uint4 q5 = ((uint4(w0) >> uint4(0, 4, 8, 12)) & 0x000F000Fu) |
                    (((uint4(sp) >> uint4(0, 2, 4, 6)) & 0x00010001u) << 4);
-  const half2 c0 = as_type<half2>(q5.x | 0x64006400u) - half2(1024.0h);
-  const half2 c1 = as_type<half2>(q5.y | 0x64006400u) - half2(1024.0h);
-  const half2 c2 = as_type<half2>(q5.z | 0x64006400u) - half2(1024.0h);
-  const half2 c3 = as_type<half2>(q5.w | 0x64006400u) - half2(1024.0h);
-  lo = half4(fma(c0, half2(s), half2(m)), fma(c1, half2(s), half2(m)));
-  hi = half4(fma(c2, half2(s), half2(m)), fma(c3, half2(s), half2(m)));
+  const float2 c0f = float2(as_type<half2>(q5.x | 0x64006400u) - half2(1024.0h));
+  const float2 c1f = float2(as_type<half2>(q5.y | 0x64006400u) - half2(1024.0h));
+  const float2 c2f = float2(as_type<half2>(q5.z | 0x64006400u) - half2(1024.0h));
+  const float2 c3f = float2(as_type<half2>(q5.w | 0x64006400u) - half2(1024.0h));
+  lo = half4(half2(fma(c0f, float2(s), float2(m))), half2(fma(c1f, float2(s), float2(m))));
+  hi = half4(half2(fma(c2f, float2(s), float2(m))), half2(fma(c3f, float2(s), float2(m))));
 }
 
 template <>
