@@ -17,7 +17,8 @@ struct GenerationStats {
   double draftTime = 0, buildTime = 0, verifyTime = 0;
   double verifyGpuTime = 0; // the verify steps' GPU time, first command buffer's start to the last's end, seconds
   uint32_t lookupCycles = 0, lookupAccepted = 0; // cycles the lookup chain added rows, tokens accepted on them
-  bool stopped = false;                           // ended at a stop token
+  uint32_t onlineCostRejected = 0;               // adaptive onlineCost samples outside bounds checks
+  bool stopped = false;                          // ended at a stop token
   bool cancelled = false;                         // ended because emit or beforeChunk returned false
 };
 

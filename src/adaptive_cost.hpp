@@ -25,10 +25,11 @@ double verifyCostAboveBase(const AdaptiveCostParams &params, uint32_t verifyRows
 // Selects the prefix size T* in [minRows+1 .. estimates.size()] maximizing
 // expected tokens/cycle divided by priced step cost.
 uint32_t selectAdaptiveRows(const std::vector<double> &estimates, const AdaptiveCostParams &params,
-                            double baseCostRatio, double rowCostRatio);
+                            double baseCostRatio);
 
 // EMA update of adaptiveBase from a measured verifyGpu / draft ratio; returns updated base.
+// When `accepted` is non-null, sets *accepted to whether the sample passed the bounds checks.
 double updateAdaptiveBase(double currentBase, const AdaptiveCostParams &params, uint32_t verifyRows,
-                          double verifyGpuSec, double draftSec, double rowCostRatio);
+                          double verifyGpuSec, double draftSec, bool *accepted = nullptr);
 
 } // namespace q4e
