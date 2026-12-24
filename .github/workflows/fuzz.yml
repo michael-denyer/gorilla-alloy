@@ -2,6 +2,8 @@ name: Fuzz
 
 on:
   pull_request:
+    # Keep in sync with the docs-only exclusion list in .github/workflows/ci.yml.
+    # Do not mark "Fuzz targets" as a required check, or docs-only PRs stay pending.
     paths-ignore:
       - "**.md"
       - "docs/**"

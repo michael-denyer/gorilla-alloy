@@ -93,13 +93,6 @@ inline void decode_q5k(device const uchar *g0, device const uchar *g1, device co
 }
 
 template <>
-inline void decode_chunk<GGML_Q5_K>(device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort jg,
-                                    ushort j, threadgroup const half2 *, thread half4 &lo, thread half4 &hi) {
-  if (jg < 4) decode_q5k<true>(g0, g1, gm, jg, j, lo, hi);
-  else        decode_q5k<false>(g0, g1, gm, jg, j, lo, hi);
-}
-
-template <>
 inline void decode_chunk<GGML_Q6_K>(device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort jg,
                                     ushort j, threadgroup const half2 *, thread half4 &lo, thread half4 &hi) {
   const uint w0 = *(device const uint *)(g0 + (8 * j) * 16);
@@ -204,7 +197,7 @@ inline void run_tile(device const uchar *wBase, ulong p1Off, ulong metaOff, devi
   device const float *xr1 = xF32 + ulong(row1Idx) * xStride + xy.x;
 
   // jg is invariant across the K loop (g steps by 8); hoist Q5_K's sub-block branch out of the loop.
-  const auto run_k = [&](auto decode_fn) {
+  const auto run_k = [&](auto jgLt4) {
     for (uint g = begin + sg; g < end; g += kSimds) {
       device const uchar *g0 = c0 + ulong(g) * (64u * FI::P0);
       device const uchar *g1 = c1 + ulong(g) * (64u * FI::P1);
@@ -212,7 +205,8 @@ inline void run_tile(device const uchar *wBase, ulong p1Off, ulong metaOff, devi
 #pragma unroll
       for (ushort j = 0; j < 4; ++j) {
         half4 lo, hi;
-        decode_fn(g0, g1, gm, j, lo, hi);
+        if constexpr (TYPE == GGML_Q5_K) decode_q5k<decltype(jgLt4)::value>(g0, g1, gm, jg, j, lo, hi);
+        else decode_chunk<TYPE>(g0, g1, gm, jg, j, fb.lut, lo, hi);
 #pragma unroll
         for (ushort i = 0; i < 4; ++i) {
           r0[4 * j + i] = lo[i];
@@ -253,17 +247,8 @@ inline void run_tile(device const uchar *wBase, ulong p1Off, ulong metaOff, devi
       }
     }
   };
-  if constexpr (TYPE == GGML_Q5_K) {
-    if (jg < 4)
-      run_k([&](device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort j, thread half4 &lo,
-                thread half4 &hi) { decode_q5k<true>(g0, g1, gm, jg, j, lo, hi); });
-    else
-      run_k([&](device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort j, thread half4 &lo,
-                thread half4 &hi) { decode_q5k<false>(g0, g1, gm, jg, j, lo, hi); });
-  } else {
-    run_k([&](device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort j, thread half4 &lo,
-              thread half4 &hi) { decode_chunk<TYPE>(g0, g1, gm, jg, j, fb.lut, lo, hi); });
-  }
+  if (TYPE != GGML_Q5_K || jg < 4) run_k(true_type{});
+  else run_k(false_type{});
 
   // Ensure all simdgroups finished reading fb.lut before overwriting fb.parts.
   if constexpr (TYPE == GGML_IQ4_XS) threadgroup_barrier(mem_flags::mem_threadgroup);

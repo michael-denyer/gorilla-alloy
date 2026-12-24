@@ -163,7 +163,8 @@ void probeDenseM2d(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelProb
   constexpr uint32_t R = 8, K = 256, N = 64;
   const std::vector<float> x = eighths(rng, R * K);
   const BufView xBf = bf16ProbeBuffer(gpu, x), xF32 = f32ProbeBuffer(gpu, x), unused = probeBuffer(gpu, 16);
-  for (const auto &[type, bf] : {std::pair{GgmlType::Q6_K, true}, std::pair{GgmlType::BF16, false}}) {
+  for (const auto &[type, bf] :
+       {std::pair{GgmlType::Q5_K, true}, std::pair{GgmlType::Q6_K, true}, std::pair{GgmlType::BF16, false}}) {
     const DenseProbeMatrix m = denseProbeMatrix(gpu, type, K, N, rng);
     KernelProbe p{"dense_m2d_" + std::to_string(uint32_t(type)) + (bf ? "_bf_r8" : "_f32_r8"),
                   probeBuffer(gpu, R * N * 4), false, std::vector<float>(R * N), 1e-3};

@@ -21,9 +21,6 @@ struct MatmulArgs {
   u32 yStride;     // floats between Y vectors
   u32 accumulate;  // Y += instead of Y =
   u32 round;       // round outputs to bf16
-  u32 kSlices;     // mma: 128-value K slices per split, writing partial sums (0: no split)
-  u32 splits;      // mma_reduce: partial sums to add
-  u64 partStride;  // mma, mma_reduce: floats between splits' partial sums
 };
 
 // The MoE router's groups: expert e's slots are groups[257 + groups[e] .. 257 + groups[e + 1]);

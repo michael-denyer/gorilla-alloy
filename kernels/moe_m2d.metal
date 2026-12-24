@@ -508,7 +508,7 @@ inline uint2 m2d_mma_lane(uint lane) {
 
 // Fused exact BF16->FP32 router matmul (simdgroup_float8x8, 8 in-TG K-splits) + shared-expert scalar gate
 // + last-TG parallel top-8 routing (ties to the lower id), shared+routed grouping, indirect grid,
-// and counter zeroing. Reads xBf16 directly (dense_m2d_hc_up_mix guarantees s.x == float(s.xBf16)).
+// and counter zeroing. Reads xBf16 directly.
 // Grid: (32), group: (256). Each TG owns 8 experts; its 8 simdgroups split K=2048 into 8x256 chunks and
 // reduce in deterministic order 0..7 (100% exact BF16->FP32, 100% batch-invariant across T=1..16).
 template <uint T>

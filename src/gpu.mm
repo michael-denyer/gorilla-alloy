@@ -28,11 +28,6 @@ BufView Gpu::wrap(void *base, uint64_t bytes) {
   return {b, 0, static_cast<uint8_t *>(base)};
 }
 
-BufView Gpu::partials() {
-  if (!partials_.buffer) partials_ = alloc(kPartialBytes, "matmul partial sums");
-  return partials_;
-}
-
 BufView Gpu::alloc(uint64_t bytes, const char *label) {
   id<MTLBuffer> b = [device_ newBufferWithLength:std::max<uint64_t>(bytes, 16) options:MTLResourceStorageModeShared];
   if (!b) throw std::runtime_error("buffer allocation failed");

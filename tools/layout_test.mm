@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
   try {
     Gpu good(argv[1]), bad(argv[2]);
     int failed = 0;
-    for (const Check &check : {Check{"decoding", checkDecodeKernels, 3}, Check{"draft", checkDraftKernels, 4},
+    for (const Check &check : {Check{"decoding", checkDecodeKernels, 4}, Check{"draft", checkDraftKernels, 4},
                                Check{"prompt", checkPrefillKernels, 3}}) {
       const std::string own = complaint(check, good), other = complaint(check, bad);
       const bool ok = own.empty() && kernelsNamed(other) == check.kernels;

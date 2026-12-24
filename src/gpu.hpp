@@ -35,13 +35,9 @@ public:
   id device() const { return device_; }
   id queue() const { return queue_; }
   uint64_t allocatedBytes() const { return allocated_; }
-  // Scratch for split matmuls' partial sums (Encoder::matmul), allocated on first use.
-  static constexpr uint64_t kPartialBytes = 1 << 20;
-  BufView partials();
 
   // While profiling, every Encoder dispatch runs in a command buffer of its
-  // own and adds its GPU time to kernelTimes, under its kernel's name (and a
-  // matmul's weight, without the block number).
+  // own and adds its GPU time to kernelTimes, under its kernel's name.
   struct KernelTime {
     uint64_t calls = 0;
     double seconds = 0;
@@ -58,7 +54,6 @@ private:
   std::unordered_map<std::string, id> pipelines_;
   std::vector<id> owned_;
   uint64_t allocated_ = 0;
-  BufView partials_;
 };
 
 // Throws if the GPU reported an error for a command buffer that has completed.
