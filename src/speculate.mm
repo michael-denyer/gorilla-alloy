@@ -28,7 +28,7 @@ void probabilities(const DraftModel::Lattice &l, uint32_t p, uint32_t pred, doub
   for (uint32_t c = 0; c < C; ++c) q[c] /= mass;
 }
 
-// The longest path along which each row holds the target's own next token, and the token after it.
+// The longest path along which each row holds the target's own next token and no stop token, and the token after it.
 TreeSampleResult greedyPath(const VerifyTree &tree, uint32_t most, const uint32_t *next) {
   std::vector<uint32_t> path(tree.tokens.size());
   path.resize(acceptedPath(uint32_t(path.size()), most, tree.tokens.data(), tree.parents.data(), next, path.data()));
