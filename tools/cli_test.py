@@ -37,6 +37,7 @@ CASES = [
     ("spec hi", {**HOME, "Q4E_MAX_CONTEXT": "131,072"}, "Q4E_MAX_CONTEXT: not a valid number: 131,072"),
     ("serve", {**HOME, "GORILLA_ALLOY_MAX_CONTEXT": "4295032832"}, "GORILLA_ALLOY_MAX_CONTEXT: not a valid number"),
     ("bench", {**HOME, "GORILLA_ALLOY_MAX_CONTEXT": "0", "Q4E_MAX_CONTEXT": "auto"}, "Q4E_MAX_CONTEXT: not a valid"),
+    ("greedy hi", {**HOME, "GORILLA_ALLOY_MAX_CONTEXT": "", "Q4E_MAX_CONTEXT": ""}, "cannot open /nowhere/"),
     # A bad value is not read when a setting that comes before it counts.
     ("greedy hi", {**HOME, "GORILLA_ALLOY_MAX_CONTEXT": "4096", "Q4E_MAX_CONTEXT": "auto"}, "cannot open /nowhere/"),
     ("greedy hi --max-context 4096", {**HOME, "GORILLA_ALLOY_MAX_CONTEXT": "128k"}, "cannot open /nowhere/"),

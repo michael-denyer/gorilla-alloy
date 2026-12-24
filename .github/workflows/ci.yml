@@ -96,7 +96,7 @@ jobs:
         run: |
           clang-tidy --config-file=.clang-tidy \
             src/*.cpp tools/*.cpp \
-            -- -std=c++20 -Wall -Wextra -Wno-unused-parameter -DGORILLA_ALLOY_VERSION='"0.2.0"'
+            -- -std=c++20 -Wall -Wextra -Wno-unused-parameter -DGORILLA_ALLOY_VERSION='"0.3.0"'
 
   # Runs only what needs neither the 15 GB model nor a Metal 4 GPU. Run
   # `make test` on an Apple Silicon Mac for the kernel and decoding checks.
