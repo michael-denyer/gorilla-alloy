@@ -79,6 +79,14 @@ template <class T> T nonNegative(const std::string &name, const std::string &tex
   return value;
 }
 
+// 0 when neither the flag nor a variable sets it. A variable that is empty or 0 counts as not set.
+uint32_t maxContext() {
+  uint32_t length = gMaxContext;
+  for (const char *name : {"GORILLA_ALLOY_MAX_CONTEXT", "Q4E_MAX_CONTEXT"})
+    if (const char *value = std::getenv(name); value && *value && !length) length = number<uint32_t>(name, value);
+  return length;
+}
+
 bool zeroOrOne(const std::string &name, const std::string &text) {
   if (text != "0" && text != "1") throw std::runtime_error(name + ": not 0 or 1: " + text);
   return text == "1";
@@ -505,7 +513,7 @@ int greedy(const char *argv0, const std::string &text, uint32_t count, const Sam
   sampling.validate();
   const bool sampleMode = !sampling.isGreedy();
   EngineOptions eo;
-  eo.maxContext = gMaxContext;
+  eo.maxContext = maxContext();
   eo.useCache = !gNoCache;
   eo.cacheDir = gCacheDir;
   Engine engine(modelPath(), metallibPath(argv0), eo);
@@ -567,7 +575,7 @@ TreePolicy policyArgs(const std::vector<std::string> &args, size_t at) {
 int spec(const char *argv0, const std::string &text, int count, const TreePolicy &policy,
          const SamplingParams &sampling) {
   EngineOptions eo;
-  eo.maxContext = gMaxContext;
+  eo.maxContext = maxContext();
   eo.useCache = !gNoCache;
   eo.cacheDir = gCacheDir;
   Engine engine(modelPath(), metallibPath(argv0), eo);
@@ -636,7 +644,7 @@ int bench(const char *argv0, int argc, char **argv) {
   }
   o.sampling.validate();
   EngineOptions eo;
-  eo.maxContext = gMaxContext;
+  eo.maxContext = maxContext();
   eo.useCache = !gNoCache;
   eo.cacheDir = gCacheDir;
   Engine engine(modelPath(), metallibPath(argv0), eo);
@@ -650,7 +658,7 @@ int serve(const char *argv0, int argc, char **argv) {
   o.modelPath = modelPath();
   o.draftPath = draftPath();
   o.metallibPath = metallibPath(argv0);
-  o.maxContext = gMaxContext;
+  o.maxContext = maxContext();
   if (gNoCache) ::setenv("GORILLA_ALLOY_NO_CACHE", "1", 1);
   if (!gCacheDir.empty()) ::setenv("GORILLA_ALLOY_CACHE_DIR", gCacheDir.c_str(), 1);
   for (int i = 0; i < argc; ++i) {

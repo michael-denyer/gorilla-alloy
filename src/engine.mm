@@ -309,9 +309,6 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
                                ? uint32_t(model_->metaU("qwen4exp.context_length"))
                                : 1048576u;
   uint32_t reqCtx = options_.maxContext;
-  for (const char *var : {"GORILLA_ALLOY_MAX_CONTEXT", "Q4E_MAX_CONTEXT"}) {
-    if (const char *envCtx = std::getenv(var); envCtx && !reqCtx) reqCtx = uint32_t(std::strtoul(envCtx, nullptr, 10));
-  }
   if (!reqCtx) reqCtx = kDefaultMaxContext;
   if (reqCtx > ggufCtx)
     throw std::runtime_error("max-context " + std::to_string(reqCtx) + " exceeds model context_length " +
