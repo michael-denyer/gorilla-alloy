@@ -31,14 +31,17 @@ struct TreePolicy {
   uint32_t lookupRows = Engine::kMaxRows - 1;
   // Adaptive VerifyBudget-style row selection (off by default until proven a
   // clear clock-normalized win). Prices each verify row T in units of draft time:
-  //   cost(T) = draftOverheadRatio + baseCostRatio + rowCostRatio * T + expertCostScale * E(T)
+  //   cost(T) = draftOverheadRatio + baseCostRatio + rowCostRatio * T
+  //           + expertCostScale * E(T) + (T > 8 ? r16CostRatio : 0)
   // where E(T) models expected distinct routed experts per layer.
+  // Defaults fit the interleaved M5 Pro T=1..16 curve (RMS 0.137 drafts vs 2.304 linear).
   bool adaptive = false;
   uint32_t minRows = 2;             // minimum draft rows when adaptive (T >= minRows + 1)
-  float baseCostRatio = 9.315f;     // fixed verify cost / draft time (from v/d curve)
-  float rowCostRatio = 0.535f;      // linear per-row verify cost / draft time
+  float baseCostRatio = 6.317f;     // fixed dense/attn/GDN/shared verify cost / draft time
+  float rowCostRatio = 0.0f;        // optional linear per-row verify cost / draft time
   float draftOverheadRatio = 1.17f; // draft + tree + host overhead / draft time
-  float expertCostScale = 0.0f;     // optional distinct-expert byte cost / draft time per expert/layer
+  float expertCostScale = 0.1585f;  // distinct-expert read cost / draft time per expert/layer
+  float r16CostRatio = 0.529f;      // extra step cost / draft time when T > 8 enters _r16 kernels
   // When true, logs chosen verify row counts per cycle into GenerationStats.
   bool onlineCost = true;           // blend online measured verifyGpu/draft ratio into baseCostRatio
 };
@@ -53,7 +56,7 @@ struct VerifyTree {
 };
 
 // Predicts expected distinct routed experts per layer for T verify rows (fit to
-// real step_profile measurements: E(1)=8.0, E(8)=31.3, E(11)=37.6, E(16)=43.0).
+// interleaved M5 Pro measurements: E(1)=8.0, E(8)=31.5, E(12)=40.0, E(16)=46.4).
 double expectedExpertsPerLayer(uint32_t verifyRows);
 
 // Selects the prefix size T* in [minRows+1 .. tree.tokens.size()] maximizing

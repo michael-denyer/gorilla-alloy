@@ -59,10 +59,10 @@ LookupAgreement tokenAgreement(uint32_t token, uint32_t depth, const DraftModel:
 } // namespace
 
 double expectedExpertsPerLayer(uint32_t verifyRows) {
-  // Smooth coupon-collector fit: 256 * (1 - (1 - 8/256)^p), calibrated to
-  // E(1)=8.0, E(8)=31.3, E(11)=37.6, E(16)=43.0 with effective correlation exponent.
+  // Smooth coupon-collector fit: 256 * (1 - (1 - 8/256)^(T^alpha)), calibrated to
+  // interleaved T=1..16 measurements (RMS 0.73 experts; E(1)=8.0, E(8)=31.0 vs 31.5, E(16)=47.6 vs 46.4).
   if (verifyRows <= 1) return 8.0;
-  constexpr double kAlpha = 0.652;
+  constexpr double kAlpha = 0.674;
   const double eff = std::pow(double(verifyRows), kAlpha);
   return 256.0 * (1.0 - std::pow(1.0 - 8.0 / 256.0, eff));
 }
@@ -81,7 +81,9 @@ uint32_t selectAdaptiveRows(const VerifyTree &tree, const TreePolicy &policy, do
     const double expCost = policy.expertCostScale > 0.0f
                                ? double(policy.expertCostScale) * expectedExpertsPerLayer(T)
                                : 0.0;
-    const double cost = double(policy.draftOverheadRatio) + baseCostRatio + rowCostRatio * double(T) + expCost;
+    const double r16Cost = (T > 8u) ? double(policy.r16CostRatio) : 0.0;
+    const double cost =
+        double(policy.draftOverheadRatio) + baseCostRatio + rowCostRatio * double(T) + expCost + r16Cost;
     const double score = cost > 0.0 ? (cumYield / cost) : 0.0;
     if (score > bestScore) {
       bestScore = score;
@@ -347,7 +349,8 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     const double expCost = policy.expertCostScale > 0.0f
                                ? double(policy.expertCostScale) * expectedExpertsPerLayer(T)
                                : 0.0;
-    const double sampleBase = ratio - adaptiveSlope * double(T) - expCost;
+    const double r16Cost = (T > 8u) ? double(policy.r16CostRatio) : 0.0;
+    const double sampleBase = ratio - adaptiveSlope * double(T) - expCost - r16Cost;
     if (sampleBase > 2.0 && sampleBase < 30.0) adaptiveBase = 0.85 * adaptiveBase + 0.15 * sampleBase;
   };
 
