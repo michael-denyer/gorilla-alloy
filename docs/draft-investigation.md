@@ -173,7 +173,27 @@ Using `tools/train_dflash2_kd.py` (FP32 master weights, BF16 autocast, `batch_an
 | `raw_top1` pruned out of tree-7 | **53** | 70 (+17) | 69 (+16) | **55 (+2)** |
 | `sel_top1` pruned out of tree-7 | **59** | 89 (+30) | 78 (+19) | 74 (+15) |
 
-**Key lesson:** Only 500 steps (~4,000 anchors, 1.6% of `kd_clean_250k`) already improved candidate recall (`out_top16_in_narrow: 132 → 118–124`) and pushed `prose p0` above `blk.40` MTP (`62.1% → 63.3%`, top-4 `85.7% → 87.1%`), **and** demonstrated that logit/edge scale preservation is mandatory when dropping into `buildVerify`'s fixed `kPrior`. Scaling KD+QAT on a larger on-policy corpus (1–2M tokens, 1× H100) or testing the **1-layer gated RMS-rescaled vertical loop** (Rank 3) are the two clear paths to clearing the `+0.20 acc/cyc` Go gate.
+**Key lesson:** Only 500 steps (~4,000 anchors, 1.6% of `kd_clean_250k`) already improved candidate recall (`out_top16_in_narrow: 132 → 118–124`) and pushed `prose p0` above `blk.40` MTP (`62.1% → 63.3%`, top-4 `85.7% → 87.1%`), **and** demonstrated that logit/edge scale preservation is mandatory when dropping into `buildVerify`'s fixed `kPrior`.
+
+### Option A: Controlled 1-Layer Loop Ablation (480 Disjoint Held-Out Anchors)
+
+To test Rank 3 before writing any Metal kernels, we ran three matched 500-step arms on `kd_clean_250k` (`lr=1.5e-5`, `--freeze-codebooks`, `onpolicy_weight=8.0`, `prose_weight=2.5`, `sel_weight=0.10`, `ce_weight=0.10`, no QAT) and evaluated all of them on **480 disjoint held-out anchors** (`80/cat × 6` from `kd_200k`'s `onpolicy_heldout_*` rows):
+
+- **`none`:** 0-loop KD control (0 extra params, 0 extra latency).
+- **`rms_gate`:** Recurloop-style 1-layer vertical loop re-running Layer 4 (`27.7 MB` AF4G64) with gated RMS-rescaled hidden feedback (`2048→128→2048`, +0.53M params) on `[anchor, MASK×7]`.
+- **`soft_emb`:** Causal two-pass refinement re-running Layer 4 after injecting pass-1's top-16 soft predicted token embeddings (`tokens[a+1..a+6]`) into masked rows `2..7` (+8.39M params).
+
+| Arm (`480` held-out anchors) | Extra cost (est.) | `KL` | `CE` | `sel_CE` | `sel_ch` | `p1` top-1 / sel | `prose p1_sel` | `prose sel_ch` | `prose o4` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `base_0` (step 0) | 0 ms | 2.4969 | 2.6569 | 1.6307 | **3.656** | — | 52.5% | 1.950 | 2.900 |
+| `none` (0-loop KD control) | 0 ms | 2.2109 | 2.4021 | 1.3997 | 3.642 | `69.1 / 72.7%` | 51.2% | **2.013** | **2.925** |
+| `rms_gate` (L4 loop on `<|MASK|>`) | ~+0.15–0.30 ms | 2.2077 | 2.4049 | 1.3808 | 3.583 | `68.9 / 73.1%` | 50.0% | 1.887 | 2.875 |
+| **`soft_emb`** (causal pass-1 emb → rows `2..7`) | ~+0.65–0.85 ms | **2.1405** | **2.3814** | **1.3616** | 3.646 | **`70.8 / 73.5%`** | **`53.8%`** | 2.000 | **2.925** |
+
+**Option A conclusion:**
+1. **`rms_gate` is a clean NO-GO:** Re-running Layer 4 on the same `<|MASK|>` inputs barely moved `KL` (**−0.0032**) and hurt acceptance (`sel_ch: 3.642 → 3.583`, `prose sel_ch: 2.013 → 1.887`). Do not implement a pure vertical loop over `<|MASK|>` in Metal.
+2. **`soft_emb` confirms the real mechanism:** Causally shifting pass-1 predicted token embeddings into rows `2..7` dropped `KL` by **−0.0704** (22× more than `rms_gate`), lifted `p1` unary top-1 by **+1.7 pp** (`69.1% → 70.8%`), and lifted `prose p1_sel` by **+2.6 pp** (`51.2% → 53.8%`). However, re-running the full 123 MB narrow head for pass 1 costs ~+0.65–0.85 ms/cyc (~+0.17–0.22 acc/cyc break-even), and `p6` regressed (`58.8% → 54.8%`) after only 500 steps due to cascading pass-1 errors.
+3. **Gate before writing Metal kernels:** Only implement `soft_emb` in `src/draft.mm` if a longer training run (1–2M tokens, H100) using a **cheap low-rank/bottleneck pass-1 head** clears **+0.25 acc/cyc offline over `none`** without regressing `p4..p6`.
 
 ### Training & Stop/Go Gate (Not Yet Run)
 
