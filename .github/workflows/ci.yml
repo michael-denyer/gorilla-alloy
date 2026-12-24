@@ -12,6 +12,51 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Gate heavy jobs so docs-only PRs skip Xcode/sanitizers/clang-tidy and
+  # non-packaging PRs skip tarball and DMG builds (push to main runs everything).
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      packaging: ${{ steps.filter.outputs.packaging }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: filter
+        name: Classify changed paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "packaging=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(git diff --name-only "$BASE_SHA" HEAD)
+          code=false
+          packaging=false
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              *.md|docs/*) ;;
+              *) code=true ;;
+            esac
+            case "$f" in
+              packaging/*|Formula/*|Makefile|.github/workflows/ci.yml) packaging=true ;;
+            esac
+          done <<EOF
+          $files
+          EOF
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "packaging=$packaging" >> "$GITHUB_OUTPUT"
+
   # Every hook in .pre-commit-config.yaml, so a hook added there gates CI too.
   hooks:
     name: Hooks
@@ -44,6 +89,8 @@ jobs:
 
   sanitizers:
     name: Sanitizers (Linux)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -78,6 +125,8 @@ jobs:
 
   cpp-lint:
     name: C++ static analysis
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -102,6 +151,8 @@ jobs:
   # `make test` on an Apple Silicon Mac for the kernel and decoding checks.
   build:
     name: Build and model-free tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: xcode-27
     timeout-minutes: 30
     permissions:
@@ -138,11 +189,13 @@ jobs:
       - name: Test the DMG's installer
         run: python3 tools/install_test.py
       - name: Package the release tarball and run its binary
+        if: needs.changes.outputs.packaging == 'true'
         run: |
           make WERROR=-Werror release-tarball
           tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP" --strip-components=1
           "$RUNNER_TEMP/bin/gorilla-alloy" --version
       - name: Build and verify the DMG
+        if: needs.changes.outputs.packaging == 'true'
         run: |
           make WERROR=-Werror dmg
           dmg_mount="$RUNNER_TEMP/dmg-mount"
