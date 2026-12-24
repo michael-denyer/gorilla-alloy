@@ -62,7 +62,7 @@ $(BUILD)/gorilla-alloy: $(BUILD)/obj/src/main.o $(ENGINE)
 $(TOOLS): $(BUILD)/%: $(BUILD)/obj/tools/%.o $(ENGINE)
 	$(CXX) $(CXXFLAGS) $(FRAMEWORKS) -o $@ $^
 
-test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/server_proto_test $(BUILD)/sampling_prop_test $(BUILD)/dequant_prop_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/layout_test $(BUILD)/prefill_check $(BUILD)/draft_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
+test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/adaptive_cost_test $(BUILD)/parser_test $(BUILD)/server_proto_test $(BUILD)/sampling_prop_test $(BUILD)/dequant_prop_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/ane_test $(BUILD)/layout_test $(BUILD)/prefill_check $(BUILD)/draft_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
 	@printf 'Hello, world!\0<|im_start|>user\n2 + 2 = 4\n<|im_end|>\0日本語テスト 🚀' > $(BUILD)/tok_smoke.in
 	@printf '9419 11 1814 0\n248045 846 198 17 478 220 17 283 220 19 198 248046\n247359 181801 10838 248 222\n' > $(BUILD)/tok_smoke.exp
 	@(printf '\0'; printf 'banana%.0s' $$(seq 7000)) >> $(BUILD)/tok_smoke.in
@@ -70,6 +70,7 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/parser_test $(BUILD)/serve
 	ulimit -t 5; $(BUILD)/tok_test $(GGUF) $(BUILD)/tok_smoke.in > $(BUILD)/tok_smoke.out
 	diff -u $(BUILD)/tok_smoke.exp $(BUILD)/tok_smoke.out
 	$(BUILD)/lookup_test
+	$(BUILD)/adaptive_cost_test
 	$(BUILD)/parser_test
 	$(BUILD)/server_proto_test
 	$(BUILD)/sampling_prop_test
