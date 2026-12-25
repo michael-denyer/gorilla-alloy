@@ -366,5 +366,166 @@ class TestBalancedPrompts(unittest.TestCase):
                 )
 
 
+class TestTrainerV2Helpers(unittest.TestCase):
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_top16_selector_loss_injects_missing_target_and_grads_sel_proj(self) -> None:
+        mx.set_default_device(mx.cpu)
+        mx.random.seed(123)
+        b_sz, p_len, h_dim, v_dim, sel_dim = 2, tdm.PROPOSALS, 32, 64, 16
+        normed = mx.random.normal((b_sz, p_len, h_dim))
+        head = mx.random.normal((v_dim, h_dim))
+        sel_proj_w = mx.random.normal((sel_dim, h_dim))
+        sel_pred = mx.random.normal((v_dim, sel_dim))
+        sel_succ = mx.random.normal((v_dim, sel_dim))
+        prev_ids = mx.zeros((b_sz, p_len), dtype=mx.int32)
+        # Force target to the worst base-logit token so target injection into slot 0 is exercised.
+        base_now = np.array(normed @ head.T)
+        worst_tgt = mx.array(np.argmin(base_now, axis=-1).astype(np.int32))
+        valid_w = mx.ones((b_sz, p_len), dtype=mx.float32)
+
+        def fn(sp_w, nrm):
+            tot, b_l, s_l, l_s, e_s = tdm.compute_top16_selector_loss(
+                nrm, head, sp_w, sel_pred, sel_succ, prev_ids, worst_tgt, valid_w, sel_weight=1.0
+            )
+            return tot, (b_l, s_l, l_s, e_s)
+
+        (tot, (b_l, s_l, l_s, e_s)), (g_sp, g_nrm) = mx.value_and_grad(fn, argnums=(0, 1))(sel_proj_w, normed)
+        mx.eval(tot, b_l, s_l, l_s, e_s, g_sp, g_nrm)
+        self.assertTrue(np.isfinite(float(tot.item())))
+        self.assertGreater(float(b_l.item()), 0.0)
+        self.assertGreater(float(s_l.item()), 0.0)
+        self.assertGreater(float(l_s.item()), 0.0)
+        self.assertGreater(float(e_s.item()), 0.0)
+        self.assertGreater(float(mx.abs(g_sp).sum().item()), 0.0, "sel_proj must receive non-zero gradient")
+        self.assertGreater(float(mx.abs(g_nrm).sum().item()), 0.0)
+
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_af4g32_quantize_dequant_matches_reference_formula(self) -> None:
+        mx.set_default_device(mx.cpu)
+        rng = np.random.default_rng(7)
+        w_np = rng.normal(0.0, 0.25, size=(12, 64)).astype(np.float32)
+        q_mx = tdm.quantize_af4g32_dequant(mx.array(w_np), chunk_rows=5)
+        mx.eval(q_mx)
+        q_np = np.array(q_mx)
+        self.assertEqual(q_np.shape, w_np.shape)
+        # Verify exact match against per-32-group FP16 (min, step) reference.
+        for r in range(w_np.shape[0]):
+            for g in range(2):
+                sl = w_np[r, g * 32 : (g + 1) * 32]
+                mn = float(sl.min())
+                step = max((float(sl.max()) - mn) / 15.0, 1e-7)
+                code = np.clip(np.round((sl - mn) / step), 0.0, 15.0)
+                ref = code * float(np.float16(step)) + float(np.float16(mn))
+                np.testing.assert_allclose(q_np[r, g * 32 : (g + 1) * 32], ref, rtol=1e-5, atol=1e-5)
+
+    @unittest.skipUnless(mx is not None, "mlx not installed; run with `uv run`")
+    def test_warmup_cosine_lr_schedule(self) -> None:
+        mx.set_default_device(mx.cpu)
+        sched = tdm.make_lr_schedule(1e-4, total_steps=100, warmup_frac=0.1)
+        lr0 = float(sched(0).item())
+        lr5 = float(sched(5).item())
+        lr10 = float(sched(10).item())
+        lr55 = float(sched(55).item())
+        lr99 = float(sched(99).item())
+        self.assertAlmostEqual(lr0, 0.0, places=7)
+        self.assertAlmostEqual(lr5, 5e-5, places=6)
+        self.assertAlmostEqual(lr10, 1e-4, places=6)
+        self.assertGreater(lr55, lr99)
+        self.assertLess(lr55, lr10)
+        self.assertLess(lr99, 1e-5)
+
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_full_loss_mode_updates_sel_proj_and_matches_joint_ce(self) -> None:
+        mx.set_default_device(mx.cpu)
+        mx.random.seed(99)
+        b_sz, p_len, h_dim, v_dim, sel_dim = 2, tdm.PROPOSALS, 32, 48, 16
+        normed = mx.random.normal((b_sz, p_len, h_dim)).astype(mx.bfloat16)
+        head = mx.random.normal((v_dim, h_dim)).astype(mx.bfloat16)
+        sel_proj_w = mx.random.normal((sel_dim, h_dim))
+        sel_pred = mx.random.normal((v_dim, sel_dim))
+        sel_succ = mx.random.normal((v_dim, sel_dim)).astype(mx.bfloat16)
+        prev_ids = mx.zeros((b_sz, p_len), dtype=mx.int32)
+        tgt = mx.array(np.arange(b_sz * p_len, dtype=np.int32).reshape(b_sz, p_len) % v_dim)
+        valid_w = mx.ones((b_sz, p_len), dtype=mx.float32)
+
+        def fn(sp_w, nrm):
+            tot, b_l, s_l, l_s, e_s = tdm.compute_dflash_loss(
+                nrm,
+                head,
+                sp_w,
+                sel_pred,
+                sel_succ,
+                prev_ids,
+                tgt,
+                valid_w,
+                loss_mode="full",
+                base_weight=0.0,
+                sel_weight=1.0,
+            )
+            return tot, (b_l, s_l, l_s, e_s)
+
+        (tot, (b_l, s_l, l_s, e_s)), (g_sp, g_nrm) = mx.value_and_grad(fn, argnums=(0, 1))(sel_proj_w, normed)
+        mx.eval(tot, b_l, s_l, l_s, e_s, g_sp, g_nrm)
+        self.assertAlmostEqual(float(tot.item()), float(s_l.item()), places=5)
+        self.assertGreater(float(mx.abs(g_sp).sum().item()), 0.0)
+        self.assertGreater(float(mx.abs(g_nrm).sum().item()), 0.0)
+
+    @unittest.skipUnless(np is not None, "numpy not installed; run with `uv run`")
+    def test_multi_gdex_dataset_concatenation_and_empty_shard(self) -> None:
+        seqs_a = [(1, [10, 11, 12], [[1] * tdm.CAPTURE_W for _ in range(3)])]
+        seqs_b: list[tuple[int, list[int], list[list[int]]]] = []
+        seqs_c = [
+            (2, [20, 21, 22, 23], [[2] * tdm.CAPTURE_W for _ in range(4)]),
+            (1, [30, 31], [[3] * tdm.CAPTURE_W for _ in range(2)]),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            pa, pb, pc = Path(td) / "a.bin", Path(td) / "b.bin", Path(td) / "c.bin"
+            write_gdex_v1(pa, seqs_a)
+            write_gdex_v1(pb, seqs_b)
+            write_gdex_v1(pc, seqs_c)
+            with tdm.load_gdex_many([pa, pb, pc]) as ds:
+                self.assertEqual(len(ds), 3)
+                self.assertEqual(len(ds.entries), 3)
+                self.assertEqual(ds[0][1].tolist(), [10, 11, 12])
+                self.assertEqual(ds[1][1].tolist(), [20, 21, 22, 23])
+                self.assertEqual(ds[-1][1].tolist(), [30, 31])
+                self.assertEqual([item[0] for item in ds], [1, 2, 1])
+                with self.assertRaises(IndexError):
+                    _ = ds[3]
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                _ = ds[0]
+
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_export_updates_sel_proj_atomically(self) -> None:
+        mx.set_default_device(mx.cpu)
+        model = tdm.DFlash2Model()
+        # Populate raw_orig with zeros for all keys expected by export_model plus a sentinel frozen codebook.
+        raw_orig: dict[str, np.ndarray] = {
+            "fc.weight": np.zeros((tdm.H, tdm.CAPTURE_W), dtype=np.uint16),
+            "hidden_norm.weight": np.zeros((tdm.H,), dtype=np.uint16),
+            "norm.weight": np.zeros((tdm.H,), dtype=np.uint16),
+            "candidate_selector.hidden_projection.weight": np.zeros((tdm.SEL_DIM, tdm.H), dtype=np.uint16),
+            "candidate_selector.predecessor_codebook": np.full((4, tdm.SEL_DIM), 0x3F80, dtype=np.uint16),
+        }
+        # Set sel_proj to 2.0 (BF16 = 0x4000) and verify export writes it while leaving frozen codebook intact.
+        model.sel_proj.weight = mx.full((tdm.SEL_DIM, tdm.H), 2.0, dtype=mx.float32)
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            src_dir = Path(td) / "src"
+            src_dir.mkdir()
+            tdm.export_model(model, raw_orig, out_dir, src_dir)
+            self.assertFalse((out_dir / "model.safetensors.tmp").exists())
+            reloaded = tdm.read_safetensors_bf16(out_dir / "model.safetensors")
+            self.assertTrue(np.all(reloaded["candidate_selector.hidden_projection.weight"] == 0x4000))
+            self.assertTrue(np.all(reloaded["candidate_selector.predecessor_codebook"] == 0x3F80))
+
+            # Verify 50/50 weight soup averages updated tensors (0.0 and 2.0 -> 1.0 = 0x3F80) while leaving frozen intact.
+            soup_dir = Path(td) / "soup"
+            tdm.export_model(model, raw_orig, soup_dir, src_dir, soup_alpha=0.5)
+            reloaded_soup = tdm.read_safetensors_bf16(soup_dir / "model.safetensors")
+            self.assertTrue(np.all(reloaded_soup["candidate_selector.hidden_projection.weight"] == 0x3F80))
+            self.assertTrue(np.all(reloaded_soup["candidate_selector.predecessor_codebook"] == 0x3F80))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

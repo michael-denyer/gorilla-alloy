@@ -5,15 +5,19 @@
 # ///
 """Fine-tune DFlash2 on target-captured GDEX datasets using Apple MLX.
 
-Matches src/draft_ref.cpp exactly (5 layers, NeoX RoPE theta=1e7, dynamic 2-tap
-group-16 attention/MLP conv with residual stage 1, GQA 16Q/2KV, SwiGLU 6144,
-frozen target embedding + narrow LM head). Writes a drop-in 81-tensor BF16
-model.safetensors compatible with `gorilla-alloy --draft <out>/model.safetensors`.
+Matches src/draft_ref.cpp and src/draft.mm exactly (5 layers, NeoX RoPE
+theta=1e7, dynamic 2-tap group-16 attention/MLP conv with residual stage 1,
+GQA 16Q/2KV via fast SDPA, SwiGLU 6144, trainable candidate_selector
+hidden_projection with full-vocab or top-16 selector loss, frozen target
+embedding + optional AF4G32-simulated narrow LM head). Writes an atomic drop-in
+81-tensor BF16 model.safetensors compatible with
+`gorilla-alloy --draft <out>/model.safetensors`.
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import shutil
@@ -32,10 +36,12 @@ try:
     import mlx.core as mx
     import mlx.optimizers as optim
     from mlx import nn
+    from mlx.utils import tree_map
 except ImportError:
     mx = None  # type: ignore[assignment]
     optim = None  # type: ignore[assignment]
     nn = None  # type: ignore[assignment]
+    tree_map = None  # type: ignore[assignment]
 
 H = 2048
 HEADS = 16
@@ -43,9 +49,11 @@ KV_HEADS = 2
 HEAD_DIM = 128
 KV_DIM = KV_HEADS * HEAD_DIM
 INTER = 6144
+SEL_DIM = 256
 LAYERS = 5
 BLOCK = 8
 PROPOSALS = BLOCK - 1
+TOP_K_CANDS = 16
 MASK_ID = 248077
 EPS = 1e-6
 ROPE_THETA = 1e7
@@ -159,6 +167,66 @@ def load_gdex(path: Path) -> GdexDataset:
     return GdexDataset(path)
 
 
+class MultiGdexDataset:
+    """Read-only concatenation of one or more GDEX v1 shard files."""
+
+    def __init__(self, paths: Sequence[Path]) -> None:
+        if not paths:
+            raise ValueError("at least one GDEX path is required")
+        self.datasets: list[GdexDataset] = []
+        try:
+            for p in paths:
+                self.datasets.append(GdexDataset(Path(p)))
+        except Exception:
+            for ds in self.datasets:
+                ds.close()
+            raise
+        self.entries: list[GdexEntry] = [e for ds in self.datasets for e in ds.entries]
+        self._active: list[GdexDataset] = []
+        self._offsets: list[int] = []
+        total = 0
+        for ds in self.datasets:
+            if len(ds) > 0:
+                self._active.append(ds)
+                self._offsets.append(total)
+                total += len(ds)
+        self._total = total
+        self._closed = False
+
+    def __len__(self) -> int:
+        return self._total
+
+    def __getitem__(self, idx: int) -> tuple[int, np.ndarray, np.ndarray]:
+        if self._closed:
+            raise RuntimeError("GDEX dataset is closed")
+        if idx < 0:
+            idx += self._total
+        if idx < 0 or idx >= self._total:
+            raise IndexError(f"GDEX sequence index out of range: {idx}")
+        shard_idx = bisect.bisect_right(self._offsets, idx) - 1
+        return self._active[shard_idx][idx - self._offsets[shard_idx]]
+
+    def __iter__(self):
+        for i in range(self._total):
+            yield self[i]
+
+    def close(self) -> None:
+        self._closed = True
+        for ds in self.datasets:
+            ds.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+def load_gdex_many(paths: Sequence[Path]) -> MultiGdexDataset:
+    """Open one or more GDEX v1 shard files as a unified read-only dataset."""
+    return MultiGdexDataset(paths)
+
+
 def sliding_window_mask(
     anchor_pos: int,
     s_len: int,
@@ -185,10 +253,58 @@ def to_narrow_target(token_id: int) -> int:
     return -1
 
 
+def quantize_af4g32_dequant(w: mx.array, chunk_rows: int = 16384) -> mx.array:
+    """Simulate runtime AF4G32 quantization (32-weight groups, FP16 min/step, 4-bit codes).
+
+    Matches packAf4G32TileRowF32 in src/draft.mm so the frozen narrow head seen during
+    training matches the 4-bit quantized head executed on GPU at inference time.
+    """
+    orig_shape = w.shape
+    if orig_shape[-1] % 32 != 0:
+        raise ValueError(f"AF4G32 requires last dim divisible by 32, got {orig_shape[-1]}")
+
+    def quant_block(blk: mx.array) -> mx.array:
+        shape = blk.shape
+        wf = blk.astype(mx.float32).reshape(*shape[:-1], shape[-1] // 32, 32)
+        mn = mx.min(wf, axis=-1, keepdims=True)
+        mx_v = mx.max(wf, axis=-1, keepdims=True)
+        step = mx.maximum((mx_v - mn) / 15.0, mx.array(1e-7, dtype=mx.float32))
+        code = mx.clip(mx.round((wf - mn) / step), 0.0, 15.0)
+        step_h = step.astype(mx.float16).astype(mx.float32)
+        mn_h = mn.astype(mx.float16).astype(mx.float32)
+        return (code * step_h + mn_h).reshape(shape)
+
+    if len(orig_shape) == 2 and orig_shape[0] > chunk_rows:
+        parts = []
+        for start in range(0, orig_shape[0], chunk_rows):
+            part = quant_block(w[start : start + chunk_rows]).astype(w.dtype)
+            mx.eval(part)
+            parts.append(part)
+        return mx.concatenate(parts, axis=0)
+    return quant_block(w).astype(w.dtype)
+
+
+def make_lr_schedule(lr: float, total_steps: int, warmup_frac: float = 0.05):
+    """Linear warmup from 0 -> lr followed by cosine decay to 0."""
+    total = max(1, int(total_steps))
+    if warmup_frac <= 0.0 or total <= 1:
+        return optim.cosine_decay(lr, total)
+    warmup = min(total - 1, max(1, round(total * warmup_frac)))
+    return optim.join_schedules(
+        [optim.linear_schedule(0.0, lr, warmup), optim.cosine_decay(lr, max(1, total - warmup))],
+        [warmup],
+    )
+
+
+def _linear(x: mx.array, weight: mx.array) -> mx.array:
+    """Cast FP32 master weights to activation dtype so BF16 compute preserves FP32 updates."""
+    return x @ weight.astype(x.dtype).T
+
+
 def rms_norm(x: mx.array, w: mx.array) -> mx.array:
     xf = x.astype(mx.float32)
     inv = mx.rsqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + EPS)
-    return (xf * inv).astype(x.dtype) * w
+    return (xf * inv).astype(x.dtype) * w.astype(x.dtype)
 
 
 def precompute_rope(max_pos: int) -> tuple[mx.array, mx.array]:
@@ -203,9 +319,7 @@ def apply_neox_rope(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
     xf = x.astype(mx.float32)
     a = xf[..., :64]
     b = xf[..., 64:]
-    c = cos
-    s = sin
-    out = mx.concatenate([a * c - b * s, b * c + a * s], axis=-1)
+    out = mx.concatenate([a * cos - b * sin, b * cos + a * sin], axis=-1)
     return out.astype(x.dtype)
 
 
@@ -218,12 +332,13 @@ def dyn_conv(
 ) -> mx.array:
     """inp: [B, R, H], dyn: [B, R, 512], base: [2, 2, H], res: [B, R, H] | None."""
     b_sz, r_len, _ = inp.shape
-    w0 = base[stage, 0][None, None, :] + mx.repeat(
+    base_d = base.astype(inp.dtype)
+    w0 = base_d[stage, 0][None, None, :] + mx.repeat(
         dyn[:, :, (2 * stage + 0) * 128 : (2 * stage + 1) * 128], 16, axis=-1
     )
     out = inp * w0
     if r_len > 1:
-        w1 = base[stage, 1][None, None, :] + mx.repeat(
+        w1 = base_d[stage, 1][None, None, :] + mx.repeat(
             dyn[:, 1:, (2 * stage + 1) * 128 : (2 * stage + 2) * 128], 16, axis=-1
         )
         tap1 = inp[:, :-1, :] * w1
@@ -243,8 +358,8 @@ if nn is not None:
             self.post_attention_layernorm = nn.RMSNorm(H, eps=EPS)
             self.q_norm = nn.RMSNorm(HEAD_DIM, eps=EPS)
             self.k_norm = nn.RMSNorm(HEAD_DIM, eps=EPS)
-            self.attn_base = mx.zeros((2, 2, H), dtype=mx.bfloat16)
-            self.mlp_base = mx.zeros((2, 2, H), dtype=mx.bfloat16)
+            self.attn_base = mx.zeros((2, 2, H), dtype=mx.float32)
+            self.mlp_base = mx.zeros((2, 2, H), dtype=mx.float32)
             self.attn_dyn = nn.Linear(H, 512, bias=False)
             self.mlp_dyn = nn.Linear(H, 512, bias=False)
             self.q_proj = nn.Linear(H, H, bias=False)
@@ -258,8 +373,8 @@ if nn is not None:
         def context_kv(self, hc: mx.array, cos_ctx: mx.array, sin_ctx: mx.array) -> tuple[mx.array, mx.array]:
             """hc: [S, H] -> K, V each [S, KV_HEADS, HEAD_DIM]."""
             s_len = hc.shape[0]
-            k = self.k_proj(hc).reshape(s_len, KV_HEADS, HEAD_DIM)
-            v = self.v_proj(hc).reshape(s_len, KV_HEADS, HEAD_DIM)
+            k = _linear(hc, self.k_proj.weight).reshape(s_len, KV_HEADS, HEAD_DIM)
+            v = _linear(hc, self.v_proj.weight).reshape(s_len, KV_HEADS, HEAD_DIM)
             k = rms_norm(k, self.k_norm.weight)
             k = apply_neox_rope(k, cos_ctx[:, None, :], sin_ctx[:, None, :])
             return k, v
@@ -278,12 +393,12 @@ if nn is not None:
             s_len = k_ctx.shape[0]
 
             x = rms_norm(h, self.input_layernorm.weight)
-            dyn = self.attn_dyn(x)
+            dyn = _linear(x, self.attn_dyn.weight)
             c = dyn_conv(0, x, dyn, self.attn_base, None)
 
-            q = self.q_proj(c).reshape(b_sz, r_len, HEADS, HEAD_DIM)
-            k_blk = self.k_proj(c).reshape(b_sz, r_len, KV_HEADS, HEAD_DIM)
-            v_blk = self.v_proj(c).reshape(b_sz, r_len, KV_HEADS, HEAD_DIM)
+            q = _linear(c, self.q_proj.weight).reshape(b_sz, r_len, HEADS, HEAD_DIM)
+            k_blk = _linear(c, self.k_proj.weight).reshape(b_sz, r_len, KV_HEADS, HEAD_DIM)
+            v_blk = _linear(c, self.v_proj.weight).reshape(b_sz, r_len, KV_HEADS, HEAD_DIM)
             q = rms_norm(q, self.q_norm.weight)
             k_blk = rms_norm(k_blk, self.k_norm.weight)
 
@@ -293,19 +408,14 @@ if nn is not None:
             q = apply_neox_rope(q, cos_b, sin_b)
             k_blk = apply_neox_rope(k_blk, cos_b, sin_b)
 
-            # Concatenate shared context K/V [1, S, KV, D] (broadcast across B) with block K/V [B, 8, KV, D].
-            k_ctx_b = mx.broadcast_to(k_ctx[None, :, :, :], (b_sz, s_len, KV_HEADS, HEAD_DIM))
-            v_ctx_b = mx.broadcast_to(v_ctx[None, :, :, :], (b_sz, s_len, KV_HEADS, HEAD_DIM))
-            k_all = mx.concatenate([k_ctx_b, k_blk], axis=1)  # [B, S+8, KV, D]
-            v_all = mx.concatenate([v_ctx_b, v_blk], axis=1)
-
-            # Repeat KV heads for GQA (16 / 2 = 8)
-            k_rep = mx.repeat(k_all, HEADS // KV_HEADS, axis=2).transpose(0, 2, 1, 3)  # [B, HEADS, S+8, D]
-            v_rep = mx.repeat(v_all, HEADS // KV_HEADS, axis=2).transpose(0, 2, 1, 3)
+            # Shared context K/V [1, S, KV, D] broadcast across B + block K/V [B, 8, KV, D].
+            k_ctx_b = mx.broadcast_to(k_ctx.astype(h.dtype)[None, :, :, :], (b_sz, s_len, KV_HEADS, HEAD_DIM))
+            v_ctx_b = mx.broadcast_to(v_ctx.astype(h.dtype)[None, :, :, :], (b_sz, s_len, KV_HEADS, HEAD_DIM))
+            k_all = mx.concatenate([k_ctx_b, k_blk], axis=1).transpose(0, 2, 1, 3)  # [B, KV_HEADS, S+8, D]
+            v_all = mx.concatenate([v_ctx_b, v_blk], axis=1).transpose(0, 2, 1, 3)
             q_t = q.transpose(0, 2, 1, 3)  # [B, HEADS, 8, D]
 
-            scores = (q_t.astype(mx.float32) @ k_rep.astype(mx.float32).transpose(0, 1, 3, 2)) / math.sqrt(HEAD_DIM)
-            # Mask: for block row r at abs pos (a+r), allow context j < a within the 2,048 sliding window and block j <= r.
+            # Mask: allow context j < anchor within the 2,048 sliding window and block j <= r.
             ctx_j = mx.arange(s_len, dtype=mx.int32)[None, None, :]  # [1, 1, S]
             blk_r = mx.arange(r_len, dtype=mx.int32)[None, :, None]
             anc = anchor_pos[:, None, None]
@@ -313,18 +423,17 @@ if nn is not None:
             blk_j = mx.arange(r_len, dtype=mx.int32)[None, None, :]
             blk_ok = mx.broadcast_to(blk_j <= blk_r, (b_sz, r_len, r_len))
             valid = mx.concatenate([ctx_ok, blk_ok], axis=-1)[:, None, :, :]  # [B, 1, 8, S+8]
-            scores = mx.where(valid, scores, mx.full(scores.shape, -1e9, dtype=mx.float32))
 
-            probs = mx.softmax(scores, axis=-1).astype(h.dtype)
-            attn = (probs @ v_rep).transpose(0, 2, 1, 3).reshape(b_sz, r_len, H)
-            o = self.o_proj(attn)
+            attn = mx.fast.scaled_dot_product_attention(q_t, k_all, v_all, scale=1.0 / math.sqrt(HEAD_DIM), mask=valid)
+            attn = attn.transpose(0, 2, 1, 3).reshape(b_sz, r_len, H)
+            o = _linear(attn, self.o_proj.weight)
             h1 = dyn_conv(1, o, dyn, self.attn_base, h)
 
             x2 = rms_norm(h1, self.post_attention_layernorm.weight)
-            dyn2 = self.mlp_dyn(x2)
+            dyn2 = _linear(x2, self.mlp_dyn.weight)
             c2 = dyn_conv(0, x2, dyn2, self.mlp_base, None)
-            act = nn.silu(self.gate_proj(c2)) * self.up_proj(c2)
-            m = self.down_proj(act)
+            act = nn.silu(_linear(c2, self.gate_proj.weight)) * _linear(c2, self.up_proj.weight)
+            m = _linear(act, self.down_proj.weight)
             return dyn_conv(1, m, dyn2, self.mlp_base, h1)
 
     class DFlash2Model(nn.Module):
@@ -333,6 +442,7 @@ if nn is not None:
             self.fc = nn.Linear(CAPTURE_W, H, bias=False)
             self.hidden_norm = nn.RMSNorm(H, eps=EPS)
             self.norm = nn.RMSNorm(H, eps=EPS)
+            self.sel_proj = nn.Linear(H, SEL_DIM, bias=False)
             self.layers = [DFlash2Layer() for _ in range(LAYERS)]
 
         def forward_seq(
@@ -344,15 +454,15 @@ if nn is not None:
             cos_tbl: mx.array,
             sin_tbl: mx.array,
         ) -> mx.array:
-            """Returns normed proposal states [B, 7, H]."""
+            """Returns normed proposal states [B, 7, H] in captures.dtype."""
             s_len = captures.shape[0]
-            hc = rms_norm(self.fc(captures), self.hidden_norm.weight)
+            hc = rms_norm(_linear(captures, self.fc.weight), self.hidden_norm.weight)
             cos_ctx = cos_tbl[:s_len]
             sin_ctx = sin_tbl[:s_len]
 
             b_sz = anchor_emb.shape[0]
-            mask_rows = mx.broadcast_to(mask_emb[None, None, :], (b_sz, PROPOSALS, H))
-            h = mx.concatenate([anchor_emb[:, None, :], mask_rows], axis=1)  # [B, 8, H]
+            mask_rows = mx.broadcast_to(mask_emb.astype(captures.dtype)[None, None, :], (b_sz, PROPOSALS, H))
+            h = mx.concatenate([anchor_emb.astype(captures.dtype)[:, None, :], mask_rows], axis=1)  # [B, 8, H]
 
             for layer in self.layers:
                 k_ctx, v_ctx = layer.context_kv(hc, cos_ctx, sin_ctx)
@@ -389,6 +499,7 @@ def load_weights_into(model: DFlash2Model, ckpt_path: Path) -> dict[str, np.ndar
     model.fc.weight = get_mx("fc.weight")
     model.hidden_norm.weight = get_mx("hidden_norm.weight")
     model.norm.weight = get_mx("norm.weight")
+    model.sel_proj.weight = get_mx("candidate_selector.hidden_projection.weight")
     for i, layer in enumerate(model.layers):
         p = f"layers.{i}."
         layer.input_layernorm.weight = get_mx(p + "input_layernorm.weight")
@@ -409,12 +520,22 @@ def load_weights_into(model: DFlash2Model, ckpt_path: Path) -> dict[str, np.ndar
     return raw
 
 
-def export_model(model: DFlash2Model, raw_orig: dict[str, np.ndarray], out_dir: Path, src_dir: Path) -> None:
+def export_model(
+    model: DFlash2Model,
+    raw_orig: dict[str, np.ndarray],
+    out_dir: Path,
+    src_dir: Path,
+    *,
+    soup_alpha: float = 1.0,
+) -> None:
+    if not (0.0 < soup_alpha <= 1.0):
+        raise ValueError(f"soup_alpha must be in (0, 1], got {soup_alpha}")
     out_dir.mkdir(parents=True, exist_ok=True)
     updated: dict[str, mx.array] = {
         "fc.weight": model.fc.weight,
         "hidden_norm.weight": model.hidden_norm.weight,
         "norm.weight": model.norm.weight,
+        "candidate_selector.hidden_projection.weight": model.sel_proj.weight,
     }
     for i, layer in enumerate(model.layers):
         p = f"layers.{i}."
@@ -438,6 +559,9 @@ def export_model(model: DFlash2Model, raw_orig: dict[str, np.ndarray], out_dir: 
     for k, arr_u16 in raw_orig.items():
         if k in updated:
             f32 = np.array(updated[k].astype(mx.float32))
+            if soup_alpha < 1.0:
+                orig_f32 = (arr_u16.astype(np.uint32) << 16).view(np.float32)
+                f32 = (np.float32(soup_alpha) * f32 + np.float32(1.0 - soup_alpha) * orig_f32).astype(np.float32)
             # Round-to-nearest-even FP32 -> BF16 uint16.
             bits = f32.view(np.uint32)
             bias = np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))
@@ -445,7 +569,6 @@ def export_model(model: DFlash2Model, raw_orig: dict[str, np.ndarray], out_dir: 
             out_tensors[k] = bf16_bits
         else:
             out_tensors[k] = arr_u16
-    # Save via raw safetensors writer with BF16 dtype header.
 
     header = {}
     offset = 0
@@ -458,60 +581,151 @@ def export_model(model: DFlash2Model, raw_orig: dict[str, np.ndarray], out_dir: 
     hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
     pad = (-len(hdr_bytes)) % 8
     hdr_bytes += b" " * pad
-    with (out_dir / "model.safetensors").open("wb") as f:
+    tmp_path = out_dir / "model.safetensors.tmp"
+    final_path = out_dir / "model.safetensors"
+    with tmp_path.open("wb") as f:
         f.write(struct.pack("<Q", len(hdr_bytes)))
         f.write(hdr_bytes)
         for k in ordered_keys:
             f.write(np.ascontiguousarray(out_tensors[k]).tobytes())
+    tmp_path.replace(final_path)
     if (src_dir / "config.json").exists():
         shutil.copy2(src_dir / "config.json", out_dir / "config.json")
 
 
-def load_selector(
-    raw_orig: dict[str, np.ndarray],
-) -> tuple[mx.array, mx.array, mx.array]:
-    """Load frozen candidate selector tensors (proj, pred codebook, narrow succ codebook) as float32."""
-    proj = bf16_u16_to_mx(raw_orig["candidate_selector.hidden_projection.weight"]).astype(mx.float32)
+def load_selector_codebooks(raw_orig: dict[str, np.ndarray]) -> tuple[mx.array, mx.array]:
+    """Load frozen candidate selector codebooks (pred [V, SEL], narrow succ [NARROW_V, SEL]) as float32."""
     pred = bf16_u16_to_mx(raw_orig["candidate_selector.predecessor_codebook"]).astype(mx.float32)
     succ_full = raw_orig["candidate_selector.successor_codebook"]
     succ_narrow = np.concatenate([succ_full[:NARROW_LOW], succ_full[NARROW_HIGH:]], axis=0)
-    return proj, pred, bf16_u16_to_mx(succ_narrow).astype(mx.float32)
+    return pred, bf16_u16_to_mx(succ_narrow).astype(mx.float32)
 
 
-def compute_logits(
+def compute_dflash_loss(
     normed: mx.array,
     head_mx: mx.array,
-    prev_ids: mx.array,
-    sel_proj: mx.array,
+    sel_proj_w: mx.array,
     sel_pred: mx.array,
     sel_succ_narrow: mx.array,
-) -> mx.array:
-    """Head logits plus frozen candidate-selector edge score matching src/draft_ref.cpp."""
-    base = (normed @ head_mx.T).astype(mx.float32)
-    sel = normed @ sel_proj.T
-    edge = (sel * sel_pred[prev_ids]) @ sel_succ_narrow.T
-    return base + edge.astype(mx.float32)
+    prev_ids: mx.array,
+    tgt: mx.array,
+    valid_w: mx.array,
+    *,
+    loss_mode: str = "top16",
+    base_weight: float = 0.25,
+    sel_weight: float = 1.0,
+    detach_unary: bool = False,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Compute DFlash2 training loss in either `top16` (candidate-restricted) or `full` (96K joint) mode.
+
+    Returns (total_loss, base_loss, sel_loss, l_std, e_std).
+    """
+    base = _linear(normed, head_mx).astype(mx.float32)  # [B, P, V_narrow]
+    denom = mx.maximum(mx.sum(valid_w), mx.array(1.0, dtype=mx.float32))
+    ce_base = nn.losses.cross_entropy(base, tgt, reduction="none")
+    base_loss = mx.sum(ce_base * valid_w) / denom
+
+    v_dim = base.shape[-1]
+    k_cands = min(TOP_K_CANDS, v_dim)
+    if k_cands < v_dim:
+        top_k = mx.stop_gradient(mx.argpartition(-base, kth=k_cands, axis=-1)[..., :k_cands])
+    else:
+        top_k = mx.stop_gradient(mx.broadcast_to(mx.arange(k_cands, dtype=mx.int32), base.shape[:-1] + (k_cands,)))
+    tgt_exp = tgt[..., None]
+    in_top = mx.any(top_k == tgt_exp, axis=-1, keepdims=True)
+    cands = mx.where(in_top, top_k, mx.concatenate([tgt_exp, top_k[..., :-1]], axis=-1))
+    labels = mx.argmax((cands == tgt_exp).astype(mx.int32), axis=-1)
+
+    unary = mx.take_along_axis(base, cands, axis=-1)  # [B, P, K]
+    sel = _linear(normed, sel_proj_w).astype(mx.float32)  # [B, P, SEL]
+    pred_v = sel_pred[prev_ids].astype(mx.float32)  # [B, P, SEL]
+    succ_v = sel_succ_narrow[cands].astype(mx.float32)  # [B, P, K, SEL]
+    edge = mx.sum((sel * pred_v)[..., None, :] * succ_v, axis=-1)  # [B, P, K]
+
+    if loss_mode == "full":
+        edge_full = ((sel * pred_v).astype(normed.dtype) @ sel_succ_narrow.astype(normed.dtype).T).astype(mx.float32)
+        joint_ce = nn.losses.cross_entropy(base + edge_full, tgt, reduction="none")
+        sel_loss = mx.sum(joint_ce * valid_w) / denom
+    elif loss_mode == "top16":
+        unary_for_sel = mx.stop_gradient(unary) if detach_unary else unary
+        sel_ce = nn.losses.cross_entropy(unary_for_sel + edge, labels, reduction="none")
+        sel_loss = mx.sum(sel_ce * valid_w) / denom
+    else:
+        raise ValueError(f"unknown loss_mode: {loss_mode!r}")
+
+    total_loss = (base_weight * base_loss if base_weight > 0.0 else 0.0) + (
+        sel_weight * sel_loss if sel_weight > 0.0 else 0.0
+    )
+
+    l_std = mx.sqrt(mx.mean((unary - mx.mean(unary)) ** 2))
+    e_std = mx.sqrt(mx.mean((edge - mx.mean(edge)) ** 2))
+    return total_loss, base_loss, sel_loss, l_std, e_std
+
+
+def compute_top16_selector_loss(
+    normed: mx.array,
+    head_mx: mx.array,
+    sel_proj_w: mx.array,
+    sel_pred: mx.array,
+    sel_succ_narrow: mx.array,
+    prev_ids: mx.array,
+    tgt: mx.array,
+    valid_w: mx.array,
+    base_weight: float = 0.25,
+    sel_weight: float = 1.0,
+    detach_unary: bool = False,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Top-16 candidate-restricted selector loss helper."""
+    return compute_dflash_loss(
+        normed,
+        head_mx,
+        sel_proj_w,
+        sel_pred,
+        sel_succ_narrow,
+        prev_ids,
+        tgt,
+        valid_w,
+        loss_mode="top16",
+        base_weight=base_weight,
+        sel_weight=sel_weight,
+        detach_unary=detach_unary,
+    )
 
 
 def eval_seqs(
     model: DFlash2Model,
-    seqs: GdexDataset | Sequence[tuple[int, np.ndarray, np.ndarray]],
+    seqs: GdexDataset | MultiGdexDataset | Sequence[tuple[int, np.ndarray, np.ndarray]],
     embed_mx: mx.array,
     head_mx: mx.array,
-    sel_proj: mx.array,
     sel_pred: mx.array,
     sel_succ_narrow: mx.array,
     cos_tbl: mx.array,
     sin_tbl: mx.array,
     anchors_per_seq: int,
+    *,
+    compute_dtype=None,
     indices: Sequence[int] | None = None,
-) -> tuple[float, list[float], int]:
+) -> dict[str, object]:
+    """Evaluate using exact runtime top-16 candidate selection + selector edge scoring."""
     if not seqs or (indices is not None and not indices):
-        return 0.0, [0.0] * PROPOSALS, 0
-    mask_emb = embed_mx[MASK_ID]
-    total_loss = 0.0
-    total_cnt = 0
+        return {
+            "base_ce": 0.0,
+            "sel_ce": 0.0,
+            "top16_rec": 0.0,
+            "accs": [0.0] * PROPOSALS,
+            "l_std": 0.0,
+            "e_std": 0.0,
+            "anchors": 0,
+        }
+    dt = compute_dtype if compute_dtype is not None else mx.float32
+    mask_emb = embed_mx[MASK_ID].astype(dt)
+    tot_base = 0.0
+    tot_sel = 0.0
+    tot_rec = 0
+    tot_cnt = 0
     used_anchors = 0
+    l_stds: list[float] = []
+    e_stds: list[float] = []
     hits = [0] * PROPOSALS
     cnts = [0] * PROPOSALS
 
@@ -523,13 +737,11 @@ def eval_seqs(
             continue
         anchors = np.linspace(start_a, max_a - 1, num=min(anchors_per_seq, max_a - start_a), dtype=np.int32)
         used_anchors += len(anchors)
-        caps_mx = bf16_u16_to_mx(caps_u16).astype(mx.float32)
-        anc_emb = embed_mx[mx.array(ids[anchors])].astype(mx.float32)
+        caps_mx = bf16_u16_to_mx(caps_u16).astype(dt)
+        anc_emb = embed_mx[mx.array(ids[anchors])].astype(dt)
         anc_pos = mx.array(anchors, dtype=mx.int32)
-        normed = model.forward_seq(caps_mx, anc_emb, mask_emb.astype(mx.float32), anc_pos, cos_tbl, sin_tbl)
-        prev_ids = np.stack([ids[anchors + p] for p in range(PROPOSALS)], axis=1).astype(np.int32)
-        logits = compute_logits(normed, head_mx, mx.array(prev_ids), sel_proj, sel_pred, sel_succ_narrow)
-        preds = np.array(mx.argmax(logits, axis=-1))
+        normed = model.forward_seq(caps_mx, anc_emb, mask_emb, anc_pos, cos_tbl, sin_tbl)
+        prev_ids_mx = mx.array(np.stack([ids[anchors + p] for p in range(PROPOSALS)], axis=1).astype(np.int32))
 
         targets = np.full((len(anchors), PROPOSALS), -1, dtype=np.int32)
         for bi, a in enumerate(anchors):
@@ -537,37 +749,148 @@ def eval_seqs(
                 targets[bi, p] = to_narrow_target(int(ids[a + 1 + p]))
         valid = targets >= 0
         safe_t = np.where(valid, targets, 0)
-        ce = nn.losses.cross_entropy(logits, mx.array(safe_t), reduction="none")
-        ce_np = np.array(ce)
-        total_loss += float((ce_np * valid).sum())
-        total_cnt += int(valid.sum())
+        tgt_mx = mx.array(safe_t, dtype=mx.int32)
+        valid_mx = mx.array(valid.astype(np.float32))
+
+        # Exact runtime decision rule: top-16 on base logits, then rerank with edge scores.
+        base = _linear(normed, head_mx).astype(mx.float32)
+        k_cands = min(TOP_K_CANDS, base.shape[-1])
+        top16 = (
+            mx.argpartition(-base, kth=k_cands, axis=-1)[..., :k_cands]
+            if k_cands < base.shape[-1]
+            else mx.broadcast_to(mx.arange(k_cands, dtype=mx.int32), base.shape[:-1] + (k_cands,))
+        )
+        in_top16 = mx.any(top16 == tgt_mx[..., None], axis=-1)
+        unary_rt = mx.take_along_axis(base, top16, axis=-1)
+        sel = _linear(normed, model.sel_proj.weight).astype(mx.float32)
+        pred_v = sel_pred[prev_ids_mx].astype(mx.float32)
+        succ_rt = sel_succ_narrow[top16].astype(mx.float32)
+        edge_rt = mx.sum((sel * pred_v)[..., None, :] * succ_rt, axis=-1)
+        best_slot = mx.argmax(unary_rt + edge_rt, axis=-1, keepdims=True)
+        preds = mx.take_along_axis(top16, best_slot, axis=-1)[..., 0]
+
+        _, b_loss, s_loss, l_s, e_s = compute_top16_selector_loss(
+            normed, head_mx, model.sel_proj.weight, sel_pred, sel_succ_narrow, prev_ids_mx, tgt_mx, valid_mx
+        )
+        mx.eval(preds, in_top16, b_loss, s_loss, l_s, e_s)
+
+        n_val = int(valid.sum())
+        tot_base += float(b_loss.item()) * n_val
+        tot_sel += float(s_loss.item()) * n_val
+        tot_rec += int((np.array(in_top16) & valid).sum())
+        tot_cnt += n_val
+        l_stds.append(float(l_s.item()))
+        e_stds.append(float(e_s.item()))
+
+        preds_np = np.array(preds)
         for p in range(PROPOSALS):
             vm = valid[:, p]
-            hits[p] += int((preds[:, p][vm] == targets[:, p][vm]).sum())
+            hits[p] += int((preds_np[:, p][vm] == targets[:, p][vm]).sum())
             cnts[p] += int(vm.sum())
-    mean_loss = total_loss / max(1, total_cnt)
-    accs = [hits[p] / max(1, cnts[p]) for p in range(PROPOSALS)]
-    return mean_loss, accs, used_anchors
+
+    return {
+        "base_ce": tot_base / max(1, tot_cnt),
+        "sel_ce": tot_sel / max(1, tot_cnt),
+        "top16_rec": tot_rec / max(1, tot_cnt),
+        "accs": [hits[p] / max(1, cnts[p]) for p in range(PROPOSALS)],
+        "l_std": float(np.mean(l_stds)) if l_stds else 0.0,
+        "e_std": float(np.mean(e_stds)) if e_stds else 0.0,
+        "anchors": used_anchors,
+    }
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--draft", type=Path, required=True, help="Stock DFlash2 model.safetensors")
     ap.add_argument("--io", type=Path, required=True, help="target_io.safetensors from `draft_export io`")
-    ap.add_argument("--data", type=Path, required=True, help="GDEX v1 file from `draft_export data`")
+    ap.add_argument(
+        "--data",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="One or more GDEX v1 files from `draft_export data`",
+    )
     ap.add_argument("--out", type=Path, default=Path("out_draft"), help="Output directory for model.safetensors")
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--warmup-frac", type=float, default=0.05, help="Linear LR warmup fraction of optimizer steps")
+    ap.add_argument("--grad-accum", type=int, default=4, help="Cross-prompt gradient accumulation micro-steps")
+    ap.add_argument(
+        "--loss-mode",
+        choices=("full", "top16"),
+        default="full",
+        help="full: joint narrow-vocab CE(base+edge); top16: candidate-restricted top-16 selector CE",
+    )
+    ap.add_argument("--base-weight", type=float, default=0.0, help="Extra weight on marginal narrow-vocab base CE")
+    ap.add_argument("--sel-weight", type=float, default=1.0, help="Weight on primary selector CE (`full` or `top16`)")
+    ap.add_argument(
+        "--detach-unary",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Stop gradient through unary logits in top16 selector CE",
+    )
+    ap.add_argument(
+        "--freeze-sel-proj",
+        action="store_true",
+        help="Keep candidate_selector.hidden_projection.weight frozen",
+    )
+    ap.add_argument(
+        "--scale-reg",
+        type=float,
+        default=0.10,
+        help="Quadratic penalty keeping (l_std, e_std) near baseline scale for TreePolicy calibration",
+    )
+    ap.add_argument(
+        "--anchor-reg",
+        type=float,
+        default=1e-3,
+        help="L2 penalty toward initial stock weights to prevent forgetting on small datasets",
+    )
+    ap.add_argument(
+        "--pos-decay", type=float, default=0.65, help="Per-proposal-position weight decay factor (e.g. 0.65 or 1.0)"
+    )
+    ap.add_argument(
+        "--soup-alpha",
+        type=float,
+        default=1.0,
+        help="Weight interpolation factor with stock weights on export (1.0 = pure fine-tuned, 0.5 = 50/50 soup)",
+    )
+    ap.add_argument("--dtype", choices=("bf16", "f32"), default="bf16", help="Activation/GEMM compute dtype")
+    ap.add_argument(
+        "--af4g32-head",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Simulate runtime AF4G32 quantization on frozen narrow LM head",
+    )
     ap.add_argument("--anchors-per-seq", type=int, default=16)
     ap.add_argument("--eval-frac", type=float, default=0.15)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--log-every", type=int, default=20, help="Log train metrics every N optimizer steps")
     ap.add_argument("--verify-only", action="store_true", help="Only run baseline eval (no weight updates)")
     args = ap.parse_args()
 
     if mx is None or np is None:
         raise SystemExit("mlx and numpy are required; run with `uv run tools/draft_train/train_dflash2_mlx.py`")
+    if args.grad_accum < 1:
+        raise SystemExit("--grad-accum must be >= 1")
+    if args.epochs < 1:
+        raise SystemExit("--epochs must be >= 1")
+    if args.base_weight < 0.0 or args.sel_weight < 0.0 or (args.base_weight == 0.0 and args.sel_weight == 0.0):
+        raise SystemExit("--base-weight and --sel-weight must be non-negative with at least one > 0")
+    if args.scale_reg < 0.0 or args.anchor_reg < 0.0:
+        raise SystemExit("--scale-reg and --anchor-reg must be >= 0")
+    if args.pos_decay <= 0.0:
+        raise SystemExit("--pos-decay must be > 0")
+    if args.anchors_per_seq < 1:
+        raise SystemExit("--anchors-per-seq must be >= 1")
+    if not (0.0 < args.soup_alpha <= 1.0):
+        raise SystemExit("--soup-alpha must be in (0, 1]")
 
-    with load_gdex(args.data) as seqs:
+    compute_dtype = mx.bfloat16 if args.dtype == "bf16" else mx.float32
+    pos_w_np = np.array([args.pos_decay**p for p in range(PROPOSALS)], dtype=np.float32)
+    pos_w_np /= float(pos_w_np.mean())
+
+    with load_gdex_many(args.data) as seqs:
         if not seqs:
             raise SystemExit("empty dataset")
         max_len = max(e.total_len for e in seqs.entries) + BLOCK
@@ -577,38 +900,59 @@ def main() -> None:
         eval_indices = [int(i) for i in order[:n_eval]]
         train_indices = [int(i) for i in order[n_eval:]] if n_eval < len(seqs) else list(range(len(seqs)))
 
-        print(f"Loaded {len(seqs)} seqs (train={len(train_indices)}, eval={len(eval_indices)}, max_len={max_len})")
+        print(
+            f"Loaded {len(seqs)} seqs from {len(args.data)} file(s) "
+            f"(train={len(train_indices)}, eval={len(eval_indices)}, max_len={max_len}, "
+            f"loss_mode={args.loss_mode}, dtype={args.dtype}, af4g32_head={args.af4g32_head}, "
+            f"grad_accum={args.grad_accum}, scale_reg={args.scale_reg}, anchor_reg={args.anchor_reg})"
+        )
         io_tensors = read_safetensors_bf16(args.io)
         embed_mx = bf16_u16_to_mx(io_tensors["embed_tokens"])
-        head_mx = bf16_u16_to_mx(io_tensors["narrow_head"]).astype(mx.float32)
+        head_mx = bf16_u16_to_mx(io_tensors["narrow_head"]).astype(compute_dtype)
+        if args.af4g32_head:
+            head_mx = quantize_af4g32_dequant(head_mx).astype(compute_dtype)
 
         model = DFlash2Model()
         raw_orig = load_weights_into(model, args.draft)
-        sel_proj, sel_pred, sel_succ_narrow = load_selector(raw_orig)
+        sel_pred, sel_succ_narrow = load_selector_codebooks(raw_orig)
+        sel_succ_narrow = sel_succ_narrow.astype(compute_dtype)
         cos_tbl, sin_tbl = precompute_rope(max_len)
-        mx.eval(model.parameters(), embed_mx, head_mx, sel_proj, sel_pred, sel_succ_narrow)
+        mx.eval(model.parameters(), embed_mx, head_mx, sel_pred, sel_succ_narrow)
 
         ev_indices = eval_indices if eval_indices else train_indices
-        base_loss, base_accs, ev_anchors = eval_seqs(
+        base_ev = eval_seqs(
             model,
             seqs,
             embed_mx,
             head_mx,
-            sel_proj,
             sel_pred,
             sel_succ_narrow,
             cos_tbl,
             sin_tbl,
             args.anchors_per_seq,
+            compute_dtype=compute_dtype,
             indices=ev_indices,
         )
-        if ev_anchors == 0:
+        if base_ev["anchors"] == 0:
             raise SystemExit("no usable eval anchors (sequences shorter than prompt_len + 8)")
-        print(f"baseline eval loss={base_loss:.4f}  p0..6 top1={[round(100 * a, 1) for a in base_accs]}%")
+        print(
+            f"baseline eval base_ce={base_ev['base_ce']:.4f} sel_ce={base_ev['sel_ce']:.4f} "
+            f"top16_rec={100 * base_ev['top16_rec']:.2f}% l_std={base_ev['l_std']:.2f} e_std={base_ev['e_std']:.2f} "
+            f"p0..6 top1={[round(100 * a, 1) for a in base_ev['accs']]}%"
+        )
         if args.verify_only:
             return
 
-        mask_emb = embed_mx[MASK_ID].astype(mx.float32)
+        mask_emb = embed_mx[MASK_ID].astype(compute_dtype)
+        if args.freeze_sel_proj:
+            model.sel_proj.freeze()
+        base_l_std = mx.array(float(base_ev["l_std"]), dtype=mx.float32)
+        base_e_std = mx.array(float(base_ev["e_std"]), dtype=mx.float32)
+        init_params = (
+            tree_map(lambda p: mx.stop_gradient(mx.array(p)), model.trainable_parameters())
+            if args.anchor_reg > 0.0
+            else None
+        )
 
         def loss_fn(
             m: DFlash2Model,
@@ -620,10 +964,36 @@ def main() -> None:
             w: mx.array,
         ):
             normed = m.forward_seq(caps_mx, anc_emb, mask_emb, anc_pos, cos_tbl, sin_tbl)
-            logits = compute_logits(normed, head_mx, prev_ids, sel_proj, sel_pred, sel_succ_narrow)
-            ce = nn.losses.cross_entropy(logits, tgt, reduction="none")
-            denom = mx.maximum(mx.sum(w), mx.array(1.0, dtype=mx.float32))
-            return mx.sum(ce * w) / denom
+            total, base_l, sel_l, l_s, e_s = compute_dflash_loss(
+                normed,
+                head_mx,
+                m.sel_proj.weight,
+                sel_pred,
+                sel_succ_narrow,
+                prev_ids,
+                tgt,
+                w,
+                loss_mode=args.loss_mode,
+                base_weight=args.base_weight,
+                sel_weight=args.sel_weight,
+                detach_unary=args.detach_unary,
+            )
+            if args.scale_reg > 0.0:
+                total = total + args.scale_reg * ((l_s - base_l_std) ** 2 + (e_s - base_e_std) ** 2)
+            if init_params is not None and args.anchor_reg > 0.0:
+                diffs = tree_map(lambda a, b: mx.sum((a - b) ** 2), m.trainable_parameters(), init_params)
+                sq = mx.array(0.0, dtype=mx.float32)
+                stack = [diffs]
+                while stack:
+                    cur = stack.pop()
+                    if isinstance(cur, dict):
+                        stack.extend(cur.values())
+                    elif isinstance(cur, list):
+                        stack.extend(cur)
+                    else:
+                        sq = sq + cur
+                total = total + 0.5 * args.anchor_reg * sq
+            return total, (base_l, sel_l, l_s, e_s)
 
         loss_and_grad = nn.value_and_grad(model, loss_fn)
         usable_train = sum(
@@ -631,14 +1001,33 @@ def main() -> None:
         )
         if usable_train == 0:
             raise SystemExit("no usable training anchors (sequences shorter than prompt_len + 8)")
-        total_steps = args.epochs * usable_train
-        lr_sched = optim.cosine_decay(args.lr, max(1, total_steps))
+        steps_per_epoch = math.ceil(usable_train / args.grad_accum)
+        total_opt_steps = args.epochs * steps_per_epoch
+        lr_sched = make_lr_schedule(args.lr, total_opt_steps, args.warmup_frac)
         opt = optim.AdamW(learning_rate=lr_sched, weight_decay=0.01, bias_correction=True)
 
-        step = 0
+        opt_step = 0
         for epoch in range(args.epochs):
             ep_loss = 0.0
-            ep_steps = 0
+            ep_base = 0.0
+            ep_sel = 0.0
+            ep_micro = 0
+            acc_grads = None
+            acc_cnt = 0
+
+            def flush_step() -> None:
+                nonlocal opt_step, acc_grads, acc_cnt
+                if acc_grads is None or acc_cnt == 0:
+                    return
+                scale = 1.0 / float(acc_cnt)
+                avg_grads = tree_map(lambda g: g * scale, acc_grads) if acc_cnt > 1 else acc_grads
+                avg_grads, _ = optim.clip_grad_norm(avg_grads, max_norm=1.0)
+                opt.update(model, avg_grads)
+                mx.eval(model.parameters(), opt.state)
+                opt_step += 1
+                acc_grads = None
+                acc_cnt = 0
+
             for pos in rng.permutation(len(train_indices)):
                 prompt_len, ids, caps_u16 = seqs[train_indices[int(pos)]]
                 max_a = len(ids) - BLOCK + 1
@@ -652,40 +1041,58 @@ def main() -> None:
                 for bi, a in enumerate(anchors):
                     for p in range(PROPOSALS):
                         targets[bi, p] = to_narrow_target(int(ids[a + 1 + p]))
-                valid = (targets >= 0).astype(np.float32)
+                valid = (targets >= 0).astype(np.float32) * pos_w_np[None, :]
                 safe_t = np.where(targets >= 0, targets, 0)
 
-                caps_mx = bf16_u16_to_mx(caps_u16).astype(mx.float32)
-                anc_emb = embed_mx[mx.array(ids[anchors])].astype(mx.float32)
+                caps_mx = bf16_u16_to_mx(caps_u16).astype(compute_dtype)
+                anc_emb = embed_mx[mx.array(ids[anchors])].astype(compute_dtype)
                 anc_pos = mx.array(anchors, dtype=mx.int32)
-                loss, grads = loss_and_grad(
+                (loss, (b_l, s_l, l_s, e_s)), grads = loss_and_grad(
                     model, caps_mx, anc_emb, anc_pos, mx.array(prev_ids), mx.array(safe_t), mx.array(valid)
                 )
-                grads, _ = optim.clip_grad_norm(grads, max_norm=1.0)
-                opt.update(model, grads)
-                mx.eval(model.parameters(), opt.state, loss)
+                acc_grads = grads if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, grads)
+                acc_cnt += 1
+                mx.eval(loss, b_l, s_l, l_s, e_s, acc_grads)
                 ep_loss += float(loss.item())
-                ep_steps += 1
-                step += 1
-            ev_loss, ev_accs, _ = eval_seqs(
+                ep_base += float(b_l.item())
+                ep_sel += float(s_l.item())
+                ep_micro += 1
+
+                if acc_cnt >= args.grad_accum:
+                    flush_step()
+                    if args.log_every > 0 and (opt_step % args.log_every == 0 or opt_step == 1):
+                        cur_lr = float(lr_sched(opt_step - 1).item())
+                        print(
+                            f"  step {opt_step}/{total_opt_steps} lr={cur_lr:.2e} "
+                            f"loss={ep_loss / ep_micro:.4f} base={ep_base / ep_micro:.4f} sel={ep_sel / ep_micro:.4f} "
+                            f"l_std={float(l_s.item()):.2f} e_std={float(e_s.item()):.2f}",
+                            flush=True,
+                        )
+            flush_step()
+
+            ev = eval_seqs(
                 model,
                 seqs,
                 embed_mx,
                 head_mx,
-                sel_proj,
                 sel_pred,
                 sel_succ_narrow,
                 cos_tbl,
                 sin_tbl,
                 args.anchors_per_seq,
+                compute_dtype=compute_dtype,
                 indices=ev_indices,
             )
             print(
-                f"epoch {epoch + 1}/{args.epochs} (step {step}) train_loss={ep_loss / max(1, ep_steps):.4f} "
-                f"eval_loss={ev_loss:.4f}  p0..6 top1={[round(100 * a, 1) for a in ev_accs]}%"
+                f"epoch {epoch + 1}/{args.epochs} (opt_step {opt_step}) "
+                f"train_base={ep_base / max(1, ep_micro):.4f} train_sel={ep_sel / max(1, ep_micro):.4f} "
+                f"eval_base={ev['base_ce']:.4f} eval_sel={ev['sel_ce']:.4f} "
+                f"top16_rec={100 * ev['top16_rec']:.2f}% l_std={ev['l_std']:.2f} e_std={ev['e_std']:.2f} "
+                f"p0..6 top1={[round(100 * a, 1) for a in ev['accs']]}%",
+                flush=True,
             )
 
-        export_model(model, raw_orig, args.out, args.draft.parent)
+        export_model(model, raw_orig, args.out, args.draft.parent, soup_alpha=args.soup_alpha)
         print(f"saved fine-tuned draft to {args.out / 'model.safetensors'}")
 
 
