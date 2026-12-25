@@ -463,7 +463,7 @@ void Prefill::ple(Encoder &enc, uint32_t pos0, uint32_t rows) {
 }
 
 void Prefill::ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t convInHalf, uint32_t qsaPendHalf,
-                          bool isFinal, bool wantCaptures) {
+                          bool isFinal, bool wantCaptures, bool allRowsHead) {
   const uint32_t vocab = Engine::kVocab;
   const BufView tokChunk{allTokens_.buffer, allTokens_.offset + uint64_t(pos0) * 4ull, nullptr};
   enc.dispatchThreads("prefill_hc_init", {eng_.embedding.view, tokChunk, streams_}, sz(2048, rows), sz(256, 1),
@@ -481,7 +481,7 @@ void Prefill::ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t c
       attention(enc, L, pos0, rows, qsaPendHalf);
     else
       gdn(enc, L, rows, convInHalf);
-    if (L + 1u == Engine::kLayers) {
+    if (L + 1u == Engine::kLayers && !allRowsHead) {
       if (isFinal) {
         const uint32_t lastRow = rows - 1u;
         enc.dispatchThreads("prefill_copy_last_row",
@@ -498,9 +498,57 @@ void Prefill::ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t c
     if (L == 0) enc.dispatchThreads("prefill_hc_combine", {streams_, branchBf_, w1_}, sz(2048, rows), sz(256, 1));
     if (L == 1 || L == 20) enc.flush();
   }
-  if (isFinal) {
+  if (allRowsHead) {
+    hcNorm(enc, eng_.finalHyper, rows, true, w1_, w0_);
+    hcDownUp(enc, eng_.finalHyper, rows);
+  } else if (isFinal) {
     eng_.head(enc, 1);
   }
+}
+
+void Prefill::extract(const uint32_t *tokens, uint32_t count, uint32_t chunkSize,
+                      const std::function<void(uint32_t pos0, uint32_t rows, const float *captures)> &onCaptures,
+                      const std::function<void(uint32_t pos0, uint32_t rows, const uint16_t *logitsBf16)> &onLogits) {
+  if (count == 0) throw std::runtime_error("prefill extract: empty sequence");
+  if (eng_.position() != 0 || eng_.fold() != 0) throw std::runtime_error("prefill extract: requires reset engine");
+  if (count > eng_.maxContext()) throw std::runtime_error("prefill extract: sequence exceeds max context");
+  if (chunkSize == 0) chunkSize = kMaxChunk;
+  chunkSize = std::max<uint32_t>(1u, std::min<uint32_t>(chunkSize, kMaxChunk));
+
+  ensureTokens(count);
+  std::memcpy(allTokens_.host, tokens, uint64_t(count) * sizeof(uint32_t));
+  const PlaneViews outW = fromDense(eng_.output);
+  if (!outW) throw std::runtime_error("prefill extract: output.weight has no DenseM2d view");
+
+  constexpr uint32_t kHeadBatch = 64u;
+  if (onLogits && !kdHeadBuf_.buffer)
+    kdHeadBuf_ = eng_.gpu().alloc(uint64_t(kHeadBatch) * Engine::kVocab * 2ull, "pf-kd-head");
+  const uint32_t nChunks = ceilDiv(count, chunkSize);
+  const uint32_t initHalf = eng_.parity() ^ 1u;
+  uint32_t convInHalf = initHalf;
+  uint32_t pos0 = 0;
+  for (uint32_t c = 0; c < nChunks; ++c) {
+    const uint32_t rows = std::min(chunkSize, count - pos0);
+    {
+      Encoder enc(eng_);
+      ingestChunk(enc, pos0, rows, convInHalf, initHalf, false, bool(onCaptures), true);
+      enc.finish();
+    }
+    if (onCaptures) onCaptures(pos0, rows, reinterpret_cast<const float *>(captures_.host));
+    if (onLogits) {
+      for (uint32_t r0 = 0; r0 < rows; r0 += kHeadBatch) {
+        const uint32_t b = std::min(kHeadBatch, rows - r0);
+        const BufView xSub{xBf_.buffer, xBf_.offset + uint64_t(r0) * 2048ull * 2ull, nullptr};
+        Encoder enc(eng_);
+        dispatchDense(enc, outW, xSub, kdHeadBuf_, b, 2048u, Engine::kVocab, false);
+        enc.finish();
+        onLogits(pos0 + r0, b, reinterpret_cast<const uint16_t *>(kdHeadBuf_.host));
+      }
+    }
+    pos0 += rows;
+    convInHalf ^= 1u;
+  }
+  eng_.setPrefillPosition(tokens, count, (nChunks & 1u) != 0);
 }
 
 std::optional<uint32_t> Prefill::ingest(const uint32_t *tokens, uint32_t count, uint32_t chunkSize,

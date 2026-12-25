@@ -37,10 +37,17 @@ public:
                                  const CaptureCallback &onCaptures = {}, uint32_t startPos = 0,
                                  const std::function<bool()> &beforeChunk = {});
 
+  // Runs prefill over tokens[0..count-1] including layer-39 MoE, finalHyper, and the
+  // output head on every row (in 64-row BF16 batches), invoking callbacks per chunk/batch.
+  // Used by tools/extract_kd to export offline KD captures and top-K target logits.
+  void extract(const uint32_t *tokens, uint32_t count, uint32_t chunkSize,
+               const std::function<void(uint32_t pos0, uint32_t rows, const float *captures)> &onCaptures,
+               const std::function<void(uint32_t pos0, uint32_t rows, const uint16_t *logitsBf16)> &onLogits);
+
 private:
   void ensureTokens(uint32_t count);
   void ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t convInHalf, uint32_t qsaPendHalf, bool isFinal,
-                   bool wantCaptures);
+                   bool wantCaptures, bool allRowsHead = false);
   void hcNorm(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combine, BufView wPrev, BufView wNew);
   void hcDownUp(Encoder &enc, const HyperWeights &h, uint32_t rows);
   void gdn(Encoder &enc, uint32_t L, uint32_t rows, uint32_t convInHalf);
@@ -66,6 +73,7 @@ private:
   BufView expActBf_, expOutBf_, sharedActBf_, sharedOutBf_;
   BufView pleIdx_, pleRows_, pleK_, pleV_, pleCin_, pleGated_;
   BufView captures_;
+  BufView kdHeadBuf_; // lazily allocated on first extract() call
   BufView stageArena_; // aliased scratch shared by mutually-exclusive hc/ple/gdn/attn+qsa/moe stages
 };
 
