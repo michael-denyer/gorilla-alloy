@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import argparse
 import difflib
 import json
 import mmap
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
@@ -364,6 +366,330 @@ class TestBalancedPrompts(unittest.TestCase):
                     0.35,
                     f"too much token overlap (jaccard={jaccard:.2f}) with bench prompt on line {i}: {p[:80]!r}",
                 )
+
+
+class TestTrainerV2Helpers(unittest.TestCase):
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_top16_selector_loss_injects_missing_target_and_grads_sel_proj(self) -> None:
+        mx.set_default_device(mx.cpu)
+        mx.random.seed(123)
+        b_sz, p_len, h_dim, v_dim, sel_dim = 2, tdm.PROPOSALS, 32, 64, 16
+        normed = mx.random.normal((b_sz, p_len, h_dim))
+        head = mx.random.normal((v_dim, h_dim))
+        sel_proj_w = mx.random.normal((sel_dim, h_dim))
+        sel_pred = mx.random.normal((v_dim, sel_dim))
+        sel_succ = mx.random.normal((v_dim, sel_dim))
+        prev_ids = mx.zeros((b_sz, p_len), dtype=mx.int32)
+        # Force target to the worst base-logit token so target injection into slot 0 is exercised.
+        base_now = np.array(normed @ head.T)
+        worst_tgt = mx.array(np.argmin(base_now, axis=-1).astype(np.int32))
+        valid_w = mx.ones((b_sz, p_len), dtype=mx.float32)
+
+        def fn(sp_w, nrm):
+            tot, b_l, s_l, l_s, e_s = tdm.compute_top16_selector_loss(
+                nrm, head, sp_w, sel_pred, sel_succ, prev_ids, worst_tgt, valid_w, sel_weight=1.0
+            )
+            return tot, (b_l, s_l, l_s, e_s)
+
+        (tot, (b_l, s_l, l_s, e_s)), (g_sp, g_nrm) = mx.value_and_grad(fn, argnums=(0, 1))(sel_proj_w, normed)
+        mx.eval(tot, b_l, s_l, l_s, e_s, g_sp, g_nrm)
+        self.assertTrue(np.isfinite(float(tot.item())))
+        self.assertGreater(float(b_l.item()), 0.0)
+        self.assertGreater(float(s_l.item()), 0.0)
+        self.assertGreater(float(l_s.item()), 0.0)
+        self.assertGreater(float(e_s.item()), 0.0)
+        self.assertGreater(float(mx.abs(g_sp).sum().item()), 0.0, "sel_proj must receive non-zero gradient")
+        self.assertGreater(float(mx.abs(g_nrm).sum().item()), 0.0)
+
+    def test_validate_args_rejects_invalid_and_non_finite_flags(self) -> None:
+        def make_args(**overrides):
+            base = {
+                "lr": 2e-5,
+                "warmup_frac": 0.05,
+                "grad_accum": 4,
+                "epochs": 2,
+                "loss_mode": "full",
+                "base_weight": 0.0,
+                "sel_weight": 1.0,
+                "detach_unary": False,
+                "scale_reg": 0.0,
+                "anchor_reg": 0.0,
+                "pos_decay": 0.65,
+                "soup_alpha": 1.0,
+                "anchors_per_seq": 16,
+                "eval_frac": 0.15,
+            }
+            base.update(overrides)
+            return argparse.Namespace(**base)
+
+        tdm.validate_args(make_args())
+        tdm.validate_args(make_args(eval_frac=0.0, warmup_frac=0.0, loss_mode="top16", detach_unary=True))
+        for bad in (
+            {"lr": 0.0},
+            {"lr": float("nan")},
+            {"warmup_frac": 1.0},
+            {"warmup_frac": 7.0},
+            {"eval_frac": 1.0},
+            {"eval_frac": -0.1},
+            {"pos_decay": float("nan")},
+            {"pos_decay": 0.0},
+            {"detach_unary": True, "loss_mode": "full"},
+            {"base_weight": 0.0, "sel_weight": 0.0},
+            {"soup_alpha": 0.0},
+            {"soup_alpha": 1.5},
+            {"grad_accum": 0},
+            {"epochs": 0},
+            {"anchors_per_seq": 0},
+            {"scale_reg": -0.1},
+            {"anchor_reg": -0.1},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                tdm.validate_args(make_args(**bad))
+
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_af4g32_quantize_dequant_matches_reference_formula(self) -> None:
+        mx.set_default_device(mx.cpu)
+        rng = np.random.default_rng(7)
+        w_np = rng.normal(0.0, 0.25, size=(12, 64)).astype(np.float32)
+        # Include exact half-integer points (0.5, 2.5, 4.5, 14.5) to verify half-away-from-zero rounding.
+        tie_row = np.zeros(64, dtype=np.float32)
+        tie_row[0] = 0.0
+        tie_row[1] = 15.0
+        tie_row[2:6] = [0.5, 2.5, 4.5, 14.5]
+        tie_row[32] = 0.0
+        tie_row[33] = 15.0
+        tie_row[34:38] = [1.5, 3.5, 6.5, 13.5]
+        w_np[0] = tie_row
+        q_mx = tdm.quantize_af4g32_dequant(mx.array(w_np), chunk_rows=5)
+        mx.eval(q_mx)
+        q_np = np.array(q_mx)
+        self.assertEqual(q_np.shape, w_np.shape)
+        # Verify exact match against packAf4G32TileRowF32 in src/draft.mm (invStep + half-away-from-zero).
+        for r in range(w_np.shape[0]):
+            for g in range(2):
+                sl = w_np[r, g * 32 : (g + 1) * 32]
+                mn = np.float32(sl.min())
+                step = np.float32(max(float(np.float32(sl.max() - mn) / np.float32(15.0)), 1e-7))
+                inv_step = np.float32(np.float32(1.0) / step)
+                code = np.clip(np.floor((sl - mn) * inv_step + np.float32(0.5)), 0.0, 15.0)
+                ref = code * np.float32(np.float16(step)) + np.float32(np.float16(mn))
+                np.testing.assert_allclose(q_np[r, g * 32 : (g + 1) * 32], ref, rtol=1e-5, atol=1e-5)
+        # Specifically confirm 0.5 -> 1, 2.5 -> 3, 4.5 -> 5, 14.5 -> 15 (not round-to-even 0, 2, 4, 14).
+        np.testing.assert_allclose(q_np[0, 2:6], [1.0, 3.0, 5.0, 15.0], atol=1e-5)
+
+    @unittest.skipUnless(mx is not None, "mlx not installed; run with `uv run`")
+    def test_warmup_cosine_lr_schedule(self) -> None:
+        mx.set_default_device(mx.cpu)
+        sched = tdm.make_lr_schedule(1e-4, total_steps=100, warmup_frac=0.1)
+        lr0 = float(sched(0).item())
+        lr4 = float(sched(4).item())
+        lr9 = float(sched(9).item())
+        lr55 = float(sched(55).item())
+        lr99 = float(sched(99).item())
+        self.assertAlmostEqual(lr0, 1e-5, places=7, msg="step 0 must take a nonzero warmup step")
+        self.assertGreater(lr4, lr0)
+        self.assertAlmostEqual(lr9, 1e-4, places=6)
+        self.assertGreater(lr55, lr99)
+        self.assertLess(lr55, lr9)
+        self.assertLess(lr99, 1e-5)
+
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_all_masked_targets_and_per_position_scale_invariance(self) -> None:
+        mx.set_default_device(mx.cpu)
+        mx.random.seed(5)
+        b_sz, p_len, h_dim, v_dim, sel_dim = 2, tdm.PROPOSALS, 32, 48, 16
+        normed = mx.random.normal((b_sz, p_len, h_dim))
+        head = mx.random.normal((v_dim, h_dim))
+        sel_proj_w = mx.random.normal((sel_dim, h_dim))
+        sel_pred = mx.random.normal((v_dim, sel_dim))
+        sel_succ = mx.random.normal((v_dim, sel_dim))
+        prev_ids = mx.zeros((b_sz, p_len), dtype=mx.int32)
+        tgt = mx.zeros((b_sz, p_len), dtype=mx.int32)
+        zero_w = mx.zeros((b_sz, p_len), dtype=mx.float32)
+
+        def all_masked_fn(sp_w, nrm):
+            tot, b_l, s_l, l_s, e_s = tdm.compute_dflash_loss(
+                nrm, head, sp_w, sel_pred, sel_succ, prev_ids, tgt, zero_w, loss_mode="full", base_weight=0.5
+            )
+            return tot + (l_s - 2.0) ** 2 * (mx.sum(zero_w) > 0.0).astype(mx.float32), (b_l, s_l, l_s, e_s)
+
+        (tot, (b_l, s_l, l_s, e_s)), (g_sp, g_nrm) = mx.value_and_grad(all_masked_fn, argnums=(0, 1))(
+            sel_proj_w, normed
+        )
+        mx.eval(tot, b_l, s_l, l_s, e_s, g_sp, g_nrm)
+        for val in (tot, b_l, s_l, l_s, e_s):
+            self.assertEqual(float(val.item()), 0.0)
+        self.assertEqual(float(mx.abs(g_sp).sum().item()), 0.0)
+        self.assertEqual(float(mx.abs(g_nrm).sum().item()), 0.0)
+
+        # Verify l_std/e_std are invariant to constant per-position logit offsets and uninjected target changes.
+        ones_w = mx.ones((b_sz, p_len), dtype=mx.float32)
+        _, _, _, l1, e1 = tdm.compute_dflash_loss(
+            normed, head, sel_proj_w, sel_pred, sel_succ, prev_ids, tgt, ones_w, loss_mode="top16"
+        )
+        alt_tgt = mx.full((b_sz, p_len), v_dim - 1, dtype=mx.int32)
+        _, _, _, l2, e2 = tdm.compute_dflash_loss(
+            normed, head, sel_proj_w, sel_pred, sel_succ, prev_ids, alt_tgt, ones_w, loss_mode="top16"
+        )
+        mx.eval(l1, e1, l2, e2)
+        self.assertAlmostEqual(float(l1.item()), float(l2.item()), places=6)
+        self.assertAlmostEqual(float(e1.item()), float(e2.item()), places=6)
+
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_l2_anchor_penalty_and_freeze_sel_proj(self) -> None:
+        mx.set_default_device(mx.cpu)
+        model = tdm.DFlash2Model()
+        model.sel_proj.freeze()
+        init_p = tdm.tree_map(lambda p: mx.stop_gradient(mx.array(p)), model.trainable_parameters())
+        self.assertEqual(model.trainable_parameters().get("sel_proj", {}), {})
+        zero_pen = tdm.l2_anchor_penalty(model.trainable_parameters(), init_p)
+        mx.eval(zero_pen)
+        self.assertEqual(float(zero_pen.item()), 0.0)
+        model.norm.weight = model.norm.weight + 1.0
+        moved_pen = tdm.l2_anchor_penalty(model.trainable_parameters(), init_p)
+        mx.eval(moved_pen)
+        self.assertAlmostEqual(float(moved_pen.item()), 0.5 * tdm.H, places=3)
+
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_eval_seqs_runs_end_to_end_on_synthetic_data(self) -> None:
+        mx.set_default_device(mx.cpu)
+        mx.random.seed(11)
+        model = tdm.DFlash2Model()
+        v_small = 32
+        embed = mx.random.normal((tdm.VOCAB_SIZE, tdm.H)).astype(mx.bfloat16)
+        head = mx.random.normal((v_small, tdm.H)).astype(mx.bfloat16)
+        sel_pred = mx.random.normal((tdm.VOCAB_SIZE, tdm.SEL_DIM)).astype(mx.float32)
+        sel_succ = mx.random.normal((v_small, tdm.SEL_DIM)).astype(mx.bfloat16)
+        cos_t, sin_t = tdm.precompute_rope(32)
+        ids = np.arange(1, 13, dtype=np.int32)
+        caps = np.full((12, tdm.CAPTURE_W), 0x3C00, dtype=np.uint16)
+        ev = tdm.eval_seqs(
+            model,
+            [(2, ids, caps)],
+            embed,
+            head,
+            sel_pred,
+            sel_succ,
+            cos_t,
+            sin_t,
+            anchors_per_seq=2,
+            compute_dtype=mx.bfloat16,
+        )
+        self.assertEqual(ev["anchors"], 2)
+        self.assertGreater(float(ev["base_ce"]), 0.0)
+        self.assertGreater(float(ev["full_ce"]), 0.0)
+        self.assertGreater(float(ev["sel_ce"]), 0.0)
+        self.assertGreaterEqual(float(ev["l_std"]), 0.0)
+        self.assertEqual(len(ev["accs"]), tdm.PROPOSALS)
+
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_full_loss_mode_updates_sel_proj_and_matches_joint_ce(self) -> None:
+        mx.set_default_device(mx.cpu)
+        mx.random.seed(99)
+        b_sz, p_len, h_dim, v_dim, sel_dim = 2, tdm.PROPOSALS, 32, 48, 16
+        normed = mx.random.normal((b_sz, p_len, h_dim)).astype(mx.bfloat16)
+        head = mx.random.normal((v_dim, h_dim)).astype(mx.bfloat16)
+        sel_proj_w = mx.random.normal((sel_dim, h_dim))
+        sel_pred = mx.random.normal((v_dim, sel_dim))
+        sel_succ = mx.random.normal((v_dim, sel_dim)).astype(mx.bfloat16)
+        prev_ids = mx.zeros((b_sz, p_len), dtype=mx.int32)
+        tgt = mx.array(np.arange(b_sz * p_len, dtype=np.int32).reshape(b_sz, p_len) % v_dim)
+        valid_w = mx.ones((b_sz, p_len), dtype=mx.float32)
+
+        def fn(sp_w, nrm):
+            tot, b_l, s_l, l_s, e_s = tdm.compute_dflash_loss(
+                nrm,
+                head,
+                sp_w,
+                sel_pred,
+                sel_succ,
+                prev_ids,
+                tgt,
+                valid_w,
+                loss_mode="full",
+                base_weight=0.0,
+                sel_weight=1.0,
+            )
+            return tot, (b_l, s_l, l_s, e_s)
+
+        (tot, (b_l, s_l, l_s, e_s)), (g_sp, g_nrm) = mx.value_and_grad(fn, argnums=(0, 1))(sel_proj_w, normed)
+        mx.eval(tot, b_l, s_l, l_s, e_s, g_sp, g_nrm)
+        self.assertAlmostEqual(float(tot.item()), float(s_l.item()), places=5)
+        self.assertGreater(float(mx.abs(g_sp).sum().item()), 0.0)
+        self.assertGreater(float(mx.abs(g_nrm).sum().item()), 0.0)
+
+    @unittest.skipUnless(np is not None, "numpy not installed; run with `uv run`")
+    def test_multi_gdex_dataset_concatenation_and_empty_shard(self) -> None:
+        seqs_a = [(1, [10, 11, 12], [[1] * tdm.CAPTURE_W for _ in range(3)])]
+        seqs_b: list[tuple[int, list[int], list[list[int]]]] = []
+        seqs_c = [
+            (2, [20, 21, 22, 23], [[2] * tdm.CAPTURE_W for _ in range(4)]),
+            (1, [30, 31], [[3] * tdm.CAPTURE_W for _ in range(2)]),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            pa, pb, pc = Path(td) / "a.bin", Path(td) / "b.bin", Path(td) / "c.bin"
+            write_gdex_v1(pa, seqs_a)
+            write_gdex_v1(pb, seqs_b)
+            write_gdex_v1(pc, seqs_c)
+            with tdm.load_gdex_many([pa, pb, pc]) as ds:
+                self.assertEqual(len(ds), 3)
+                self.assertEqual(len(ds.entries), 3)
+                self.assertEqual(ds[0][1].tolist(), [10, 11, 12])
+                self.assertEqual(ds[1][1].tolist(), [20, 21, 22, 23])
+                self.assertEqual(ds[-1][1].tolist(), [30, 31])
+                self.assertEqual([item[0] for item in ds], [1, 2, 1])
+                with self.assertRaises(IndexError):
+                    _ = ds[3]
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                _ = ds[0]
+            with self.assertRaisesRegex(ValueError, "duplicate GDEX shard path"):
+                _ = tdm.load_gdex_many([pa, pa])
+
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_export_updates_sel_proj_atomically(self) -> None:
+        mx.set_default_device(mx.cpu)
+        model = tdm.DFlash2Model()
+        # Populate raw_orig with zeros for all keys expected by export_model plus a sentinel frozen codebook.
+        raw_orig: dict[str, np.ndarray] = {
+            "fc.weight": np.zeros((tdm.H, tdm.CAPTURE_W), dtype=np.uint16),
+            "hidden_norm.weight": np.zeros((tdm.H,), dtype=np.uint16),
+            "norm.weight": np.zeros((tdm.H,), dtype=np.uint16),
+            "candidate_selector.hidden_projection.weight": np.zeros((tdm.SEL_DIM, tdm.H), dtype=np.uint16),
+            "candidate_selector.predecessor_codebook": np.full((4, tdm.SEL_DIM), 0x3F80, dtype=np.uint16),
+        }
+        # Set sel_proj to 2.0 (BF16 = 0x4000) and verify export writes it atomically via Path.replace.
+        model.sel_proj.weight = mx.full((tdm.SEL_DIM, tdm.H), 2.0, dtype=mx.float32)
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            src_dir = Path(td) / "src"
+            src_dir.mkdir()
+            orig_replace = Path.replace
+            replaced: list[tuple[str, str]] = []
+
+            def spy_replace(self_p: Path, target: Path):
+                replaced.append((self_p.name, Path(target).name))
+                return orig_replace(self_p, target)
+
+            with mock.patch.object(Path, "replace", spy_replace):
+                tdm.export_model(model, raw_orig, out_dir, src_dir)
+            self.assertEqual(replaced, [("model.safetensors.tmp", "model.safetensors")])
+            self.assertFalse((out_dir / "model.safetensors.tmp").exists())
+            reloaded = tdm.read_safetensors_bf16(out_dir / "model.safetensors")
+            self.assertTrue(np.all(reloaded["candidate_selector.hidden_projection.weight"] == 0x4000))
+            self.assertTrue(np.all(reloaded["candidate_selector.predecessor_codebook"] == 0x3F80))
+
+            # Verify 50/50 weight soup averages updated tensors (0.0 and 2.0 -> 1.0 = 0x3F80) while leaving frozen intact.
+            soup_dir = Path(td) / "soup"
+            tdm.export_model(model, raw_orig, soup_dir, src_dir, soup_alpha=0.5)
+            reloaded_soup = tdm.read_safetensors_bf16(soup_dir / "model.safetensors")
+            self.assertTrue(np.all(reloaded_soup["candidate_selector.hidden_projection.weight"] == 0x3F80))
+            self.assertTrue(np.all(reloaded_soup["candidate_selector.predecessor_codebook"] == 0x3F80))
+
+            # Verify skip_sel_proj leaves frozen sel_proj untouched even if modified in memory.
+            skip_dir = Path(td) / "skip"
+            tdm.export_model(model, raw_orig, skip_dir, src_dir, skip_sel_proj=True)
+            reloaded_skip = tdm.read_safetensors_bf16(skip_dir / "model.safetensors")
+            self.assertTrue(np.all(reloaded_skip["candidate_selector.hidden_projection.weight"] == 0x0000))
 
 
 if __name__ == "__main__":
