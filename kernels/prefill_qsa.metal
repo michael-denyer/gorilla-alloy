@@ -1,7 +1,7 @@
 // Chunked prefill QSA block-sparse indexer kernels (docs/spec/gdn_attention.md §4).
 //
 // Numerics contract:
-//   - Q/K projections stay exact BF16 -> FP32 (simdgroup_float8x8, NO half rounding).
+//   - Q/K projections stay exact BF16 -> FP32 (Metal 4 matmul2d, NO half rounding).
 //   - Block key pooling averages 4 bf16-rounded raw keys in fp32, RMSNorms with qsaKNorm,
 //     applies NeoX half-split RoPE on first 64 dims at block start position blk*4, rounds to bf16.
 //   - Score: sum_{h=0..3} max(dot(q[h], k_blk), 0) / sqrt(128).
@@ -27,70 +27,50 @@ constant constexpr float kPqInvSqrtDim = 0.08838834764831845f; // 1 / sqrt(128)
 constant constexpr uint kPqScoreBlocks = 64u;
 constant constexpr uint kPqTopK = kQsaTopBlocks;        // 512
 
-// 1. Exact BF16 -> FP32 Q+K (or K-only) projection: 32x64 tile, 8 SGs (simdgroup_float8x8).
-//    Grid: (needQ ? 10 : 2, ceil(rows / 32)), Group: (256).
+// 1. Exact BF16 -> FP32 Q+K (or K-only) projection on Metal 4 matmul2d (NO half rounding).
 //    Output: qOut [rows][512] float (when needQ=1), kOut [rows][128] float.
+template <ushort kM, ushort kN>
+inline void prefill_qsa_proj_qk_impl(device const bfloat *Wq, device const bfloat *Wk, device const bfloat *xBf,
+                                     device float *qOut, device float *kOut, constant PrefillQsaArgs &a, uint2 tg) {
+  const uint mBase = tg.y * uint(kM);
+  if (mBase >= a.rows) return;
+  const uint qTiles = 512u / uint(kN);
+  const bool isQ = a.needQ && (tg.x < qTiles);
+  const uint nBase = (isQ ? tg.x : (a.needQ ? tg.x - qTiles : tg.x)) * uint(kN);
+  const uint N = isQ ? 512u : 128u;
+  const uint validM = min(uint(kM), a.rows - mBase);
+  device bfloat *wPtr = const_cast<device bfloat *>((isQ ? Wq : Wk) + ulong(nBase) * kPqHidden);
+  device bfloat *xPtr = const_cast<device bfloat *>(xBf + ulong(mBase) * kPqHidden);
+  device float *yPtr = (isQ ? qOut : kOut) + ulong(mBase) * N + nBase;
+
+  auto xt = tensor(xPtr, dextents<int, 2>{int(kPqHidden), int(validM)}, array<int, 2>{1, int(kPqHidden)});
+  auto wt = tensor(wPtr, dextents<int, 2>{int(kPqHidden), int(kN)}, array<int, 2>{1, int(kPqHidden)});
+  auto yt = tensor(yPtr, dextents<int, 2>{int(kN), int(validM)}, array<int, 2>{1, int(N)});
+  constexpr auto desc = matmul2d_descriptor(kM, kN, kPqHidden, false, true, false,
+                                            matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  auto x0 = xt.template slice<kPqHidden, kM>(0, 0);
+  auto w0 = wt.template slice<kPqHidden, kN>(0, 0);
+  auto acc = op.template get_destination_cooperative_tensor<decltype(x0), decltype(w0), float>();
+  op.run(x0, w0, acc);
+  acc.store(yt);
+}
+
+// Grid: (needQ ? 10 : 2, ceil(rows / 32)), Group: (128).
 kernel void prefill_qsa_proj_qk(device const bfloat *Wq [[buffer(0)]], device const bfloat *Wk [[buffer(1)]],
                                 device const bfloat *xBf [[buffer(2)]], device float *qOut [[buffer(3)]],
                                 device float *kOut [[buffer(4)]], constant PrefillQsaArgs &a [[buffer(5)]],
-                                uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                                uint lane [[thread_index_in_simdgroup]]) {
-  const bool isQ = a.needQ && (tg.x < 8u);
-  const uint nBase = (isQ ? tg.x : (a.needQ ? tg.x - 8u : tg.x)) * 64u;
-  const uint N = isQ ? 512u : 128u;
-  device const bfloat *W = isQ ? Wq : Wk;
-  device float *Y = isQ ? qOut : kOut;
-  const uint mBase = tg.y * 32u;
-  const uint sgM = (sg >> 2) * 16u;
-  const uint sgN = (sg & 3u) * 16u;
-  const uint tid = sg * 32u + lane;
+                                uint2 tg [[threadgroup_position_in_grid]]) {
+  prefill_qsa_proj_qk_impl<32, 64>(Wq, Wk, xBf, qOut, kOut, a, tg);
+}
 
-  threadgroup float shX[32][32];
-  threadgroup float shW[64][32];
-  simdgroup_float8x8 acc[2][2];
-#pragma unroll
-  for (uint r = 0; r < 2u; ++r)
-#pragma unroll
-    for (uint c = 0; c < 2u; ++c) acc[r][c] = simdgroup_float8x8(0.f);
-
-  for (uint k0 = 0; k0 < kPqHidden; k0 += 32u) {
-    {
-      const uint r = tid >> 3, c4 = (tid & 7u) * 4u;
-      const uint gr = mBase + r;
-      const float4 v = gr < a.rows ? float4(*(device const bfloat4 *)(xBf + ulong(gr) * kPqHidden + k0 + c4)) : float4(0.f);
-      shX[r][c4 + 0u] = v.x; shX[r][c4 + 1u] = v.y; shX[r][c4 + 2u] = v.z; shX[r][c4 + 3u] = v.w;
-    }
-    for (uint pass = 0; pass < 2u; ++pass) {
-      const uint n = pass * 32u + (tid >> 3), c4 = (tid & 7u) * 4u;
-      const float4 v = float4(*(device const bfloat4 *)(W + ulong(nBase + n) * kPqHidden + k0 + c4));
-      shW[n][c4 + 0u] = v.x; shW[n][c4 + 1u] = v.y; shW[n][c4 + 2u] = v.z; shW[n][c4 + 3u] = v.w;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-    for (uint kk = 0; kk < 32u; kk += 8u) {
-      simdgroup_float8x8 x0, x1, w0, w1;
-      simdgroup_load(x0, &shX[sgM + 0u][kk], 32);
-      simdgroup_load(x1, &shX[sgM + 8u][kk], 32);
-      simdgroup_load(w0, &shW[sgN + 0u][kk], 32, ulong2(0, 0), true);
-      simdgroup_load(w1, &shW[sgN + 8u][kk], 32, ulong2(0, 0), true);
-      simdgroup_multiply_accumulate(acc[0][0], x0, w0, acc[0][0]);
-      simdgroup_multiply_accumulate(acc[0][1], x0, w1, acc[0][1]);
-      simdgroup_multiply_accumulate(acc[1][0], x1, w0, acc[1][0]);
-      simdgroup_multiply_accumulate(acc[1][1], x1, w1, acc[1][1]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  threadgroup float *shOut = &shW[0][0];
-#pragma unroll
-  for (uint r = 0; r < 2u; ++r)
-#pragma unroll
-    for (uint c = 0; c < 2u; ++c)
-      simdgroup_store(acc[r][c], shOut + (sgM + r * 8u) * 64u + (sgN + c * 8u), 64);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = tid; e < 32u * 64u; e += 256u) {
-    const uint r = e >> 6, c = e & 63u;
-    if (mBase + r < a.rows) Y[ulong(mBase + r) * N + nBase + c] = shOut[e];
-  }
+// Small-batch Q+K (or K-only) projection: 16x32 tile, 4 SGs (4x more TGs on short prompts).
+// Grid: (needQ ? 20 : 4, ceil(rows / 16)), Group: (128).
+kernel void prefill_qsa_proj_qk_16x32(device const bfloat *Wq [[buffer(0)]], device const bfloat *Wk [[buffer(1)]],
+                                      device const bfloat *xBf [[buffer(2)]], device float *qOut [[buffer(3)]],
+                                      device float *kOut [[buffer(4)]], constant PrefillQsaArgs &a [[buffer(5)]],
+                                      uint2 tg [[threadgroup_position_in_grid]]) {
+  prefill_qsa_proj_qk_impl<16, 32>(Wq, Wk, xBf, qOut, kOut, a, tg);
 }
 
 inline void pq_norm_rope_store(float val, device const float *normW, device const float *invFreq, uint pos,

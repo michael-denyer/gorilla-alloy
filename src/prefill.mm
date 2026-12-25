@@ -341,9 +341,15 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
     const BufView qsaPendIn{st.qsaPending.buffer, st.qsaPending.offset + uint64_t(qsaPendHalf) * kQsaPendHalfBytes,
                             nullptr};
     const PrefillQsaArgs qa{pos0, rows, firstBlk, nNewBlks, maxComplete, qsaScoreStride_, needSparse ? 1u : 0u, 0u};
-    enc.dispatch("prefill_qsa_proj_qk",
-                 {w.qsaQProj.view, w.qsaKProj.view, xBf_, qsaQ_, qsaK_},
-                 sz(needSparse ? 10u : 2u, ceilDiv(rows, 32u)), sz(256), &qa, sizeof qa);
+    if (rows <= 512u) {
+      enc.dispatch("prefill_qsa_proj_qk_16x32",
+                   {w.qsaQProj.view, w.qsaKProj.view, xBf_, qsaQ_, qsaK_},
+                   sz(needSparse ? 20u : 4u, ceilDiv(rows, 16u)), sz(128), &qa, sizeof qa);
+    } else {
+      enc.dispatch("prefill_qsa_proj_qk",
+                   {w.qsaQProj.view, w.qsaKProj.view, xBf_, qsaQ_, qsaK_},
+                   sz(needSparse ? 10u : 2u, ceilDiv(rows, 32u)), sz(128), &qa, sizeof qa);
+    }
     if (nNewBlks > 0u) {
       enc.dispatch("prefill_qsa_pool_blocks",
                    {qsaPendIn, qsaK_, st.qsaIndex, w.qsaKNorm, eng_.invFreq},
@@ -391,7 +397,7 @@ void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows) {
                  sz(256u / 32u, ceilDiv(rows, 16u)), sz(128), &rows, sizeof rows);
   } else {
     enc.dispatch("prefill_moe_router", {w.routerBf16, xBf_, routerLogits_},
-                 sz(256u / 64u, ceilDiv(rows, 32u)), sz(256), &rows, sizeof rows);
+                 sz(256u / 64u, ceilDiv(rows, 64u)), sz(128), &rows, sizeof rows);
   }
   // 2. Top-8 softmax + shared sigmoid gate.
   enc.dispatch("prefill_moe_route", {routerLogits_, xBf_, w.sharedGate, ids_, routeW_, sharedGate_},
