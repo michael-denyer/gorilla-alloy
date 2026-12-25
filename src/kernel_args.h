@@ -163,16 +163,22 @@ inline u32 acceptedPath(u32 rows, u32 most, Tokens tokens, Parents parents, Next
 }
 
 // Exact sampling (kernels/sampling.metal).
+#define kSampleSplits 8u
+
 struct SampleArgs {
   u32 vocab;
   float temperature;
   float invTemp;
   float minLogitOffset; // T * log(minP), or -INFINITY when minP == 0
   float extractOffset;  // extract all tokens with z >= zMax + extractOffset
-  u32 maxExtract;       // capacity of candidate buffer
-  u32 row;              // row index in logits
-  float u;              // uniform draw in [0, 1) for single-pass sampling
+  u32 maxExtract;       // capacity of candidate buffer per row
+  u32 row0;             // first row index in logits
+  u32 numRows;          // rows to process (1..16)
   u32 needSample;       // 1 to perform exact single-pass sample over the surviving set
+  u32 writeArgmax;      // 1 to write sampled token id into outTokens[r]
+  u32 pad0;
+  u32 pad1;
+  float u[kTreeRows];   // uniform draws in [0, 1) for rows 0..numRows-1
 };
 
 // Metal 4 matmul2d(16, 32, 16) dense matmul args (kernels/dense_m2d.metal).

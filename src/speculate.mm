@@ -319,8 +319,12 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   };
 
   // Each cycle verifies a tree of the draft's proposal in one step of the target and commits the
-  // path the target agrees with. Greedy decoding gives the draft a head start behind that step.
-  // Sampling finds the path on the CPU, so its next proposal waits.
+  // path the target agrees with. Greedy decoding and pure temperature/min-p sampling both write
+  // target_.s.argmax inside the verify CB so the draft overlaps behind verify via proposeAhead;
+  // top-k/top-p pre-extracts all rows in the verify CB before walking the tree on CPU so exact
+  // single-token RNG skips are preserved.
+  const bool batchSample = sampleMode && Sampler::canBatchSample(sampling, Engine::kVocab);
+  const bool batchExtract = sampleMode && Sampler::canBatchExtract(sampling, Engine::kVocab);
   while (!done && target_.position() + Engine::kMaxRows <= target_.maxContext()) {
     const auto c0 = Clock::now();
     const DraftModel::Lattice lat = draft_.propose(next);
@@ -337,17 +341,42 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
 
     Encoder verify(target_);
     target_.encode(verify, tree.tokens.data(), rows, tree.parents.data());
+    if (batchSample) {
+      uint32_t maxDepth = 0;
+      const StepTree &stepTree = target_.step();
+      for (uint32_t r = 0; r < rows; ++r) maxDepth = std::max(maxDepth, stepTree.depth[r]);
+      float depthU[Engine::kMaxRows] = {};
+      SamplingRng peekRng = rng;
+      for (uint32_t d = 0; d <= maxDepth; ++d) depthU[d] = std::min(float(peekRng.nextDouble()), 0.99999994f);
+      float rowU[Engine::kMaxRows] = {};
+      for (uint32_t r = 0; r < rows; ++r) rowU[r] = depthU[stepTree.depth[r]];
+      sampler_->encodeBatchSample(verify, target_.s.logits, target_.s.argmax, 0, rows, Engine::kVocab, sampling, rowU);
+    } else if (batchExtract) {
+      sampler_->encodeBatchExtract(verify, target_.s.logits, 0, rows, Engine::kVocab, sampling);
+    }
     const Encoder::AsyncTicket verifying = verify.commitAsync();
     const DraftModel::VerifyStep step{target_.s.argmax, target_.s.captures, tree.tokens.data(), tree.parents.data(),
                                       rows};
-    if (!sampleMode) draft_.proposeAhead(step, maxAccept);
+    if (!sampleMode || batchSample) draft_.proposeAhead(step, maxAccept);
     const double verifyGpu = verifying.wait();
     observeStepCost(rows, verifyGpu, draftSec);
 
-    const auto [path, following] =
-        sampleMode ? samplePath(tree, maxAccept, sampler_->sampleTree(target_.s.logits, Engine::kVocab, tree.tokens.data(),
-                                                                      tree.parents.data(), rows, sampling, rng))
-                   : greedyPath(tree, maxAccept, reinterpret_cast<const uint32_t *>(target_.s.argmax.host));
+    TreeSampleResult sampled;
+    if (!sampleMode || batchSample) {
+      sampled = greedyPath(tree, maxAccept, reinterpret_cast<const uint32_t *>(target_.s.argmax.host));
+      if (batchSample) {
+        for (size_t i = 0; i < sampled.path.size(); ++i) rng.nextDouble();
+      }
+    } else if (batchExtract) {
+      sampled = samplePath(tree, maxAccept,
+                           sampler_->sampleTreePreextracted(target_.s.logits, Engine::kVocab, tree.tokens.data(),
+                                                            tree.parents.data(), rows, sampling, rng));
+    } else {
+      sampled = samplePath(tree, maxAccept,
+                           sampler_->sampleTree(target_.s.logits, Engine::kVocab, tree.tokens.data(),
+                                                tree.parents.data(), rows, sampling, rng));
+    }
+    const auto &[path, following] = sampled;
     target_.accept(path);
     draft_.accept(step, path);
     st.draftTime += draftSec;

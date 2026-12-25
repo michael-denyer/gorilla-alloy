@@ -19,15 +19,32 @@ inline float minLogitOffsetFor(const SamplingParams &p) {
   return (p.minP > 0.0f) ? (p.temperature * std::log(p.minP)) : -INFINITY;
 }
 
+inline float extractOffsetFor(const SamplingParams &p) {
+  const float minOff = minLogitOffsetFor(p);
+  return (p.minP > 0.0f && p.topK == 0) ? (minOff - 1e-4f) : (-12.0f * p.temperature);
+}
+
 } // namespace
 
 Sampler::Sampler(Gpu &gpu) : gpu_(gpu) {
-  statsBuf_ = gpu_.alloc(sizeof(RowStats), "sampling-stats");
-  candsBuf_ = gpu_.alloc(uint64_t(kMaxExtract) * sizeof(Cand), "sampling-cands");
+  statsBuf_ = gpu_.alloc(uint64_t(Engine::kMaxRows) * sizeof(RowStats), "sampling-stats");
+  candsBuf_ = gpu_.alloc(uint64_t(Engine::kMaxRows) * kMaxExtract * sizeof(Cand), "sampling-cands");
+  splitBuf_ = gpu_.alloc(uint64_t(Engine::kMaxRows) * 256u, "sampling-splits");
+  dummyOutTok_ = gpu_.alloc(uint64_t(Engine::kMaxRows) * sizeof(uint32_t), "sampling-out-tok");
 }
 
-void Sampler::dispatchExtract(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
-                              float extractOffset, uint32_t maxExtract, float u, bool needSample) {
+bool Sampler::canBatchSample(const SamplingParams &params, uint32_t vocab) {
+  return !params.isGreedy() && params.topK != 1 && vocab % 4 == 0 && isPureTempOrMinP(params, vocab);
+}
+
+bool Sampler::canBatchExtract(const SamplingParams &params, uint32_t vocab) {
+  return !params.isGreedy() && params.topK != 1 && vocab % 4 == 0 && !isPureTempOrMinP(params, vocab);
+}
+
+void Sampler::encodePass(Encoder &enc, BufView logits, BufView outTokens, bool writeArgmax, uint32_t row0,
+                         uint32_t rows, uint32_t vocab, const SamplingParams &params, float extractOffset,
+                         uint32_t maxExtract, const float *rowU, bool needSample) {
+  if (rows == 0 || rows > Engine::kMaxRows) throw std::runtime_error("sampling: rows must be in 1..16");
   SampleArgs a{};
   a.vocab = vocab;
   a.temperature = params.temperature;
@@ -35,21 +52,44 @@ void Sampler::dispatchExtract(BufView logits, uint32_t row, uint32_t vocab, cons
   a.minLogitOffset = minLogitOffsetFor(params);
   a.extractOffset = extractOffset;
   a.maxExtract = maxExtract;
-  a.row = row;
-  a.u = u;
+  a.row0 = row0;
+  a.numRows = rows;
   a.needSample = needSample ? 1u : 0u;
+  a.writeArgmax = writeArgmax ? 1u : 0u;
+  if (rowU) {
+    for (uint32_t r = 0; r < rows; ++r) a.u[r] = rowU[r];
+  }
 
+  enc.dispatch("sampling_pass1_max", {logits, splitBuf_}, MTLSizeMake(kSampleSplits, rows, 1), MTLSizeMake(256, 1, 1),
+               &a, sizeof a);
+  enc.dispatch("sampling_pass2_sum_extract", {logits, splitBuf_, candsBuf_}, MTLSizeMake(kSampleSplits, rows, 1),
+               MTLSizeMake(256, 1, 1), &a, sizeof a);
+  enc.dispatch("sampling_pass3_finish", {logits, splitBuf_, statsBuf_, outTokens}, MTLSizeMake(1, rows, 1),
+               MTLSizeMake(256, 1, 1), &a, sizeof a);
+}
+
+void Sampler::encodeBatchSample(Encoder &enc, BufView logits, BufView outTokens, uint32_t row0, uint32_t rows,
+                                uint32_t vocab, const SamplingParams &params, const float *rowU) {
+  encodePass(enc, logits, outTokens, true, row0, rows, vocab, params, -INFINITY, 0, rowU, true);
+}
+
+void Sampler::encodeBatchExtract(Encoder &enc, BufView logits, uint32_t row0, uint32_t rows, uint32_t vocab,
+                                 const SamplingParams &params) {
+  encodePass(enc, logits, dummyOutTok_, false, row0, rows, vocab, params, extractOffsetFor(params), kMaxExtract,
+             nullptr, false);
+}
+
+void Sampler::dispatchExtract(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
+                              float extractOffset, uint32_t maxExtract, float u, bool needSample) {
   Encoder enc(gpu_);
-  enc.dispatch("sampling_extract_sample_row", {logits, statsBuf_, candsBuf_}, MTLSizeMake(1, 1, 1),
-               MTLSizeMake(1024, 1, 1), &a, sizeof a);
+  encodePass(enc, logits, dummyOutTok_, false, row, 1, vocab, params, extractOffset, maxExtract, &u, needSample);
   enc.finish();
 }
 
-bool Sampler::tryBuildExactFromGpu(const RowStats &stats, const SamplingParams &params,
+bool Sampler::tryBuildExactFromGpu(const RowStats &stats, const Cand *raw, const SamplingParams &params,
                                    FilteredDistribution &out) const {
   if (stats.overflow != 0) return false;
 
-  const auto *raw = reinterpret_cast<const Cand *>(candsBuf_.host);
   std::vector<CandPair> cands;
   cands.reserve(stats.count);
   for (uint32_t i = 0; i < stats.count; ++i) cands.push_back({raw[i].id, raw[i].logit});
@@ -131,6 +171,56 @@ bool Sampler::tryBuildExactFromGpu(const RowStats &stats, const SamplingParams &
   return true;
 }
 
+uint32_t Sampler::samplePreextractedRow(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
+                                        SamplingRng &rng) {
+  const auto *statsAll = reinterpret_cast<const RowStats *>(statsBuf_.host);
+  const auto *candsAll = reinterpret_cast<const Cand *>(candsBuf_.host);
+  const RowStats st = statsAll[row];
+  FilteredDistribution dist;
+  if (tryBuildExactFromGpu(st, candsAll + size_t(row) * kMaxExtract, params, dist))
+    return sampleFromDistribution(dist, rng);
+
+  // Rare fallback: widen the logit window on GPU for this single row, or fall back to CPU.
+  if (params.topK > 0 && st.overflow == 0 && st.count < params.topK) {
+    // Note: dispatchExtract overwrites slot 0 of statsBuf_/candsBuf_, which is safe because
+    // row 0 was already visited before any later row in the tree walk.
+    dispatchExtract(logits, row, vocab, params, -18.0f * params.temperature, kMaxExtract, 0.0f, false);
+    if (tryBuildExactFromGpu(statsAll[0], candsAll, params, dist)) return sampleFromDistribution(dist, rng);
+  }
+  const float *l = reinterpret_cast<const float *>(logits.host) + size_t(row) * vocab;
+  return sampleFromLogitsCpu(l, vocab, params, rng);
+}
+
+TreeSampleResult Sampler::sampleTreePreextracted(BufView logits, uint32_t vocab, const uint32_t *tokens,
+                                                 const int32_t *parents, uint32_t rows, const SamplingParams &params,
+                                                 SamplingRng &rng) {
+  TreeSampleResult res;
+  res.path.push_back(0);
+  while (true) {
+    const uint32_t cur = res.path.back();
+    uint32_t childRows[16];
+    uint32_t childToks[16];
+    uint32_t childCount = 0;
+    for (uint32_t r = cur + 1; r < rows && childCount < 16u; ++r) {
+      if (parents[r] == int32_t(cur)) {
+        childRows[childCount] = r;
+        childToks[childCount] = tokens[r];
+        ++childCount;
+      }
+    }
+    const uint32_t picked = samplePreextractedRow(logits, cur, vocab, params, rng);
+    const uint32_t *begin = childToks, *end = childToks + childCount;
+    const uint32_t *it = std::find(begin, end, picked);
+    if (it != end) {
+      res.path.push_back(childRows[it - begin]);
+      continue;
+    }
+    res.bonusToken = picked;
+    break;
+  }
+  return res;
+}
+
 uint32_t Sampler::sampleRow(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
                             SamplingRng &rng) {
   params.validate();
@@ -153,16 +243,15 @@ uint32_t Sampler::sampleRow(BufView logits, uint32_t row, uint32_t vocab, const 
   }
 
   if (vocab % 4 == 0) {
-    const float minOff = minLogitOffsetFor(params);
-    const float extOff = (params.minP > 0.0f && params.topK == 0) ? (minOff - 1e-4f) : (-12.0f * params.temperature);
-    dispatchExtract(logits, row, vocab, params, extOff, kMaxExtract, 0.0f, false);
+    dispatchExtract(logits, row, vocab, params, extractOffsetFor(params), kMaxExtract, 0.0f, false);
     const auto *st = reinterpret_cast<const RowStats *>(statsBuf_.host);
+    const auto *raw = reinterpret_cast<const Cand *>(candsBuf_.host);
     FilteredDistribution dist;
-    if (tryBuildExactFromGpu(*st, params, dist)) return sampleFromDistribution(dist, rng);
+    if (tryBuildExactFromGpu(*st, raw, params, dist)) return sampleFromDistribution(dist, rng);
     // If top-k simply needed a wider logit window (no overflow), retry once on GPU.
     if (params.topK > 0 && st->overflow == 0 && st->count < params.topK) {
       dispatchExtract(logits, row, vocab, params, -18.0f * params.temperature, kMaxExtract, 0.0f, false);
-      if (tryBuildExactFromGpu(*st, params, dist)) return sampleFromDistribution(dist, rng);
+      if (tryBuildExactFromGpu(*st, raw, params, dist)) return sampleFromDistribution(dist, rng);
     }
   }
 
