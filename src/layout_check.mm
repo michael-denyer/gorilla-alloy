@@ -229,15 +229,17 @@ void probeMoeM2d(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelProbe>
   probes.push_back(std::move(p));
 }
 
-// prefill_moe_down: one 25-row tile of expert 0, as prefill_moe_group would list it
-// (25 exercises all four 8-row quads and tests tail-row clamping when nRows % 8 != 0).
+// prefill_moe_down: two tiles of expert 0 (a full 32-row tile and a 25-row tail tile),
+// checking all 32 cooperative-tensor rows as well as a partial nRows % 8 != 0 tile.
 void probePrefillMoe(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelProbe> &probes) {
-  constexpr uint32_t R = 25, H = 2048, I = 512;
+  constexpr uint32_t R0 = 32, R1 = 25, R = R0 + R1, H = 2048, I = 512;
   const MoeProbeMatrix d = moeProbeMatrix(gpu, GgmlType::IQ3_S, I, H, rng);
   const std::vector<float> act = eighths(rng, R * I);
-  std::vector<uint32_t> slots(R), tiles(kPrefillTileHeader + 3, 0);
+  std::vector<uint32_t> slots(R), tiles(kPrefillTileHeader + 6, 0);
   for (uint32_t r = 0; r < R; ++r) slots[r] = r;
-  tiles[kPrefillTileHeader + 2] = R; // expert 0, from slot 0, R rows
+  tiles[kPrefillTileHeader + 2] = R0; // tile 0: expert 0, start 0, 32 rows
+  tiles[kPrefillTileHeader + 4] = R0; // tile 1: expert 0, start 32, 25 rows
+  tiles[kPrefillTileHeader + 5] = R1;
 
   KernelProbe p{"prefill_moe_down_21", probeBuffer(gpu, R * H * 2), true, std::vector<float>(R * H), 1e-3};
   for (uint32_t r = 0; r < R; ++r)
@@ -246,7 +248,7 @@ void probePrefillMoe(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelPr
   enc.dispatch(p.kernel,
                {d.planes.p0, d.planes.p1, d.planes.meta, bf16ProbeBuffer(gpu, act), u32ProbeBuffer(gpu, slots),
                 u32ProbeBuffer(gpu, tiles), p.out},
-               MTLSizeMake(1, H / 512, 1), MTLSizeMake(512, 1, 1));
+               MTLSizeMake(2, H / 512, 1), MTLSizeMake(512, 1, 1));
   probes.push_back(std::move(p));
 }
 

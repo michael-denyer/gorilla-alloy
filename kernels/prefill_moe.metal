@@ -33,7 +33,7 @@ inline ushort2 pm_lane_quad(ushort lane) {
 }
 
 // 1. Exact BF16 -> FP32 router matmul on Metal 4 matmul2d (NO half rounding!).
-template <ushort kM, ushort kN, ushort kSG>
+template <ushort kM, ushort kN>
 inline void prefill_moe_router_impl(device const bfloat *routerBf16, device const bfloat *xBf, device float *logits,
                                     uint rows, uint2 tg) {
   const uint mBase = tg.y * uint(kM);
@@ -49,19 +49,19 @@ inline void prefill_moe_router_impl(device const bfloat *routerBf16, device cons
   auto yt = tensor(yPtr, dextents<int, 2>{int(kN), int(validM)}, array<int, 2>{1, int(kPmExperts)});
   constexpr auto desc = matmul2d_descriptor(kM, kN, kPmHidden, false, true, false,
                                             matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroups<kSG>> op;
+  matmul2d<desc, execution_simdgroups<4>> op;
   auto x0 = xt.template slice<kPmHidden, kM>(0, 0);
   auto w0 = wt.template slice<kPmHidden, kN>(0, 0);
   auto acc = op.template get_destination_cooperative_tensor<decltype(x0), decltype(w0), float>();
   op.run(x0, w0, acc);
-  acc.store(yt.template slice<kN, kM>(0, 0));
+  acc.store(yt);
 }
 
 // Grid: (256 / 64, ceil(rows / 64)), Group: (128).
 kernel void prefill_moe_router(device const bfloat *routerBf16 [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
                                device float *logits [[buffer(2)]], constant uint &rows [[buffer(3)]],
                                uint2 tg [[threadgroup_position_in_grid]]) {
-  prefill_moe_router_impl<64, 64, 4>(routerBf16, xBf, logits, rows, tg);
+  prefill_moe_router_impl<64, 64>(routerBf16, xBf, logits, rows, tg);
 }
 
 // 1b. Small-batch exact BF16 -> FP32 router matmul: 16x32 tile, 4 SGs (NO half rounding!).
@@ -69,7 +69,7 @@ kernel void prefill_moe_router(device const bfloat *routerBf16 [[buffer(0)]], de
 kernel void prefill_moe_router_16x32(device const bfloat *routerBf16 [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
                                      device float *logits [[buffer(2)]], constant uint &rows [[buffer(3)]],
                                      uint2 tg [[threadgroup_position_in_grid]]) {
-  prefill_moe_router_impl<16, 32, 4>(routerBf16, xBf, logits, rows, tg);
+  prefill_moe_router_impl<16, 32>(routerBf16, xBf, logits, rows, tg);
 }
 
 // 2. Top-8 routing softmax + shared expert sigmoid gate. Grid: (rows), Group: (256).
@@ -376,9 +376,9 @@ kernel void prefill_moe_down(device const uchar *dp0 [[buffer(0)]], device const
   device const bfloat *x0 = actBf + ulong(start) * kPmInter;
   const bool gt8 = nRows > 8u, gt24 = nRows > 24u;
   device const uint4 *p00 = (device const uint4 *)(x0 + ulong(min(uint(coord.y), nRows - 1u)) * kPmInter + 2u * coord.x);
-  device const uint4 *p01 = (device const uint4 *)(x0 + ulong(gt8 ? min(uint(coord.y) + 8u, nRows - 1u) : 0u) * kPmInter + 2u * coord.x);
-  device const uint4 *p10 = (device const uint4 *)(x0 + ulong(hasM1 ? min(uint(coord.y) + 16u, nRows - 1u) : 0u) * kPmInter + 2u * coord.x);
-  device const uint4 *p11 = (device const uint4 *)(x0 + ulong(gt24 ? min(uint(coord.y) + 24u, nRows - 1u) : 0u) * kPmInter + 2u * coord.x);
+  device const uint4 *p01 = (device const uint4 *)(x0 + ulong(min(uint(coord.y) + 8u, nRows - 1u)) * kPmInter + 2u * coord.x);
+  device const uint4 *p10 = (device const uint4 *)(x0 + ulong(min(uint(coord.y) + 16u, nRows - 1u)) * kPmInter + 2u * coord.x);
+  device const uint4 *p11 = (device const uint4 *)(x0 + ulong(min(uint(coord.y) + 24u, nRows - 1u)) * kPmInter + 2u * coord.x);
   for (uint u = 0; u < U; ++u) {
     typename F::SuperMeta sm[4];
     device const uchar *um = cm + ulong(u) * kPmTileRows * F::MB;

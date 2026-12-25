@@ -29,7 +29,7 @@ constant constexpr uint kPqTopK = kQsaTopBlocks;        // 512
 
 // 1. Exact BF16 -> FP32 Q+K (or K-only) projection on Metal 4 matmul2d (NO half rounding).
 //    Output: qOut [rows][512] float (when needQ=1), kOut [rows][128] float.
-template <ushort kM, ushort kN, ushort kSG>
+template <ushort kM, ushort kN>
 inline void prefill_qsa_proj_qk_impl(device const bfloat *Wq, device const bfloat *Wk, device const bfloat *xBf,
                                      device float *qOut, device float *kOut, constant PrefillQsaArgs &a, uint2 tg) {
   const uint mBase = tg.y * uint(kM);
@@ -48,12 +48,12 @@ inline void prefill_qsa_proj_qk_impl(device const bfloat *Wq, device const bfloa
   auto yt = tensor(yPtr, dextents<int, 2>{int(kN), int(validM)}, array<int, 2>{1, int(N)});
   constexpr auto desc = matmul2d_descriptor(kM, kN, kPqHidden, false, true, false,
                                             matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroups<kSG>> op;
+  matmul2d<desc, execution_simdgroups<4>> op;
   auto x0 = xt.template slice<kPqHidden, kM>(0, 0);
   auto w0 = wt.template slice<kPqHidden, kN>(0, 0);
   auto acc = op.template get_destination_cooperative_tensor<decltype(x0), decltype(w0), float>();
   op.run(x0, w0, acc);
-  acc.store(yt.template slice<kN, kM>(0, 0));
+  acc.store(yt);
 }
 
 // Grid: (needQ ? 10 : 2, ceil(rows / 32)), Group: (128).
@@ -61,7 +61,7 @@ kernel void prefill_qsa_proj_qk(device const bfloat *Wq [[buffer(0)]], device co
                                 device const bfloat *xBf [[buffer(2)]], device float *qOut [[buffer(3)]],
                                 device float *kOut [[buffer(4)]], constant PrefillQsaArgs &a [[buffer(5)]],
                                 uint2 tg [[threadgroup_position_in_grid]]) {
-  prefill_qsa_proj_qk_impl<32, 64, 4>(Wq, Wk, xBf, qOut, kOut, a, tg);
+  prefill_qsa_proj_qk_impl<32, 64>(Wq, Wk, xBf, qOut, kOut, a, tg);
 }
 
 // Small-batch Q+K (or K-only) projection: 16x32 tile, 4 SGs (4x more TGs on short prompts).
@@ -70,7 +70,7 @@ kernel void prefill_qsa_proj_qk_16x32(device const bfloat *Wq [[buffer(0)]], dev
                                       device const bfloat *xBf [[buffer(2)]], device float *qOut [[buffer(3)]],
                                       device float *kOut [[buffer(4)]], constant PrefillQsaArgs &a [[buffer(5)]],
                                       uint2 tg [[threadgroup_position_in_grid]]) {
-  prefill_qsa_proj_qk_impl<16, 32, 4>(Wq, Wk, xBf, qOut, kOut, a, tg);
+  prefill_qsa_proj_qk_impl<16, 32>(Wq, Wk, xBf, qOut, kOut, a, tg);
 }
 
 inline void pq_norm_rope_store(float val, device const float *normW, device const float *invFreq, uint pos,
