@@ -229,9 +229,10 @@ void probeMoeM2d(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelProbe>
   probes.push_back(std::move(p));
 }
 
-// prefill_moe_down: one 32-row tile of expert 0, as prefill_moe_group would list it.
+// prefill_moe_down: one 25-row tile of expert 0, as prefill_moe_group would list it
+// (25 exercises all four 8-row quads and tests tail-row clamping when nRows % 8 != 0).
 void probePrefillMoe(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelProbe> &probes) {
-  constexpr uint32_t R = 32, H = 2048, I = 512;
+  constexpr uint32_t R = 25, H = 2048, I = 512;
   const MoeProbeMatrix d = moeProbeMatrix(gpu, GgmlType::IQ3_S, I, H, rng);
   const std::vector<float> act = eighths(rng, R * I);
   std::vector<uint32_t> slots(R), tiles(kPrefillTileHeader + 3, 0);

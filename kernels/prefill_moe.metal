@@ -1,12 +1,12 @@
 // Chunked prefill MoE kernels on execution_simdgroup matmul2d(16, 32, 16) over native tile-of-64 IQ planes.
 //
-// Round 4:
-//   - Router: exact BF16->FP32 simdgroup_float8x8 (32x64 tile, 8 SGs, bfloat4 loads; NO half rounding!).
+// Round 5:
+//   - Router: exact BF16->FP32 Metal 4 matmul2d (64x64 / 16x32 tiles, 4 SGs, NO half rounding!).
 //   - Gate+Up+SiLU: 16 SGs/TG (512 threads, 1 SG per 32-col tile of N=512), ZERO TG, ZERO barriers.
 //     Single-pass fused Gate+Up: reads X ONCE and reuses the left cooperative tensor across both G and U,
 //     holds only 4 slotRow indices per lane (down from 32), and skips the 2nd M=16 half when nRows <= 16.
 //   - Down: 16 SGs/TG (512 threads, 4 N-groups of 512 cols = 2048), ZERO TG, ZERO barriers.
-//     Reads contiguous expActBf directly via tensor() without packing through thread-private indices.
+//     Reads contiguous expActBf directly with clamped row pointers (no OOB past nRows).
 #pragma clang fp reassociate(off)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -32,124 +32,44 @@ inline ushort2 pm_lane_quad(ushort lane) {
                  ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
 }
 
-// 1. Exact BF16 -> FP32 router matmul: 32x64 tile, 8 SGs (simdgroup_float8x8, NO half rounding!).
-// Grid: (256 / 64, ceil(rows / 32)), Group: (256).
-kernel void prefill_moe_router(device const bfloat *routerBf16 [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
-                               device float *logits [[buffer(2)]], constant uint &rows [[buffer(3)]],
-                               uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                               uint lane [[thread_index_in_simdgroup]]) {
-  const uint mBase = tg.y * 32u;
-  const uint nBase = tg.x * 64u;
-  const uint sgM = (sg >> 2) * 16u;
-  const uint sgN = (sg & 3u) * 16u;
-  const uint tid = sg * 32u + lane;
+// 1. Exact BF16 -> FP32 router matmul on Metal 4 matmul2d (NO half rounding!).
+template <ushort kM, ushort kN, ushort kSG>
+inline void prefill_moe_router_impl(device const bfloat *routerBf16, device const bfloat *xBf, device float *logits,
+                                    uint rows, uint2 tg) {
+  const uint mBase = tg.y * uint(kM);
+  if (mBase >= rows) return;
+  const uint nBase = tg.x * uint(kN);
+  const uint validM = min(uint(kM), rows - mBase);
+  device bfloat *xPtr = const_cast<device bfloat *>(xBf + ulong(mBase) * kPmHidden);
+  device bfloat *wPtr = const_cast<device bfloat *>(routerBf16 + ulong(nBase) * kPmHidden);
+  device float *yPtr = logits + ulong(mBase) * kPmExperts + nBase;
 
-  threadgroup float shX[32][32];
-  threadgroup float shW[64][32];
-  simdgroup_float8x8 acc[2][2];
-#pragma unroll
-  for (uint r = 0; r < 2u; ++r)
-#pragma unroll
-    for (uint c = 0; c < 2u; ++c) acc[r][c] = simdgroup_float8x8(0.f);
-
-  for (uint k0 = 0; k0 < kPmHidden; k0 += 32u) {
-    {
-      const uint r = tid >> 3, c4 = (tid & 7u) * 4u;
-      const uint gr = mBase + r;
-      const float4 v = gr < rows ? float4(*(device const bfloat4 *)(xBf + ulong(gr) * kPmHidden + k0 + c4)) : float4(0.f);
-      shX[r][c4 + 0u] = v.x; shX[r][c4 + 1u] = v.y; shX[r][c4 + 2u] = v.z; shX[r][c4 + 3u] = v.w;
-    }
-    for (uint pass = 0; pass < 2u; ++pass) {
-      const uint n = pass * 32u + (tid >> 3), c4 = (tid & 7u) * 4u;
-      const float4 v = float4(*(device const bfloat4 *)(routerBf16 + ulong(nBase + n) * kPmHidden + k0 + c4));
-      shW[n][c4 + 0u] = v.x; shW[n][c4 + 1u] = v.y; shW[n][c4 + 2u] = v.z; shW[n][c4 + 3u] = v.w;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-    for (uint kk = 0; kk < 32u; kk += 8u) {
-      simdgroup_float8x8 x0, x1, w0, w1;
-      simdgroup_load(x0, &shX[sgM + 0u][kk], 32);
-      simdgroup_load(x1, &shX[sgM + 8u][kk], 32);
-      simdgroup_load(w0, &shW[sgN + 0u][kk], 32, ulong2(0, 0), true);
-      simdgroup_load(w1, &shW[sgN + 8u][kk], 32, ulong2(0, 0), true);
-      simdgroup_multiply_accumulate(acc[0][0], x0, w0, acc[0][0]);
-      simdgroup_multiply_accumulate(acc[0][1], x0, w1, acc[0][1]);
-      simdgroup_multiply_accumulate(acc[1][0], x1, w0, acc[1][0]);
-      simdgroup_multiply_accumulate(acc[1][1], x1, w1, acc[1][1]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  threadgroup float *shOut = &shW[0][0];
-#pragma unroll
-  for (uint r = 0; r < 2u; ++r)
-#pragma unroll
-    for (uint c = 0; c < 2u; ++c)
-      simdgroup_store(acc[r][c], shOut + (sgM + r * 8u) * 64u + (sgN + c * 8u), 64);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = tid; e < 32u * 64u; e += 256u) {
-    const uint r = e >> 6, c = e & 63u;
-    if (mBase + r < rows) logits[ulong(mBase + r) * kPmExperts + nBase + c] = shOut[e];
-  }
+  auto xt = tensor(xPtr, dextents<int, 2>{int(kPmHidden), int(validM)}, array<int, 2>{1, int(kPmHidden)});
+  auto wt = tensor(wPtr, dextents<int, 2>{int(kPmHidden), int(kN)}, array<int, 2>{1, int(kPmHidden)});
+  auto yt = tensor(yPtr, dextents<int, 2>{int(kN), int(validM)}, array<int, 2>{1, int(kPmExperts)});
+  constexpr auto desc = matmul2d_descriptor(kM, kN, kPmHidden, false, true, false,
+                                            matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<kSG>> op;
+  auto x0 = xt.template slice<kPmHidden, kM>(0, 0);
+  auto w0 = wt.template slice<kPmHidden, kN>(0, 0);
+  auto acc = op.template get_destination_cooperative_tensor<decltype(x0), decltype(w0), float>();
+  op.run(x0, w0, acc);
+  acc.store(yt.template slice<kN, kM>(0, 0));
 }
 
-// 1b. Small-batch exact BF16 -> FP32 router matmul: 16x32 tile, 4 SGs (simdgroup_float8x8, NO half rounding!).
+// Grid: (256 / 64, ceil(rows / 64)), Group: (128).
+kernel void prefill_moe_router(device const bfloat *routerBf16 [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
+                               device float *logits [[buffer(2)]], constant uint &rows [[buffer(3)]],
+                               uint2 tg [[threadgroup_position_in_grid]]) {
+  prefill_moe_router_impl<64, 64, 4>(routerBf16, xBf, logits, rows, tg);
+}
+
+// 1b. Small-batch exact BF16 -> FP32 router matmul: 16x32 tile, 4 SGs (NO half rounding!).
 // Grid: (256 / 32, ceil(rows / 16)), Group: (128).
 kernel void prefill_moe_router_16x32(device const bfloat *routerBf16 [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
                                      device float *logits [[buffer(2)]], constant uint &rows [[buffer(3)]],
-                                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                                     uint lane [[thread_index_in_simdgroup]]) {
-  const uint mBase = tg.y * 16u;
-  if (mBase >= rows) return;
-  const uint nBase = tg.x * 32u;
-  const uint sgM = (sg >> 1) * 8u;
-  const uint sgN = (sg & 1u) * 16u;
-  const uint tid = sg * 32u + lane;
-
-  threadgroup float shX[16][32];
-  threadgroup float shW[32][32];
-  simdgroup_float8x8 acc[2];
-  acc[0] = simdgroup_float8x8(0.f);
-  acc[1] = simdgroup_float8x8(0.f);
-
-  const uint rLoad = tid >> 3;
-  const uint c4Load = (tid & 7u) * 4u;
-  const uint gr = mBase + rLoad;
-  for (uint k0 = 0; k0 < kPmHidden; k0 += 32u) {
-    {
-      const float4 v = gr < rows ? float4(*(device const bfloat4 *)(xBf + ulong(gr) * kPmHidden + k0 + c4Load)) : float4(0.f);
-      shX[rLoad][c4Load + 0u] = v.x;
-      shX[rLoad][c4Load + 1u] = v.y;
-      shX[rLoad][c4Load + 2u] = v.z;
-      shX[rLoad][c4Load + 3u] = v.w;
-    }
-    for (uint pass = 0; pass < 2u; ++pass) {
-      const uint n = pass * 16u + rLoad;
-      const float4 v = float4(*(device const bfloat4 *)(routerBf16 + ulong(nBase + n) * kPmHidden + k0 + c4Load));
-      shW[n][c4Load + 0u] = v.x;
-      shW[n][c4Load + 1u] = v.y;
-      shW[n][c4Load + 2u] = v.z;
-      shW[n][c4Load + 3u] = v.w;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-    for (uint kk = 0; kk < 32u; kk += 8u) {
-      simdgroup_float8x8 x0, w0, w1;
-      simdgroup_load(x0, &shX[sgM][kk], 32);
-      simdgroup_load(w0, &shW[sgN + 0u][kk], 32, ulong2(0, 0), true);
-      simdgroup_load(w1, &shW[sgN + 8u][kk], 32, ulong2(0, 0), true);
-      simdgroup_multiply_accumulate(acc[0], x0, w0, acc[0]);
-      simdgroup_multiply_accumulate(acc[1], x0, w1, acc[1]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  threadgroup float *shOut = &shW[0][0];
-  simdgroup_store(acc[0], shOut + sgM * 32u + sgN, 32);
-  simdgroup_store(acc[1], shOut + sgM * 32u + sgN + 8u, 32);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = tid; e < 16u * 32u; e += 128u) {
-    const uint r = e >> 5, c = e & 31u;
-    if (mBase + r < rows) logits[ulong(mBase + r) * kPmExperts + nBase + c] = shOut[e];
-  }
+                                     uint2 tg [[threadgroup_position_in_grid]]) {
+  prefill_moe_router_impl<16, 32, 4>(routerBf16, xBf, logits, rows, tg);
 }
 
 // 2. Top-8 routing softmax + shared expert sigmoid gate. Grid: (rows), Group: (256).
@@ -446,21 +366,19 @@ kernel void prefill_moe_down(device const uchar *dp0 [[buffer(0)]], device const
   matmul2d<desc, execution_simdgroup> op;
   auto rA = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto rB = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-  const array<int, 2> stX{1, int(kPmInter)};
-  device bfloat *x0 = const_cast<device bfloat *>(actBf + ulong(start) * kPmInter);
-  auto sampleA = tensor(x0, extents<int, 16, 16>(), stX);
-  auto acc0 = op.template get_destination_cooperative_tensor<decltype(sampleA), decltype(rA), float>();
-  auto acc1 = op.template get_destination_cooperative_tensor<decltype(sampleA), decltype(rA), float>();
+  // Note: IQ native planes interleave Lo (k%8<4) into rA and Hi (k%8>=4) into rB, so match that lane order via uint4 loads.
+  auto left = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+  auto acc0 = op.template get_destination_cooperative_tensor<decltype(left), decltype(rA), float>();
+  auto acc1 = op.template get_destination_cooperative_tensor<decltype(left), decltype(rA), float>();
 #pragma unroll
   for (ushort e = 0; e < 16; ++e) acc0[e] = 0.f, acc1[e] = 0.f;
 
-  // Note: IQ native planes interleave Lo (k%8<4) into rA and Hi (k%8>=4) into rB, so match that lane order via uint4 loads.
-  auto left = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+  device const bfloat *x0 = actBf + ulong(start) * kPmInter;
   const bool gt8 = nRows > 8u, gt24 = nRows > 24u;
   device const uint4 *p00 = (device const uint4 *)(x0 + ulong(min(uint(coord.y), nRows - 1u)) * kPmInter + 2u * coord.x);
-  device const uint4 *p01 = (device const uint4 *)(x0 + ulong(gt8 ? (uint(coord.y) + 8u) : 0u) * kPmInter + 2u * coord.x);
-  device const uint4 *p10 = (device const uint4 *)(x0 + ulong(hasM1 ? (uint(coord.y) + 16u) : 0u) * kPmInter + 2u * coord.x);
-  device const uint4 *p11 = (device const uint4 *)(x0 + ulong(gt24 ? (uint(coord.y) + 24u) : 0u) * kPmInter + 2u * coord.x);
+  device const uint4 *p01 = (device const uint4 *)(x0 + ulong(gt8 ? min(uint(coord.y) + 8u, nRows - 1u) : 0u) * kPmInter + 2u * coord.x);
+  device const uint4 *p10 = (device const uint4 *)(x0 + ulong(hasM1 ? min(uint(coord.y) + 16u, nRows - 1u) : 0u) * kPmInter + 2u * coord.x);
+  device const uint4 *p11 = (device const uint4 *)(x0 + ulong(gt24 ? min(uint(coord.y) + 24u, nRows - 1u) : 0u) * kPmInter + 2u * coord.x);
   for (uint u = 0; u < U; ++u) {
     typename F::SuperMeta sm[4];
     device const uchar *um = cm + ulong(u) * kPmTileRows * F::MB;
