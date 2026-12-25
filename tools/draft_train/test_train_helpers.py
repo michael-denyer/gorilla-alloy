@@ -61,6 +61,59 @@ def write_gdex_v1(
                 f.write(struct.pack(f"<{cap_w}H", *row))
 
 
+def write_q4kd_v1(
+    kd_dir: Path,
+    docs: list[tuple[str, list[int], list[list[int]], list[list[int]], list[list[float]]]],
+    *,
+    top_k: int = 4,
+    fmt: str = tdm.Q4KD_FORMAT,
+    cap_w: int = tdm.CAPTURE_W,
+    vocab_size: int = tdm.VOCAB_SIZE,
+) -> None:
+    """Write a synthetic q4kd-v1 dataset directory matching tools/extract_kd.mm."""
+    kd_dir.mkdir(parents=True, exist_ok=True)
+    offsets: list[int] = [0]
+    total_tokens = 0
+    with (
+        (kd_dir / "tokens.u32").open("wb") as f_tok,
+        (kd_dir / "captures.bf16").open("wb") as f_cap,
+        (kd_dir / "topk_ids.u32").open("wb") as f_ids,
+        (kd_dir / "topk_vals.f16").open("wb") as f_vals,
+        (kd_dir / "doc_meta.jsonl").open("w", encoding="utf-8") as f_meta,
+    ):
+        for doc_idx, (tag, ids, caps_rows, tk_ids_rows, tk_vals_rows) in enumerate(docs):
+            length = len(ids)
+            if len(caps_rows) != length or len(tk_ids_rows) != length or len(tk_vals_rows) != length:
+                raise ValueError("all per-token lists must have matching length")
+            f_tok.write(struct.pack(f"<{length}I", *ids))
+            for row in caps_rows:
+                f_cap.write(struct.pack(f"<{cap_w}H", *row))
+            for row in tk_ids_rows:
+                if len(row) != top_k:
+                    raise ValueError(f"expected top_k={top_k}, got {len(row)}")
+                f_ids.write(struct.pack(f"<{top_k}I", *row))
+            for row in tk_vals_rows:
+                if len(row) != top_k:
+                    raise ValueError(f"expected top_k={top_k}, got {len(row)}")
+                f_vals.write(struct.pack(f"<{top_k}e", *row))
+            f_meta.write(json.dumps({"doc_idx": doc_idx, "tag": tag, "start": total_tokens, "length": length}) + "\n")
+            total_tokens += length
+            offsets.append(total_tokens)
+
+    (kd_dir / "doc_offsets.u64").write_bytes(struct.pack(f"<{len(offsets)}Q", *offsets))
+    meta = {
+        "format": fmt,
+        "target_model": "synthetic",
+        "capture_layers": [20, 24, 28, 32, 36],
+        "capture_width": cap_w,
+        "vocab_size": vocab_size,
+        "top_k": top_k,
+        "num_docs": len(docs),
+        "total_tokens": total_tokens,
+    }
+    (kd_dir / "kd_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+
 def normalize_text(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
 
@@ -404,13 +457,18 @@ class TestTrainerV2Helpers(unittest.TestCase):
     def test_validate_args_rejects_invalid_and_non_finite_flags(self) -> None:
         def make_args(**overrides):
             base = {
+                "data": [Path("sample.bin")],
+                "kd_dir": None,
                 "lr": 2e-5,
                 "warmup_frac": 0.05,
                 "grad_accum": 4,
                 "epochs": 2,
                 "loss_mode": "full",
                 "base_weight": 0.0,
+                "kl_weight": None,
+                "ce_weight": None,
                 "sel_weight": 1.0,
+                "kd_temp": 1.0,
                 "detach_unary": False,
                 "scale_reg": 0.0,
                 "anchor_reg": 0.0,
@@ -424,7 +482,36 @@ class TestTrainerV2Helpers(unittest.TestCase):
 
         tdm.validate_args(make_args())
         tdm.validate_args(make_args(eval_frac=0.0, warmup_frac=0.0, loss_mode="top16", detach_unary=True))
+        # KD mode defaults and explicit weights.
+        tdm.validate_args(make_args(data=None, kd_dir=Path("kd"), base_weight=None, sel_weight=None))
+        tdm.validate_args(
+            make_args(
+                data=None,
+                kd_dir=Path("kd"),
+                base_weight=None,
+                kl_weight=1.0,
+                ce_weight=0.1,
+                sel_weight=0.1,
+                kd_temp=1.5,
+            )
+        )
         for bad in (
+            {"data": None, "kd_dir": None},
+            {"data": [Path("a.bin")], "kd_dir": Path("kd")},
+            {"kl_weight": 1.0},
+            {"ce_weight": 0.1},
+            {"data": None, "kd_dir": Path("kd"), "base_weight": 0.1},
+            {
+                "data": None,
+                "kd_dir": Path("kd"),
+                "base_weight": None,
+                "kl_weight": 0.0,
+                "ce_weight": 0.0,
+                "sel_weight": 0.0,
+            },
+            {"data": None, "kd_dir": Path("kd"), "base_weight": None, "kl_weight": -0.1},
+            {"data": None, "kd_dir": Path("kd"), "base_weight": None, "kd_temp": 0.0},
+            {"data": None, "kd_dir": Path("kd"), "base_weight": None, "kd_temp": float("nan")},
             {"lr": 0.0},
             {"lr": float("nan")},
             {"warmup_frac": 1.0},
@@ -690,6 +777,372 @@ class TestTrainerV2Helpers(unittest.TestCase):
             tdm.export_model(model, raw_orig, skip_dir, src_dir, skip_sel_proj=True)
             reloaded_skip = tdm.read_safetensors_bf16(skip_dir / "model.safetensors")
             self.assertTrue(np.all(reloaded_skip["candidate_selector.hidden_projection.weight"] == 0x0000))
+
+
+class TestQ4kdDatasetAndLoss(unittest.TestCase):
+    def _make_sample_docs(
+        self, top_k: int = 4
+    ) -> list[tuple[str, list[int], list[list[int]], list[list[int]], list[list[float]]]]:
+        specs = [
+            ("onpolicy_harvest_prose", 20, 100),
+            ("onpolicy_bench_prose", 18, 200),
+            ("docs_prose", 16, 300),
+            ("onpolicy_heldout_code", 16, 400),
+        ]
+        docs = []
+        for d_idx, (tag, length, base_tok) in enumerate(specs):
+            ids = [base_tok + t for t in range(length)]
+            caps = [
+                [((d_idx + 1) * 0x1000 + (t * 31 + c)) & 0xFFFF for c in range(tdm.CAPTURE_W)] for t in range(length)
+            ]
+            tk_ids = [[base_tok + t + k + 1 for k in range(top_k)] for t in range(length)]
+            tk_vals = [[5.0 - 0.5 * k - 0.01 * t for k in range(top_k)] for t in range(length)]
+            docs.append((tag, ids, caps, tk_ids, tk_vals))
+        return docs
+
+    def test_index_q4kd_excludes_bench_and_validates_boundaries(self) -> None:
+        docs = self._make_sample_docs(top_k=4)
+        with tempfile.TemporaryDirectory() as td:
+            kd_dir = Path(td) / "kd"
+            write_q4kd_v1(kd_dir, docs, top_k=4)
+
+            idx = tdm.index_q4kd(kd_dir)
+            self.assertEqual(idx.num_docs, 4)
+            self.assertEqual(idx.excluded_docs, 2)
+            self.assertEqual([e.tag for e in idx.entries], ["onpolicy_harvest_prose", "docs_prose"])
+            self.assertEqual([(e.start, e.length) for e in idx.entries], [(0, 20), (38, 16)])
+
+            # Empty exclusion prefix retains all docs.
+            idx_all = tdm.index_q4kd(kd_dir, exclude_prefixes=())
+            self.assertEqual(len(idx_all.entries), 4)
+            self.assertEqual(idx_all.excluded_docs, 0)
+
+            # Empty dataset is handled cleanly.
+            empty_dir = Path(td) / "empty"
+            write_q4kd_v1(empty_dir, [], top_k=4)
+            idx_empty = tdm.index_q4kd(empty_dir)
+            self.assertEqual(idx_empty.total_tokens, 0)
+            self.assertEqual(idx_empty.entries, [])
+
+            # Bad format rejected.
+            bad_fmt = Path(td) / "bad_fmt"
+            write_q4kd_v1(bad_fmt, docs[:1], top_k=4, fmt="q4kd-v99")
+            with self.assertRaisesRegex(ValueError, "unsupported format"):
+                tdm.index_q4kd(bad_fmt)
+
+            # Truncated binary rejected.
+            trunc_dir = Path(td) / "trunc"
+            write_q4kd_v1(trunc_dir, docs[:1], top_k=4)
+            raw = (trunc_dir / "topk_vals.f16").read_bytes()
+            (trunc_dir / "topk_vals.f16").write_bytes(raw[:-2])
+            with self.assertRaisesRegex(ValueError, "size mismatch"):
+                tdm.index_q4kd(trunc_dir)
+
+            # Non-monotonic doc_offsets rejected.
+            bad_off = Path(td) / "bad_off"
+            write_q4kd_v1(bad_off, docs[:2], top_k=4)
+            (bad_off / "doc_offsets.u64").write_bytes(struct.pack("<3Q", 0, 25, 38))
+            with self.assertRaisesRegex(ValueError, "disagrees with doc_offsets"):
+                tdm.index_q4kd(bad_off)
+
+            (bad_off / "doc_offsets.u64").write_bytes(struct.pack("<3Q", 0, 40, 38))
+            with self.assertRaisesRegex(ValueError, "non-monotonic doc_offsets"):
+                tdm.index_q4kd(bad_off)
+
+    def test_find_kd_start_anchor_detects_qwen4_assistant_header(self) -> None:
+        # Non-chat doc falls back to min_ctx.
+        plain = list(range(10, 40))
+        self.assertEqual(tdm.find_kd_start_anchor(plain, min_ctx=8, assistant_only=True), 8)
+        # Chat doc with <|im_start|>assistant\n<think></think> starts immediately after </think>.
+        chat_think = [1] * 20 + list(tdm.QWEN4_ASSISTANT_PREFIX) + list(tdm.QWEN4_EMPTY_THINK) + [2] * 30
+        self.assertEqual(tdm.find_kd_start_anchor(chat_think, min_ctx=8, assistant_only=True), 25)
+        self.assertEqual(tdm.find_kd_start_anchor(chat_think, min_ctx=8, assistant_only=False), 8)
+        # Chat doc without empty think tag starts right after <|im_start|>assistant\n.
+        chat_plain = [1] * 12 + list(tdm.QWEN4_ASSISTANT_PREFIX) + [99, 100, 101]
+        self.assertEqual(tdm.find_kd_start_anchor(chat_plain, min_ctx=8, assistant_only=True), 15)
+
+    @unittest.skipUnless(np is not None, "numpy not installed; run with `uv run`")
+    def test_q4kd_memmap_doc_boundaries_and_readonly(self) -> None:
+        docs = self._make_sample_docs(top_k=4)
+        with tempfile.TemporaryDirectory() as td:
+            kd_dir = Path(td) / "kd"
+            write_q4kd_v1(kd_dir, docs, top_k=4)
+
+            with tdm.load_q4kd(kd_dir) as ds:
+                self.assertEqual(len(ds), 2)
+                self.assertEqual(ds.excluded_docs, 2)
+                self.assertEqual(ds.top_k, 4)
+
+                # Negative indexing matches last retained doc ("docs_prose", original doc 2).
+                tag_neg, ids_neg, caps_neg, tk_ids_neg, tk_vals_neg = ds[-1]
+                tag_pos, ids_pos, caps_pos, tk_ids_pos, tk_vals_pos = ds[1]
+                self.assertEqual(tag_neg, "docs_prose")
+                self.assertEqual(tag_neg, tag_pos)
+                self.assertTrue(np.array_equal(ids_neg, ids_pos))
+                self.assertTrue(np.array_equal(caps_neg, caps_pos))
+                self.assertTrue(np.array_equal(tk_ids_neg, tk_ids_pos))
+                self.assertTrue(np.array_equal(tk_vals_neg, tk_vals_pos))
+
+                # Doc 0 and doc 1 slices strictly respect doc boundaries (skipping excluded doc 1).
+                expected_kept = [docs[0], docs[2]]
+                kept_caps = None
+                for i, (exp_tag, exp_ids, exp_caps, exp_tk_ids, exp_tk_vals) in enumerate(expected_kept):
+                    tag, ids, caps, tk_ids, tk_vals = ds[i]
+                    self.assertEqual(tag, exp_tag)
+                    self.assertEqual(ids.dtype, np.int32)
+                    self.assertEqual(caps.dtype, np.uint16)
+                    self.assertEqual(tk_ids.dtype, np.uint32)
+                    self.assertEqual(tk_vals.dtype, np.float16)
+                    self.assertFalse(caps.flags.writeable)
+                    self.assertFalse(tk_ids.flags.writeable)
+                    self.assertFalse(tk_vals.flags.writeable)
+                    self.assertIsNotNone(caps.base)
+                    self.assertTrue(np.array_equal(ids, np.array(exp_ids, dtype=np.int32)))
+                    self.assertTrue(np.array_equal(caps, np.array(exp_caps, dtype=np.uint16)))
+                    self.assertTrue(np.array_equal(tk_ids, np.array(exp_tk_ids, dtype=np.uint32)))
+                    np.testing.assert_allclose(tk_vals, np.array(exp_tk_vals, dtype=np.float16))
+                    if i == 0:
+                        kept_caps = caps
+
+                with self.assertRaises(IndexError):
+                    _ = ds[2]
+
+            # Closed dataset raises cleanly while previously returned views remain safe to read.
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                _ = ds[0]
+            assert kept_caps is not None
+            self.assertTrue(np.array_equal(kept_caps, np.array(docs[0][2], dtype=np.uint16)))
+
+            # Out-of-range topk_id rejected on access.
+            bad_tok_dir = Path(td) / "bad_topk"
+            bad_docs = [(docs[0][0], docs[0][1], docs[0][2], [[tdm.VOCAB_SIZE, 1, 2, 3]] * len(docs[0][1]), docs[0][4])]
+            write_q4kd_v1(bad_tok_dir, bad_docs, top_k=4)
+            with tdm.load_q4kd(bad_tok_dir) as ds_bad, self.assertRaisesRegex(ValueError, "out-of-range topk_id"):
+                _ = ds_bad[0]
+
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_topk_kl_zero_at_match_and_exact_gradient(self) -> None:
+        mx.set_default_device(mx.cpu)
+        tk_ids = mx.array([[[0, 1, 2, 3, 4, 5, 6, 7]]], dtype=mx.int32)
+        tk_vals = mx.array([[[3.2, 1.5, -0.4, 0.8, -1.2, 2.1, 0.0, -2.5]]], dtype=mx.float32)
+        pos_w = mx.ones((1, 1), dtype=mx.float32)
+
+        # Exact match over full narrow vocab gives 0.0 KL and 0.0 gradient at both T=1 and T=2.
+        for temp in (1.0, 2.0):
+
+            def kl_fn(logits, t=temp):
+                loss, _ = tdm.compute_topk_kl_loss(logits, tk_ids, tk_vals, pos_w, kd_temp=t)
+                return loss
+
+            val, grad = mx.value_and_grad(kl_fn)(tk_vals)
+            mx.eval(val, grad)
+            self.assertAlmostEqual(float(val.item()), 0.0, places=6)
+            self.assertLess(float(mx.abs(grad).max().item()), 1e-6)
+
+            # Analytical gradient check: d[T^2 KL(q_T || p_T)] / dz = T * (p_T - q_T).
+            student = mx.array([[[0.5, -0.5, 1.0, 0.2, 0.0, -1.0, 0.3, 0.1]]], dtype=mx.float32)
+            val_m, grad_m = mx.value_and_grad(kl_fn)(student)
+            mx.eval(val_m, grad_m)
+            self.assertGreater(float(val_m.item()), 0.0)
+            s_np = np.array(student[0, 0]) / temp
+            t_np = np.array(tk_vals[0, 0]) / temp
+            p_t = np.exp(s_np - s_np.max())
+            p_t /= p_t.sum()
+            q_t = np.exp(t_np - t_np.max())
+            q_t /= q_t.sum()
+            expected_grad = temp * (p_t - q_t)
+            np.testing.assert_allclose(np.array(grad_m[0, 0]), expected_grad, rtol=1e-5, atol=1e-5)
+
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_topk_kl_narrow_masking_and_all_masked_zero_grad(self) -> None:
+        mx.set_default_device(mx.cpu)
+        # Small synthetic narrow vocab: [0..15] U [100..107] -> 24 narrow rows; [16..99] excluded.
+        n_low, n_high, v_full = 16, 100, 108
+        v_narrow = n_low + (v_full - n_high)
+        # Verify mapping directly for low, excluded, high, and out-of-range IDs.
+        mapped, valid = tdm.full_to_narrow_mx(
+            mx.array([0, 15, 16, 99, 100, 107, 108, -1], dtype=mx.int32),
+            narrow_low=n_low,
+            narrow_high=n_high,
+            vocab_size=v_full,
+        )
+        mx.eval(mapped, valid)
+        self.assertEqual(np.array(mapped).tolist(), [0, 15, 0, 0, 16, 23, 0, 0])
+        self.assertEqual(np.array(valid).tolist(), [True, True, False, False, True, True, False, False])
+
+        # Mix low-narrow (3), excluded (50, 99), and high-narrow (101 -> narrow 17).
+        student = mx.zeros((1, 2, v_narrow), dtype=mx.float32)
+        tk_ids = mx.array([[[3, 50, 101, 99], [50, 60, 70, 80]]], dtype=mx.int32)
+        tk_vals_a = mx.array([[[4.0, 99.0, 2.0, -50.0], [1.0, 2.0, 3.0, 4.0]]], dtype=mx.float32)
+        tk_vals_b = mx.array([[[4.0, -99.0, 2.0, 50.0], [10.0, 20.0, 30.0, 40.0]]], dtype=mx.float32)
+        pos_w = mx.ones((1, 2), dtype=mx.float32)
+
+        def fn(logits, vals):
+            loss, _ = tdm.compute_topk_kl_loss(
+                logits, tk_ids, vals, pos_w, narrow_low=n_low, narrow_high=n_high, vocab_size=v_full
+            )
+            return loss
+
+        loss_a, grad_a = mx.value_and_grad(lambda x: fn(x, tk_vals_a))(student)
+        loss_b, grad_b = mx.value_and_grad(lambda x: fn(x, tk_vals_b))(student)
+        mx.eval(loss_a, grad_a, loss_b, grad_b)
+        # Masked out-of-narrow logits must have zero effect on loss or gradient.
+        self.assertAlmostEqual(float(loss_a.item()), float(loss_b.item()), places=6)
+        np.testing.assert_allclose(np.array(grad_a), np.array(grad_b), atol=1e-6)
+        # Position 1 had all-excluded teacher tokens -> zero gradient on position 1.
+        self.assertEqual(float(mx.abs(grad_a[0, 1]).sum().item()), 0.0)
+        # Position 0 renormalizes teacher mass onto narrow indices 3 and 17.
+        self.assertLess(float(grad_a[0, 0, 3].item()), 0.0)
+        self.assertLess(float(grad_a[0, 0, 17].item()), 0.0)
+
+        # All-masked inputs produce exact zero loss and zero finite gradients in compute_dflash_kd_loss.
+        mx.random.seed(17)
+        b_sz, p_len, h_dim, sel_dim = 2, tdm.PROPOSALS, 32, 16
+        normed = mx.random.normal((b_sz, p_len, h_dim))
+        head = mx.random.normal((v_narrow, h_dim))
+        sel_proj_w = mx.random.normal((sel_dim, h_dim))
+        sel_pred = mx.random.normal((v_full, sel_dim))
+        sel_succ = mx.random.normal((v_narrow, sel_dim))
+        prev_ids = mx.zeros((b_sz, p_len), dtype=mx.int32)
+        tgt = mx.zeros((b_sz, p_len), dtype=mx.int32)
+        all_false_valid = mx.zeros((b_sz, p_len), dtype=mx.bool_)
+        all_excluded_tk = mx.full((b_sz, p_len, 4), 50, dtype=mx.int32)
+        tk_v = mx.ones((b_sz, p_len, 4), dtype=mx.float32)
+        ones_pos = mx.ones((b_sz, p_len), dtype=mx.float32)
+
+        def all_masked_kd(sp_w, nrm):
+            tot, kl_l, ce_l, sel_l, l_s, e_s = tdm.compute_dflash_kd_loss(
+                nrm,
+                head,
+                sp_w,
+                sel_pred,
+                sel_succ,
+                prev_ids,
+                tgt,
+                all_false_valid,
+                all_excluded_tk,
+                tk_v,
+                ones_pos,
+                loss_mode="full",
+                kl_weight=1.0,
+                ce_weight=0.1,
+                sel_weight=0.1,
+                narrow_low=n_low,
+                narrow_high=n_high,
+                vocab_size=v_full,
+            )
+            return tot, (kl_l, ce_l, sel_l, l_s, e_s)
+
+        (tot, metrics), (g_sp, g_nrm) = mx.value_and_grad(all_masked_kd, argnums=(0, 1))(sel_proj_w, normed)
+        mx.eval(tot, *metrics, g_sp, g_nrm)
+        self.assertEqual(float(tot.item()), 0.0)
+        for m in metrics:
+            self.assertEqual(float(m.item()), 0.0)
+        self.assertEqual(float(mx.abs(g_sp).sum().item()), 0.0)
+        self.assertEqual(float(mx.abs(g_nrm).sum().item()), 0.0)
+
+        # When all teacher top-K are excluded but tgt_valid is True, KL falls back to CE cleanly.
+        all_true_valid = mx.ones((b_sz, p_len), dtype=mx.bool_)
+        tot_fb, kl_fb, ce_fb, _, _, _ = tdm.compute_dflash_kd_loss(
+            normed,
+            head,
+            sel_proj_w,
+            sel_pred,
+            sel_succ,
+            prev_ids,
+            tgt,
+            all_true_valid,
+            all_excluded_tk,
+            tk_v,
+            ones_pos,
+            kl_weight=1.0,
+            ce_weight=0.0,
+            sel_weight=0.0,
+            narrow_low=n_low,
+            narrow_high=n_high,
+            vocab_size=v_full,
+        )
+        mx.eval(tot_fb, kl_fb, ce_fb)
+        self.assertGreater(float(kl_fb.item()), 0.0)
+        self.assertAlmostEqual(float(kl_fb.item()), float(ce_fb.item()), places=5)
+        self.assertAlmostEqual(float(tot_fb.item()), float(ce_fb.item()), places=5)
+
+        # In kl_mode="joint", pure soft KL (sel_weight=0) flows non-zero gradients into both normed and sel_proj_w.
+        valid_tk = mx.broadcast_to(mx.array([[[0, 1, 2, 100]]], dtype=mx.int32), (b_sz, p_len, 4))
+
+        def joint_kl_fn(sp_w, nrm):
+            tot, kl_l, _, _, _, _ = tdm.compute_dflash_kd_loss(
+                nrm,
+                head,
+                sp_w,
+                sel_pred,
+                sel_succ,
+                prev_ids,
+                tgt,
+                all_true_valid,
+                valid_tk,
+                tk_v,
+                ones_pos,
+                kl_mode="joint",
+                kl_weight=1.0,
+                ce_weight=0.0,
+                sel_weight=0.0,
+                narrow_low=n_low,
+                narrow_high=n_high,
+                vocab_size=v_full,
+            )
+            return tot, kl_l
+
+        (tot_j, kl_j), (g_sp_j, g_nrm_j) = mx.value_and_grad(joint_kl_fn, argnums=(0, 1))(sel_proj_w, normed)
+        mx.eval(tot_j, kl_j, g_sp_j, g_nrm_j)
+        self.assertGreater(float(kl_j.item()), 0.0)
+        self.assertGreater(float(mx.abs(g_sp_j).sum().item()), 0.0)
+        self.assertGreater(float(mx.abs(g_nrm_j).sum().item()), 0.0)
+
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_eval_kd_seqs_end_to_end_on_synthetic_q4kd(self) -> None:
+        mx.set_default_device(mx.cpu)
+        mx.random.seed(23)
+        model = tdm.DFlash2Model()
+        v_small = 32
+        embed = mx.random.normal((tdm.VOCAB_SIZE, tdm.H)).astype(mx.bfloat16)
+        head = mx.random.normal((v_small, tdm.H)).astype(mx.bfloat16)
+        sel_pred = mx.random.normal((tdm.VOCAB_SIZE, tdm.SEL_DIM)).astype(mx.float32)
+        sel_succ = mx.random.normal((v_small, tdm.SEL_DIM)).astype(mx.bfloat16)
+        cos_t, sin_t = tdm.precompute_rope(64)
+
+        docs = [
+            (
+                "onpolicy_harvest_prose",
+                [i % v_small for i in range(20)],
+                [[0x3C00] * tdm.CAPTURE_W for _ in range(20)],
+                [[(i + k) % v_small for k in range(4)] for i in range(20)],
+                [[3.0 - 0.5 * k for k in range(4)] for _ in range(20)],
+            )
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            kd_dir = Path(td) / "kd"
+            write_q4kd_v1(kd_dir, docs, top_k=4)
+            with tdm.load_q4kd(kd_dir) as ds:
+                ev = tdm.eval_kd_seqs(
+                    model,
+                    ds,
+                    embed,
+                    head,
+                    sel_pred,
+                    sel_succ,
+                    cos_t,
+                    sin_t,
+                    anchors_per_seq=3,
+                    compute_dtype=mx.bfloat16,
+                )
+        self.assertEqual(ev["anchors"], 3)
+        self.assertGreater(float(ev["kl"]), 0.0)
+        self.assertGreater(float(ev["base_ce"]), 0.0)
+        self.assertGreater(float(ev["full_ce"]), 0.0)
+        self.assertGreater(float(ev["sel_ce"]), 0.0)
+        self.assertGreaterEqual(float(ev["l_std"]), 0.0)
+        self.assertEqual(len(ev["accs"]), tdm.PROPOSALS)
 
 
 if __name__ == "__main__":
