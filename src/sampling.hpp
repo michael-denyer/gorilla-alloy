@@ -21,6 +21,28 @@ public:
 
   explicit Sampler(Gpu &gpu);
 
+  // True when every tree node unconditionally draws one uniform from rng and can be
+  // sampled in parallel inside the verify command buffer (enabling draft_.proposeAhead).
+  static bool canBatchSample(const SamplingParams &params, uint32_t vocab);
+
+  // True when top-k / top-p candidates for all rows can be pre-extracted in one dispatch
+  // inside the verify command buffer before CPU tree-walking.
+  static bool canBatchExtract(const SamplingParams &params, uint32_t vocab);
+
+  // Encode multi-row GPU sampling (for canBatchSample) into an open verify Encoder,
+  // writing sampled token IDs directly into outTokens[0..rows-1] (e.g. target.s.argmax).
+  void encodeBatchSample(Encoder &enc, BufView logits, BufView outTokens, uint32_t row0, uint32_t rows, uint32_t vocab,
+                         const SamplingParams &params, const float *rowU);
+
+  // Encode multi-row GPU candidate extraction (for top-k / top-p) into an open verify Encoder.
+  void encodeBatchExtract(Encoder &enc, BufView logits, uint32_t row0, uint32_t rows, uint32_t vocab,
+                          const SamplingParams &params);
+
+  // Walk a verify tree using stats/candidates previously populated by encodeBatchExtract.
+  TreeSampleResult sampleTreePreextracted(BufView logits, uint32_t vocab, const uint32_t *tokens,
+                                          const int32_t *parents, uint32_t rows, const SamplingParams &params,
+                                          SamplingRng &rng);
+
   // Sample one token from logits[row][0..vocab-1].
   uint32_t sampleRow(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params, SamplingRng &rng);
 
@@ -41,7 +63,6 @@ private:
     uint32_t count;
     uint32_t overflow;
     uint32_t sampled;
-    uint32_t aboveMin;
     uint32_t argmax;
   };
   struct Cand {
@@ -49,13 +70,21 @@ private:
     float logit;
   };
 
+  void encodePass(Encoder &enc, BufView logits, BufView outTokens, bool writeArgmax, uint32_t row0, uint32_t rows,
+                  uint32_t vocab, const SamplingParams &params, float extractOffset, uint32_t maxExtract,
+                  const float *rowU, bool needSample);
   void dispatchExtract(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
                        float extractOffset, uint32_t maxExtract, float u, bool needSample);
-  bool tryBuildExactFromGpu(const RowStats &stats, const SamplingParams &params, FilteredDistribution &out) const;
+  bool tryBuildExactFromGpu(const RowStats &stats, const Cand *raw, const SamplingParams &params,
+                            FilteredDistribution &out) const;
+  uint32_t samplePreextractedRow(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
+                                 SamplingRng &rng);
 
   Gpu &gpu_;
   BufView statsBuf_;
   BufView candsBuf_;
+  BufView splitBuf_;
+  BufView dummyOutTok_;
 };
 
 } // namespace q4e

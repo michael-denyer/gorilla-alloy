@@ -2,6 +2,7 @@
 // GPU sampler matches the CPU FP64 reference, and that --seed is deterministic.
 // usage: sample_check GGUF METALLIB DRAFT [--n N] [sampling flags]
 #include "../src/draft.hpp"
+#include "../src/encoder.hpp"
 #include "../src/engine.hpp"
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
@@ -184,6 +185,71 @@ bool runSyntheticTests(Gpu &gpu, double bonferroniAlpha) {
                 pass ? "PASS" : "FAIL");
     std::fflush(stdout);
   }
+
+  // Deterministic batch (1..16 rows) vs single-row sampleRow exact parity for both
+  // encodeBatchSample (pure temp / min-p) and encodeBatchExtract + sampleTreePreextracted
+  // (including a top-k widen-and-retry case where fewer than topK tokens pass -12*T).
+  BufView batchLogits = gpu.alloc(uint64_t(Engine::kMaxRows) * V * 4, "sample-check-batch-logits");
+  BufView batchOut = gpu.alloc(uint64_t(Engine::kMaxRows) * 4, "sample-check-batch-out");
+  auto *bl = reinterpret_cast<float *>(batchLogits.host);
+  for (uint32_t r = 0; r < Engine::kMaxRows; ++r) {
+    float *row = bl + size_t(r) * V;
+    for (uint32_t i = 0; i < V; ++i) row[i] = -30.0f + float(gen.nextDouble()) * 4.0f;
+    for (int i = 0; i < 8; ++i) {
+      const uint32_t id = (headToks[i] + r * 31337u) % V;
+      // Row 3 has only 2 tokens inside -12*T and 6 more inside -18*T to force top-k widen-and-retry.
+      row[id] = (r == 3 && i >= 2) ? (5.0f - 10.0f - 0.1f * float(i)) : (headVals[i] - 0.05f * float(r));
+    }
+  }
+  uint32_t batchMismatches = 0;
+  const SamplingParams batchSampleCases[] = {{0.7f, 0, 1.0f, 0.0f, 701}, {0.7f, 0, 1.0f, 0.05f, 702}};
+  for (const SamplingParams &sp : batchSampleCases) {
+    for (uint32_t rows : {1u, 7u, Engine::kMaxRows}) {
+      float rowU[Engine::kMaxRows] = {};
+      SamplingRng rBatch(sp.seed + rows), rPlain(sp.seed + rows);
+      for (uint32_t r = 0; r < rows; ++r) rowU[r] = std::min(float(rBatch.nextDouble()), 0.99999994f);
+      std::memset(batchOut.host, 0xA5, Engine::kMaxRows * 4);
+      {
+        Encoder enc(gpu);
+        sampler.encodeBatchSample(enc, batchLogits, batchOut, 0, rows, V, sp, rowU);
+        enc.finish();
+      }
+      const auto *got = reinterpret_cast<const uint32_t *>(batchOut.host);
+      for (uint32_t r = 0; r < rows; ++r) {
+        const uint32_t exp = sampler.sampleRow(batchLogits, r, V, sp, rPlain);
+        batchMismatches += (got[r] != exp);
+      }
+    }
+  }
+  // Pre-extracted chain tree parity (4-node chain hitting row 3's widen-and-retry path).
+  const uint32_t chainRows = 16;
+  uint32_t chainToks[chainRows];
+  int32_t chainParents[chainRows];
+  chainToks[0] = 0;
+  chainParents[0] = -1;
+  for (uint32_t r = 1; r < chainRows; ++r) {
+    chainToks[r] = (headToks[0] + (r - 1) * 31337u) % V; // matches top token of row r-1
+    chainParents[r] = int32_t(r - 1);
+  }
+  const SamplingParams extractCases[] = {{0.7f, 40, 0.9f, 0.0f, 801}, {0.7f, 5, 1.0f, 0.0f, 802}};
+  for (const SamplingParams &sp : extractCases) {
+    for (uint32_t t = 0; t < 8; ++t) {
+      {
+        Encoder enc(gpu);
+        sampler.encodeBatchExtract(enc, batchLogits, 0, chainRows, V, sp);
+        enc.finish();
+      }
+      SamplingRng rPre(sp.seed + t), rTree(sp.seed + t);
+      const TreeSampleResult a =
+          sampler.sampleTreePreextracted(batchLogits, V, chainToks, chainParents, chainRows, sp, rPre);
+      const TreeSampleResult b = sampler.sampleTree(batchLogits, V, chainToks, chainParents, chainRows, sp, rTree);
+      batchMismatches += (a.path != b.path || a.bonusToken != b.bonusToken || rPre.nextU64() != rTree.nextU64());
+    }
+  }
+  const bool batchOk = (batchMismatches == 0);
+  ok &= batchOk;
+  std::printf("  Batch (1..16 rows) vs sampleRow parity: %s (%u mismatches)\n", batchOk ? "PASS" : "FAIL",
+              batchMismatches);
   return ok;
 }
 
@@ -292,9 +358,12 @@ int main(int argc, char **argv) {
     std::printf("\n=== Speculation vs plain decoding, token for token (rows=%u) ===\n", policy.rows);
     SamplingParams pure;
     pure.temperature = 1.0f;
+    SamplingParams minPOnly;
+    minPOnly.temperature = 0.7f;
+    minPOnly.minP = 0.05f;
     for (const auto &[name, text] : prompts) {
       const auto prompt = chatTokens(tok, text);
-      for (SamplingParams ssp : {SamplingParams{}, sp, pure}) {
+      for (SamplingParams ssp : {SamplingParams{}, sp, pure, minPOnly}) {
         const uint32_t runs = ssp.isGreedy() ? 1 : N;
         uint32_t same = 0;
         size_t tokens = 0;
@@ -306,9 +375,26 @@ int main(int argc, char **argv) {
         }
         const bool pass = same == runs && tokens > 0;
         allOk &= pass;
-        std::printf("  %-5s (%zu tokens) T=%.1f: %s (%u of %u runs, %zu tokens)\n", name, prompt.size(), ssp.temperature,
-                    pass ? "PASS" : "FAIL", same, runs, tokens);
+        std::printf("  %-5s (%zu tokens) T=%.1f min_p=%.2f: %s (%u of %u runs, %zu tokens)\n", name, prompt.size(),
+                    ssp.temperature, ssp.minP, pass ? "PASS" : "FAIL", same, runs, tokens);
       }
+    }
+    // Also exercise full 16-row verify trees (rows=15) on pure/min-p and top-k/top-p.
+    if (policy.rows != Engine::kMaxRows - 1) {
+      TreePolicy fullTree = policy;
+      fullTree.rows = Engine::kMaxRows - 1;
+      const auto prompt = chatTokens(tok, prompts[1].second);
+      uint32_t same16 = 0;
+      for (SamplingParams ssp : {sp, minPOnly}) {
+        ssp.seed = sp.seed + 77;
+        const auto plain = runPlain(prompt, ssp);
+        std::vector<uint32_t> ids;
+        speculator.generate(prompt, 32, fullTree, [&](uint32_t t) { ids.push_back(t); return true; }, ssp);
+        same16 += (ids == plain && !plain.empty());
+      }
+      const bool ok16 = (same16 == 2);
+      allOk &= ok16;
+      std::printf("  code  (16-row tree) top-k/top-p & min-p: %s (%u of 2 runs)\n", ok16 ? "PASS" : "FAIL", same16);
     }
 
     std::printf("\nOVERALL: %s\n", allOk ? "PASS" : "FAIL");
