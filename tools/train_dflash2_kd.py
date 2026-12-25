@@ -12,7 +12,10 @@ Key fidelity guarantees (matching src/draft.mm & src/draft_ref.cpp):
   - NeoX RoPE (theta=1e7), sliding window 2048, GQA 16:2, RMSNorm eps=1e-6
   - Narrow LM head kNarrow=96064: [0, 95744) U [248000, 248320)
   - Straight-through AF4G64 (body) / AF4G32 (head) fake-quant during final QAT phase
-  - Excludes `onpolicy_bench_*` documents by default for strict train/eval hygiene
+  - Excludes `onpolicy_bench_*` and `onpolicy_heldout_*` documents by default for strict train/eval hygiene
+
+For Apple Silicon MLX training from `GDEX` v1 shards, see `tools/draft_train/train_dflash2_mlx.py`.
+This script is the PyTorch/CUDA reference implementation for `q4kd-v1` top-32 KL distillation and 4-bit body QAT.
 
 Requires: torch, safetensors, numpy (e.g. run on 1x H100/A100 80 GB).
 Example:
@@ -177,8 +180,10 @@ def dequant_q6k_rows(raw_bytes: np.ndarray) -> np.ndarray:
     return out
 
 
-def load_frozen_target_tables(gguf_path: str, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Load target token_embd (BF16) and narrow output.weight (AF4G32-compatible BF16)."""
+def load_frozen_target_tables(
+    gguf_path: str, device: torch.device, quantize_head_g32: bool = False
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Load target token_embd (BF16) and narrow output.weight (plus optional FP32->AF4G32 head)."""
     data_off, meta = load_gguf_tensors_meta(gguf_path)
     mm = np.memmap(gguf_path, dtype=np.uint8, mode="r")
 
@@ -209,8 +214,14 @@ def load_frozen_target_tables(gguf_path: str, device: torch.device) -> tuple[tor
         narrow_rows[:NARROW_LOW] = (lo.astype(np.uint32) << 16).view(np.float32)
         narrow_rows[NARROW_LOW:] = (hi.astype(np.uint32) << 16).view(np.float32)
 
-    head_narrow = torch.from_numpy(narrow_rows).to(dtype=torch.bfloat16, device=device)
-    return emb, head_narrow
+    head_narrow_fp32 = torch.from_numpy(narrow_rows).to(device=device)
+    head_narrow_q = None
+    if quantize_head_g32:
+        # Quantize from FP32 before BF16 cast to match src/draft.mm's load-time AF4G32 packer.
+        with torch.no_grad():
+            head_narrow_q = ste_af4_quant(head_narrow_fp32, 32).to(dtype=torch.bfloat16)
+    head_narrow = head_narrow_fp32.to(dtype=torch.bfloat16)
+    return emb, head_narrow, head_narrow_q
 
 
 # --- DFlash2 trainable module (exact mirror of src/draft.mm) ---
@@ -561,7 +572,7 @@ def main() -> None:
     ap.add_argument("--cap-noise", type=float, default=0.0, help="relative Gaussian noise on captures")
     ap.add_argument("--prose-weight", type=float, default=2.0)
     ap.add_argument("--onpolicy-weight", type=float, default=3.0)
-    ap.add_argument("--exclude-prefix", action="append", default=["onpolicy_bench_"])
+    ap.add_argument("--exclude-prefix", action="append", default=["onpolicy_bench_", "onpolicy_heldout_"])
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument(
@@ -576,7 +587,9 @@ def main() -> None:
 
     ds = load_kd_dataset(args.data, tuple(args.exclude_prefix), args.prose_weight, args.onpolicy_weight)
     print(f"Loading frozen target tables from {args.gguf} -> {device}...")
-    emb, head_narrow = load_frozen_target_tables(args.gguf, device)
+    emb, head_narrow, head_narrow_q = load_frozen_target_tables(
+        args.gguf, device, quantize_head_g32=args.qat_frac > 0.0
+    )
     mask_emb = emb[MASK_TOKEN]
 
     print(f"Loading base DFlash2 from {args.draft}...")
@@ -591,11 +604,6 @@ def main() -> None:
     model.train()
     trainable = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
-    # Pre-quantize frozen target narrow head once (saves ~0.2s/step during QAT).
-    head_narrow_q = None
-    if args.qat_frac > 0.0:
-        with torch.no_grad():
-            head_narrow_q = ste_af4_quant(head_narrow, 32)
     warmup = max(1, args.steps // 20)
 
     def lr_at(step: int) -> float:

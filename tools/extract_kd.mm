@@ -7,7 +7,7 @@
 //   extract_kd GGUF METALLIB --docs DOCS_TSV --out OUT_DIR [--top-k 32] [--chunk 1024] [--max-tokens 200000]
 //
 // DOCS_TSV record format: <tag>\t<byte_len>\n<utf8 bytes>\n
-// Or binary token record format with --q4td-list LIST_TXT (one .q4td path per line).
+// Or binary token record format with --q4td-list LIST_TXT (one <tag>\t<path> per line).
 #include "../src/draft.hpp"
 #include "../src/engine.hpp"
 #include "../src/prefill.hpp"
@@ -70,11 +70,21 @@ std::vector<Doc> loadTextDocs(const std::string &path, const Tokenizer &tok, uin
     const auto tab = header.find('\t');
     if (tab == std::string::npos) throw std::runtime_error("bad docs header: " + header);
     const std::string tag = header.substr(0, tab);
-    const size_t len = std::stoull(header.substr(tab + 1));
+    const std::string lenStr = header.substr(tab + 1);
+    if (lenStr.empty() || lenStr[0] == '-') throw std::runtime_error("bad docs length: " + header);
+    size_t lenPos = 0;
+    const size_t len = std::stoull(lenStr, &lenPos);
+    if (lenPos != lenStr.size()) throw std::runtime_error("bad docs length: " + header);
     std::string text(len, '\0');
     in.read(text.data(), std::streamsize(len));
+    if (size_t(in.gcount()) != len || (!in && !in.eof()))
+      throw std::runtime_error("truncated docs record for tag: " + tag);
     char nl = 0;
     in.read(&nl, 1);
+    if (in.gcount() == 1 && nl != '\n')
+      throw std::runtime_error("missing newline after docs record for tag: " + tag);
+    if (in.gcount() == 0 && !in.eof())
+      throw std::runtime_error("failed reading newline after docs record for tag: " + tag);
     auto ids = tok.encode(text);
     if (ids.size() < 16) continue;
     // Split oversized docs into maxSeqLen windows so GDN/QSA context stays bounded.
@@ -95,8 +105,12 @@ std::vector<Doc> loadQ4tdList(const std::string &listPath) {
   while (std::getline(in, line)) {
     if (line.empty()) continue;
     const auto tab = line.find('\t');
-    const std::string tag = tab == std::string::npos ? "onpolicy" : line.substr(0, tab);
-    const std::string path = tab == std::string::npos ? line : line.substr(tab + 1);
+    if (tab == std::string::npos)
+      throw std::runtime_error("bad q4td list line (expected <tag>\\t<path>): " + line);
+    const std::string tag = line.substr(0, tab);
+    const std::string path = line.substr(tab + 1);
+    if (tag.empty() || path.empty())
+      throw std::runtime_error("empty tag or path in q4td list line: " + line);
     std::ifstream tf(path, std::ios::binary);
     if (!tf) throw std::runtime_error("cannot open q4td: " + path);
     uint32_t hdr[3] = {};
@@ -118,7 +132,9 @@ void topKBatch(const uint16_t *logitsBf16, uint32_t rows, uint32_t K, uint32_t *
     best.reserve(K + 1);
     float thresh = -INFINITY;
     for (uint32_t i = 0; i < kV; ++i) {
-      const float v = bf16ToF32(row[i]);
+      const float raw = bf16ToF32(row[i]);
+      // Map non-finite logits (e.g. NaN) to -INFINITY so lower_bound keeps a strict weak ordering.
+      const float v = std::isfinite(raw) ? raw : -INFINITY;
       if (best.size() < K || v > thresh) {
         if (best.size() == K) best.pop_back();
         auto pos = std::lower_bound(best.begin(), best.end(), std::make_pair(v, i),
@@ -156,13 +172,14 @@ int runSmoke(Engine &eng, const std::string &text) {
     eng.accept(r);
   }
 
-  // 2. Prefill::extract
+  // 2. Prefill::extract (use small chunks so multi-chunk conv/qsaPending half flips are exercised)
   eng.reset();
   Prefill pf(eng);
+  const uint32_t smokeChunk = N > 16u ? 16u : 8u;
   std::vector<uint32_t> extTop1(N);
   std::vector<float> extCaps(size_t(N) * kW);
   pf.extract(
-      tokens.data(), N, 1024,
+      tokens.data(), N, smokeChunk,
       [&](uint32_t pos0, uint32_t rows, const float *caps) {
         std::memcpy(extCaps.data() + size_t(pos0) * kW, caps, size_t(rows) * kW * 4);
       },
@@ -196,9 +213,9 @@ int runSmoke(Engine &eng, const std::string &text) {
   const auto stdLast = pf.ingest(tokens.data(), N, 1024);
   std::printf("standard Prefill::ingest last token: %u (ref=%u, ext=%u)\n",
               stdLast.value_or(999999u), refArgmax[N - 1], extTop1[N - 1]);
-  std::printf("extract_kd smoke (%u tokens): top1 exact match %u/%u (%.2f%%), capture mean cos=%.6f, max relL2=%.4f\n",
-              N, match, N, 100.0 * match / N, sumCos / N, maxRelL2);
-  return (stdLast.value_or(999999u) == extTop1[N - 1] && sumCos / N > 0.99) ? 0 : 1;
+  std::printf("extract_kd smoke (%u tokens, chunk=%u): top1 exact match %u/%u (%.2f%%), capture mean cos=%.6f, max relL2=%.4f\n",
+              N, smokeChunk, match, N, 100.0 * match / N, sumCos / N, maxRelL2);
+  return (stdLast.value_or(999999u) == extTop1[N - 1] && sumCos / N > 0.99 && match * 100 >= N * 85) ? 0 : 1;
 }
 
 } // namespace
@@ -240,6 +257,11 @@ int main(int argc, char **argv) {
       else
         throw std::runtime_error("unknown flag: " + flag);
     }
+
+    if (topK == 0 || topK > kV)
+      throw std::runtime_error("--top-k must be in [1, " + std::to_string(kV) + "]");
+    if (chunk == 0) throw std::runtime_error("--chunk must be > 0");
+    if (maxSeq == 0) throw std::runtime_error("--max-seq must be > 0");
 
     EngineOptions eo;
     eo.maxContext = std::max<uint32_t>(4096u, maxSeq);
@@ -320,9 +342,18 @@ int main(int argc, char **argv) {
         std::fflush(stdout);
       }
     }
+    fTok.flush();
+    fOff.flush();
+    fCap.flush();
+    fIds.flush();
+    fVals.flush();
+    fDocMeta.flush();
+    if (!fTok || !fOff || !fCap || !fIds || !fVals || !fDocMeta)
+      throw std::runtime_error("flush failed under " + outDir);
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     {
       std::ofstream fm(outDir + "/kd_meta.json");
+      if (!fm) throw std::runtime_error("cannot open " + outDir + "/kd_meta.json");
       fm << "{\n"
          << "  \"format\": \"q4kd-v1\",\n"
          << "  \"target_model\": \"Qwen4-35B-A3B-Ora-3.5bpw\",\n"
@@ -342,6 +373,8 @@ int main(int argc, char **argv) {
          << "    \"topk_vals\": \"topk_vals.f16\"\n"
          << "  }\n"
          << "}\n";
+      fm.flush();
+      if (!fm) throw std::runtime_error("failed writing " + outDir + "/kd_meta.json");
     }
     std::printf("DONE: %u docs, %llu tokens in %.1f s (%.0f tok/s) -> %s\n", keptDocs,
                 (unsigned long long)totalTok, dt, dt > 0 ? totalTok / dt : 0.0, outDir.c_str());

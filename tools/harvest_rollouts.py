@@ -22,6 +22,7 @@ import json
 import os
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -452,21 +453,34 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def wait_ready(url: str, proc: subprocess.Popen, timeout_s: float = 120.0) -> None:
+def _read_stderr_tail(stderr_file: tempfile.TemporaryFile, limit: int = 4000) -> str:
+    stderr_file.flush()
+    stderr_file.seek(0)
+    data = stderr_file.read()
+    if len(data) > limit:
+        return "...\n" + data[-limit:]
+    return data
+
+
+def wait_ready(url: str, proc: subprocess.Popen, stderr_file: tempfile.TemporaryFile, timeout_s: float = 120.0) -> None:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"gorilla-alloy serve exited early with code {proc.returncode}")
+            err = _read_stderr_tail(stderr_file).strip()
+            detail = f"\n{err}" if err else ""
+            raise RuntimeError(f"gorilla-alloy serve exited early with code {proc.returncode}{detail}")
         try:
             with urllib.request.urlopen(url, timeout=2.0) as resp:
                 if resp.status == 200:
                     return
         except (OSError, urllib.error.URLError, http.client.HTTPException):
             time.sleep(0.25)
-    raise TimeoutError(f"server did not become ready at {url} within {timeout_s}s")
+    err = _read_stderr_tail(stderr_file).strip()
+    detail = f"\n{err}" if err else ""
+    raise TimeoutError(f"server did not become ready at {url} within {timeout_s}s{detail}")
 
 
-def post_chat(base_url: str, prompt: str, max_tokens: int) -> tuple[str, dict]:
+def post_chat(base_url: str, prompt: str, max_tokens: int) -> tuple[str, dict, str]:
     body = json.dumps(
         {
             "model": "qwen4-35b-a3b",
@@ -485,8 +499,20 @@ def post_chat(base_url: str, prompt: str, max_tokens: int) -> tuple[str, dict]:
     )
     with urllib.request.urlopen(req, timeout=180.0) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    content = data["choices"][0]["message"].get("content") or ""
-    return content, data.get("timings", {})
+    choice = data["choices"][0]
+    content = choice["message"].get("content") or ""
+    finish_reason = choice.get("finish_reason") or ""
+    return content, data.get("timings", {}), finish_reason
+
+
+def format_chat_text(prompt: str, completion: str, finish_reason: str) -> str:
+    """Format a single-turn rollout to match chatPrompt() in src/chat.mm byte-for-byte."""
+    eos = "<|im_end|>\n" if finish_reason == "stop" else ""
+    return (
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+        f"<|im_start|>user\n{prompt}<|im_end|>\n"
+        f"<|im_start|>assistant\n<think></think>{completion}{eos}"
+    )
 
 
 def write_docs_tsv(jsonl_path: str, tsv_path: str) -> int:
@@ -496,10 +522,7 @@ def write_docs_tsv(jsonl_path: str, tsv_path: str) -> int:
             if not line.strip():
                 continue
             row = json.loads(line)
-            # Match Qwen4 chat formatting lightly as plain dialogue turns.
-            text = (
-                f"<|im_start|>user\n{row['prompt']}<|im_end|>\n<|im_start|>assistant\n{row['completion']}<|im_end|>\n"
-            )
+            text = format_chat_text(row["prompt"], row["completion"], row.get("finish_reason", ""))
             b = text.encode("utf-8")
             fout.write(f"onpolicy_harvest_{row['category']}\t{len(b)}\n".encode())
             fout.write(b)
@@ -516,8 +539,16 @@ def main() -> None:
     ap.add_argument("--max-tokens-per-prompt", type=int, default=512)
     ap.add_argument("--target-total-tokens", type=int, default=60000)
     ap.add_argument("--max-context", type=int, default=4096)
-    ap.add_argument("--extra-serve-args", nargs="*", default=[])
+    ap.add_argument(
+        "--extra-serve-args",
+        nargs=argparse.REMAINDER,
+        default=[],
+        help="extra flags forwarded to gorilla-alloy serve (must be the last flag)",
+    )
     args = ap.parse_args()
+    extra_serve_args = list(args.extra_serve_args)
+    if extra_serve_args and extra_serve_args[0] == "--":
+        extra_serve_args = extra_serve_args[1:]
 
     os.makedirs(args.out, exist_ok=True)
     jsonl_path = os.path.join(args.out, "rollouts.jsonl")
@@ -552,42 +583,45 @@ def main() -> None:
     port = free_port()
     base_url = f"http://127.0.0.1:{port}"
     cmd = [args.bin, "--max-context", str(args.max_context), "serve", "--host", "127.0.0.1", "--port", str(port)]
-    cmd.extend(args.extra_serve_args)
+    cmd.extend(extra_serve_args)
     print(f"Starting: {' '.join(cmd)}", flush=True)
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     t0 = time.time()
-    try:
-        wait_ready(f"{base_url}/ready", proc)
-        with open(jsonl_path, "a") as out_f:
-            for idx, (cat, prompt) in enumerate(todo, 1):
-                if total_gen >= args.target_total_tokens:
-                    break
-                content, timings = post_chat(base_url, prompt, args.max_tokens_per_prompt)
-                pred_n = int(timings.get("predicted_n", max(1, len(content) // 4)))
-                tps = float(timings.get("predicted_per_second", 0.0))
-                rec = {
-                    "category": cat,
-                    "prompt": prompt,
-                    "completion": content,
-                    "completion_tokens": pred_n,
-                    "decode_tps": round(tps, 1),
-                }
-                out_f.write(json.dumps(rec) + "\n")
-                out_f.flush()
-                total_gen += pred_n
-                elapsed = time.time() - t0
-                if idx % 10 == 0 or idx == 1 or total_gen >= args.target_total_tokens:
-                    print(
-                        f"[{idx:3d}/{len(todo)}] {cat:5s} +{pred_n:3d} tok ({tps:5.1f} tok/s) | "
-                        f"total={total_gen:,d} tok | {elapsed:.1f}s",
-                        flush=True,
-                    )
-    finally:
-        proc.terminate()
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr_file:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_file, text=True)
         try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            wait_ready(f"{base_url}/ready", proc, stderr_file)
+            with open(jsonl_path, "a") as out_f:
+                for idx, (cat, prompt) in enumerate(todo, 1):
+                    if total_gen >= args.target_total_tokens:
+                        break
+                    content, timings, finish_reason = post_chat(base_url, prompt, args.max_tokens_per_prompt)
+                    pred_n = int(timings.get("predicted_n", max(1, len(content) // 4)))
+                    tps = float(timings.get("predicted_per_second", 0.0))
+                    rec = {
+                        "category": cat,
+                        "prompt": prompt,
+                        "completion": content,
+                        "completion_tokens": pred_n,
+                        "finish_reason": finish_reason,
+                        "decode_tps": round(tps, 1),
+                    }
+                    out_f.write(json.dumps(rec) + "\n")
+                    out_f.flush()
+                    total_gen += pred_n
+                    elapsed = time.time() - t0
+                    if idx % 10 == 0 or idx == 1 or total_gen >= args.target_total_tokens:
+                        print(
+                            f"[{idx:3d}/{len(todo)}] {cat:5s} +{pred_n:3d} tok ({tps:5.1f} tok/s) | "
+                            f"total={total_gen:,d} tok | {elapsed:.1f}s",
+                            flush=True,
+                        )
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
 
     n = write_docs_tsv(jsonl_path, tsv_path)
     print(f"DONE: {n} docs, {total_gen:,d} generated tokens -> {tsv_path}")
