@@ -6,7 +6,7 @@ On `Qwen4-35B-A3B-Ora-3.5bpw`, stock DFlash2 accepts far fewer draft tokens on `
 
 - `../draft_export.mm`: exports:
   - `target_io.safetensors`: frozen target `embed_tokens` (`BF16 [248320, 2048]`) and `narrow_head` (`BF16 [96064, 2048]`).
-  - `*.bin` (`GDEX` v1): real GPU-captured target features (`[L, 10240]` BF16 from layers `[19, 23, 27, 31, 35]`) paired with target greedy `token_ids`.
+  - `*.bin` (`GDEX` v1): real GPU-captured target features (`[L, 10240]` BF16 from 0-indexed layers `[19, 23, 27, 31, 35]`, i.e. layers 20, 24, 28, 32, 36 in `src/engine.hpp:98`) paired with target greedy `token_ids`.
 - `train_dflash2_mlx.py`: Apple MLX trainer implementing the exact DFlash2 forward pass from `src/draft_ref.cpp` (5 layers, NeoX RoPE `theta=1e7`, dynamic 2-tap group-16 attention/MLP convolutions with residual stage 1, GQA 16Q/2KV, SwiGLU 6144). Streams `GDEX` v1 captures via read-only `np.memmap` and writes a drop-in 81-tensor BF16 `model.safetensors`.
 - `starter_prompts.jsonl`: small 24-prompt starter mix (12 prose + 12 code/json/math/sql) for smoke testing.
 - `balanced_prompts.jsonl`: 200-prompt balanced mix (100 prose + 100 structured) checked against `tools/bench_prompts.json` for zero duplicates or close matches. For larger runs, expand to ~2,000+ diverse prompts keeping ~50% prose and ~50% structured text so structured acceptance does not regress.
