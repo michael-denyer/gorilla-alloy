@@ -521,7 +521,8 @@ void Prefill::extract(const uint32_t *tokens, uint32_t count, uint32_t chunkSize
   if (!outW) throw std::runtime_error("prefill extract: output.weight has no DenseM2d view");
 
   constexpr uint32_t kHeadBatch = 64u;
-  const BufView headBuf = eng_.gpu().alloc(uint64_t(kHeadBatch) * Engine::kVocab * 2ull, "pf-kd-head");
+  if (onLogits && !kdHeadBuf_.buffer)
+    kdHeadBuf_ = eng_.gpu().alloc(uint64_t(kHeadBatch) * Engine::kVocab * 2ull, "pf-kd-head");
   const uint32_t nChunks = ceilDiv(count, chunkSize);
   const uint32_t initHalf = eng_.parity() ^ 1u;
   uint32_t convInHalf = initHalf;
@@ -539,9 +540,9 @@ void Prefill::extract(const uint32_t *tokens, uint32_t count, uint32_t chunkSize
         const uint32_t b = std::min(kHeadBatch, rows - r0);
         const BufView xSub{xBf_.buffer, xBf_.offset + uint64_t(r0) * 2048ull * 2ull, nullptr};
         Encoder enc(eng_);
-        dispatchDense(enc, outW, xSub, headBuf, b, 2048u, Engine::kVocab, false);
+        dispatchDense(enc, outW, xSub, kdHeadBuf_, b, 2048u, Engine::kVocab, false);
         enc.finish();
-        onLogits(pos0 + r0, b, reinterpret_cast<const uint16_t *>(headBuf.host));
+        onLogits(pos0 + r0, b, reinterpret_cast<const uint16_t *>(kdHeadBuf_.host));
       }
     }
     pos0 += rows;

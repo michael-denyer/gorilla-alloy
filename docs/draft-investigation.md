@@ -187,10 +187,11 @@ To test Rank 3 before writing any Metal kernels, we ran three matched 500-step a
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `base_0` (step 0) | 0 ms | 2.4969 | 2.6569 | 1.6307 | **3.656** | — | 52.5% | 1.950 | 2.900 |
 | `none` (0-loop KD control) | 0 ms | 2.2109 | 2.4021 | 1.3997 | 3.642 | `69.1 / 72.7%` | 51.2% | **2.013** | **2.925** |
-| `rms_gate` (L4 loop on `<|MASK|>`) | ~+0.15–0.30 ms | 2.2077 | 2.4049 | 1.3808 | 3.583 | `68.9 / 73.1%` | 50.0% | 1.887 | 2.875 |
+| `rms_gate` (L4 loop on `<\|MASK\|>`) | ~+0.15–0.30 ms | 2.2077 | 2.4049 | 1.3808 | 3.583 | `68.9 / 73.1%` | 50.0% | 1.887 | 2.875 |
 | **`soft_emb`** (causal pass-1 emb → rows `2..7`) | ~+0.65–0.85 ms | **2.1405** | **2.3814** | **1.3616** | 3.646 | **`70.8 / 73.5%`** | **`53.8%`** | 2.000 | **2.925** |
 
 **Option A conclusion:**
+
 1. **`rms_gate` is a clean NO-GO:** Re-running Layer 4 on the same `<|MASK|>` inputs barely moved `KL` (**−0.0032**) and hurt acceptance (`sel_ch: 3.642 → 3.583`, `prose sel_ch: 2.013 → 1.887`). Do not implement a pure vertical loop over `<|MASK|>` in Metal.
 2. **`soft_emb` confirms the real mechanism:** Causally shifting pass-1 predicted token embeddings into rows `2..7` dropped `KL` by **−0.0704** (22× more than `rms_gate`), lifted `p1` unary top-1 by **+1.7 pp** (`69.1% → 70.8%`), and lifted `prose p1_sel` by **+2.6 pp** (`51.2% → 53.8%`). However, re-running the full 123 MB narrow head for pass 1 costs ~+0.65–0.85 ms/cyc (~+0.17–0.22 acc/cyc break-even), and `p6` regressed (`58.8% → 54.8%`) after only 500 steps due to cascading pass-1 errors.
 3. **Gate before writing Metal kernels:** Only implement `soft_emb` in `src/draft.mm` if a longer training run (1–2M tokens, H100) using a **cheap low-rank/bottleneck pass-1 head** clears **+0.25 acc/cyc offline over `none`** without regressing `p4..p6`.

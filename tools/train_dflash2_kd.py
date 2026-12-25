@@ -36,9 +36,9 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
+from torch import nn
 
 # Architecture constants matching src/draft.mm and src/draft_ref.cpp.
 H = 2048
@@ -363,7 +363,9 @@ class DFlash2Draft(nn.Module):
             out[b + "input_layernorm.weight"] = layer.in_norm.detach().to(torch.bfloat16).cpu().contiguous()
             out[b + "post_attention_layernorm.weight"] = layer.post_norm.detach().to(torch.bfloat16).cpu().contiguous()
             out[b + "attention_conv.base_kernel"] = layer.attn_base.detach().to(torch.bfloat16).cpu().contiguous()
-            out[b + "attention_conv.kernel_projection.weight"] = layer.attn_dyn.detach().to(torch.bfloat16).cpu().contiguous()
+            out[b + "attention_conv.kernel_projection.weight"] = (
+                layer.attn_dyn.detach().to(torch.bfloat16).cpu().contiguous()
+            )
             out[b + "self_attn.q_proj.weight"] = layer.q_proj.detach().to(torch.bfloat16).cpu().contiguous()
             out[b + "self_attn.k_proj.weight"] = layer.k_proj.detach().to(torch.bfloat16).cpu().contiguous()
             out[b + "self_attn.v_proj.weight"] = layer.v_proj.detach().to(torch.bfloat16).cpu().contiguous()
@@ -406,9 +408,7 @@ def load_kd_dataset(
     assert w == CAPTURE_W, f"expected capture width {CAPTURE_W}, got {w}"
 
     tokens = np.fromfile(os.path.join(data_dir, "tokens.u32"), dtype=np.uint32)
-    captures = np.memmap(
-        os.path.join(data_dir, "captures.bf16"), dtype=np.uint16, mode="r", shape=(n, CAPTURE_W)
-    )
+    captures = np.memmap(os.path.join(data_dir, "captures.bf16"), dtype=np.uint16, mode="r", shape=(n, CAPTURE_W))
     topk_ids = np.fromfile(os.path.join(data_dir, "topk_ids.u32"), dtype=np.uint32).reshape(n, k)
     topk_vals = np.fromfile(os.path.join(data_dir, "topk_vals.f16"), dtype=np.float16).reshape(n, k)
 
@@ -517,7 +517,9 @@ def compute_loss(
         top16_n = torch.topk(lf, k=16, dim=-1).indices  # [B, 7, 16]
         in_top16 = (top16_n == tgt_narrow.unsqueeze(-1)).any(dim=-1)
         cands_n = top16_n.clone()
-        cands_n = torch.where(in_top16.unsqueeze(-1), cands_n, torch.cat([tgt_narrow.unsqueeze(-1), cands_n[..., :-1]], dim=-1))
+        cands_n = torch.where(
+            in_top16.unsqueeze(-1), cands_n, torch.cat([tgt_narrow.unsqueeze(-1), cands_n[..., :-1]], dim=-1)
+        )
         labels = (cands_n == tgt_narrow.unsqueeze(-1)).float().argmax(dim=-1)  # [B, 7]
         cands_full = torch.where(cands_n < NARROW_LOW, cands_n, cands_n + EXCLUDED_SPAN)
 
@@ -562,7 +564,10 @@ def main() -> None:
     ap.add_argument("--exclude-prefix", action="append", default=["onpolicy_bench_"])
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--log-every", type=int, default=50)
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
+    ap.add_argument(
+        "--device",
+        default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu",
+    )
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -643,9 +648,9 @@ def main() -> None:
             dt = time.time() - t0
             print(
                 f"step {step + 1:5d}/{args.steps} | qat={int(qat)} lr={lr:.2e} | "
-                f"loss={running['loss']/denom:.4f} kl={running['kl']/denom:.4f} "
-                f"ce={running['ce']/denom:.4f} sel={running['sel']/denom:.4f} "
-                f"l_std={running['l_std']/denom:.2f} e_std={running['e_std']/denom:.2f} | {dt:.1f}s",
+                f"loss={running['loss'] / denom:.4f} kl={running['kl'] / denom:.4f} "
+                f"ce={running['ce'] / denom:.4f} sel={running['sel'] / denom:.4f} "
+                f"l_std={running['l_std'] / denom:.2f} e_std={running['e_std'] / denom:.2f} | {dt:.1f}s",
                 flush=True,
             )
             running = {k: 0.0 for k in running}

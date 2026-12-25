@@ -302,11 +302,17 @@ int main(int argc, char **argv) {
             fVals.write(reinterpret_cast<const char *>(batchVals.data()), std::streamsize(batchVals.size()) * 2);
           });
       fTok.write(reinterpret_cast<const char *>(d.tokens.data()), std::streamsize(take) * 4);
-      fDocMeta << "{\"doc_idx\": " << keptDocs << ", \"tag\": \"" << d.tag << "\", \"start\": " << totalTok
-               << ", \"length\": " << take << "}\n";
+      fDocMeta << "{\"doc_idx\": " << keptDocs << ", \"tag\": \"";
+      for (char ch : d.tag) {
+        if (ch == '"' || ch == '\\') fDocMeta.put('\\');
+        fDocMeta.put(ch == '\n' || ch == '\r' || ch == '\t' ? ' ' : ch);
+      }
+      fDocMeta << "\", \"start\": " << totalTok << ", \"length\": " << take << "}\n";
       totalTok += take;
       ++keptDocs;
       fOff.write(reinterpret_cast<const char *>(&totalTok), 8);
+      if (!fTok || !fOff || !fCap || !fIds || !fVals || !fDocMeta)
+        throw std::runtime_error("write failed under " + outDir);
       if (keptDocs % 10 == 0 || totalTok >= maxTokens) {
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("extracted %u docs, %llu tokens (%.0f tok/s)\n", keptDocs, (unsigned long long)totalTok,
