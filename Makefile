@@ -100,6 +100,9 @@ test-full: all test $(BUILD)/layer_check $(BUILD)/pinned_check $(BUILD)/cache_te
 	$(BUILD)/draft_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $(DRAFT) --reference LICENSE
 	$(BUILD)/sample_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $(DRAFT) --n 10
 	$(BUILD)/cache_test $(GGUF) $(BUILD)/gorilla-alloy.metallib
+	$(BUILD)/gorilla-alloy --model $(GGUF) --draft $(DRAFT) bench --rounds 1 --nonce-seed 42 --max-tokens 32 --out $(BUILD)/nonce_a.jsonl
+	$(BUILD)/gorilla-alloy --model $(GGUF) --draft $(DRAFT) bench --rounds 1 --nonce-seed 42 --max-tokens 32 --out $(BUILD)/nonce_b.jsonl
+	@python3 -c 'import json, sys; keys = ("category", "prompt_tokens", "completion_tokens", "finish_reason", "cycles", "draft_n", "draft_accepted"); a, b = [[{k: json.loads(l)[k] for k in keys} for l in open(p)] for p in sys.argv[1:3]]; sys.exit(f"nonce-seed determinism: FAIL\n{a}\n{b}") if len(a) != 6 or a != b else print("nonce-seed determinism: PASS (6/6 prompts)")' $(BUILD)/nonce_a.jsonl $(BUILD)/nonce_b.jsonl
 	python3 tools/server_test.py --bin $(BUILD)/gorilla-alloy --model $(GGUF) --draft $(DRAFT)
 
 $(BUILD)/fault_inject.dylib: tools/fault_inject.mm | $(BUILD)
