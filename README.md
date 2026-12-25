@@ -190,8 +190,8 @@ make test
 
 # Full verification suite (adds layer_check bits:0..39, 0..39 and head, pinned_check
 # over 30 positions, prefill_check over a 2,351-token prompt, draft_check against the
-# CPU reference, sample_check --n 10, cache_test bit-identity + fallback, and
-# server_test.py end-to-end)
+# CPU reference, sample_check --n 10, cache_test bit-identity + fallback, a repeated
+# `bench --nonce-seed 42` that must give the same counts, and server_test.py end-to-end)
 make test-full
 ```
 
