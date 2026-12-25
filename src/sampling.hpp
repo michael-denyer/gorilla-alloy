@@ -63,7 +63,6 @@ private:
     uint32_t count;
     uint32_t overflow;
     uint32_t sampled;
-    uint32_t aboveMin;
     uint32_t argmax;
   };
   struct Cand {

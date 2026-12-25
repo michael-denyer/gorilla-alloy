@@ -228,7 +228,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   if (prompt.empty()) throw std::runtime_error("an empty prompt");
   if (prefixTokens >= prompt.size()) throw std::runtime_error("prefixTokens must be < prompt.size()");
   sampling.validate();
-  const bool sampleMode = !sampling.isGreedy();
+  const bool sampleMode = !sampling.isGreedy() && sampling.topK != 1;
   if (sampleMode && !sampler_) sampler_ = std::make_unique<Sampler>(target_.gpu());
   SamplingRng rng(sampling.seed);
 

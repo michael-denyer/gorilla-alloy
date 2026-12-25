@@ -24,6 +24,35 @@ inline float extractOffsetFor(const SamplingParams &p) {
   return (p.minP > 0.0f && p.topK == 0) ? (minOff - 1e-4f) : (-12.0f * p.temperature);
 }
 
+template <class DrawRow>
+TreeSampleResult walkTree(const uint32_t *tokens, const int32_t *parents, uint32_t rows, DrawRow &&drawRow) {
+  TreeSampleResult res;
+  res.path.push_back(0);
+  while (true) {
+    const uint32_t cur = res.path.back();
+    uint32_t childRows[16];
+    uint32_t childToks[16];
+    uint32_t childCount = 0;
+    for (uint32_t r = cur + 1; r < rows && childCount < 16u; ++r) {
+      if (parents[r] == int32_t(cur)) {
+        childRows[childCount] = r;
+        childToks[childCount] = tokens[r];
+        ++childCount;
+      }
+    }
+    const uint32_t picked = drawRow(cur);
+    const uint32_t *begin = childToks, *end = childToks + childCount;
+    const uint32_t *it = std::find(begin, end, picked);
+    if (it != end) {
+      res.path.push_back(childRows[it - begin]);
+      continue;
+    }
+    res.bonusToken = picked;
+    break;
+  }
+  return res;
+}
+
 } // namespace
 
 Sampler::Sampler(Gpu &gpu) : gpu_(gpu) {
@@ -53,7 +82,6 @@ void Sampler::encodePass(Encoder &enc, BufView logits, BufView outTokens, bool w
   a.extractOffset = extractOffset;
   a.maxExtract = maxExtract;
   a.row0 = row0;
-  a.numRows = rows;
   a.needSample = needSample ? 1u : 0u;
   a.writeArgmax = writeArgmax ? 1u : 0u;
   if (rowU) {
@@ -194,31 +222,8 @@ uint32_t Sampler::samplePreextractedRow(BufView logits, uint32_t row, uint32_t v
 TreeSampleResult Sampler::sampleTreePreextracted(BufView logits, uint32_t vocab, const uint32_t *tokens,
                                                  const int32_t *parents, uint32_t rows, const SamplingParams &params,
                                                  SamplingRng &rng) {
-  TreeSampleResult res;
-  res.path.push_back(0);
-  while (true) {
-    const uint32_t cur = res.path.back();
-    uint32_t childRows[16];
-    uint32_t childToks[16];
-    uint32_t childCount = 0;
-    for (uint32_t r = cur + 1; r < rows && childCount < 16u; ++r) {
-      if (parents[r] == int32_t(cur)) {
-        childRows[childCount] = r;
-        childToks[childCount] = tokens[r];
-        ++childCount;
-      }
-    }
-    const uint32_t picked = samplePreextractedRow(logits, cur, vocab, params, rng);
-    const uint32_t *begin = childToks, *end = childToks + childCount;
-    const uint32_t *it = std::find(begin, end, picked);
-    if (it != end) {
-      res.path.push_back(childRows[it - begin]);
-      continue;
-    }
-    res.bonusToken = picked;
-    break;
-  }
-  return res;
+  return walkTree(tokens, parents, rows,
+                  [&](uint32_t cur) { return samplePreextractedRow(logits, cur, vocab, params, rng); });
 }
 
 uint32_t Sampler::sampleRow(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
@@ -268,6 +273,11 @@ int Sampler::sampleTreeNode(BufView logits, uint32_t row, uint32_t vocab, const 
 
 TreeSampleResult Sampler::sampleTree(BufView logits, uint32_t vocab, const uint32_t *tokens, const int32_t *parents,
                                      uint32_t rows, const SamplingParams &params, SamplingRng &rng) {
+  return walkTree(tokens, parents, rows, [&](uint32_t cur) { return sampleRow(logits, cur, vocab, params, rng); });
+}
+
+template <class DrawRow>
+TreeSampleResult walkTree(const uint32_t *tokens, const int32_t *parents, uint32_t rows, DrawRow &&drawRow) {
   TreeSampleResult res;
   res.path.push_back(0);
   while (true) {
@@ -282,10 +292,11 @@ TreeSampleResult Sampler::sampleTree(BufView logits, uint32_t vocab, const uint3
         ++childCount;
       }
     }
-    uint32_t picked = 0;
-    const int accIdx = sampleTreeNode(logits, cur, vocab, childToks, childCount, params, rng, &picked);
-    if (accIdx >= 0) {
-      res.path.push_back(childRows[accIdx]);
+    const uint32_t picked = drawRow(cur);
+    const uint32_t *begin = childToks, *end = childToks + childCount;
+    const uint32_t *it = std::find(begin, end, picked);
+    if (it != end) {
+      res.path.push_back(childRows[it - begin]);
       continue;
     }
     res.bonusToken = picked;
