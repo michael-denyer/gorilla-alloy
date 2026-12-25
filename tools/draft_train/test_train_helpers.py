@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Model-free automated tests for DFlash2 training helpers (no GPU/MLX required)."""
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["mlx>=0.22", "numpy>=1.26"]
+# ///
+"""Model-free automated tests for DFlash2 training helpers (no GPU required)."""
 
 from __future__ import annotations
 
@@ -19,6 +23,11 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import train_dflash2_mlx as tdm
+
+try:
+    import mlx.core as mx
+except ImportError:
+    mx = None  # type: ignore[assignment]
 
 try:
     import numpy as np
@@ -212,6 +221,7 @@ class TestGdexLoader(unittest.TestCase):
                 self.assertTrue(np.array_equal(neg_ids, pos_ids))
                 self.assertTrue(np.array_equal(neg_caps, pos_caps))
 
+                kept_caps = None
                 for idx, (exp_prompt, exp_ids, exp_caps) in enumerate(seqs):
                     prompt_len, ids, caps = ds[idx]
                     self.assertEqual(prompt_len, exp_prompt)
@@ -222,9 +232,27 @@ class TestGdexLoader(unittest.TestCase):
                     self.assertIsNotNone(caps.base)
                     self.assertTrue(np.array_equal(ids, np.array(exp_ids, dtype=np.int32)))
                     self.assertTrue(np.array_equal(caps, np.array(exp_caps, dtype=np.uint16)))
+                    if idx == 0:
+                        kept_caps = caps
 
-            # Closed dataset raises cleanly on access.
+            # Closed dataset raises cleanly on access, while previously returned views remain safe to read.
             with self.assertRaisesRegex(RuntimeError, "closed"):
+                _ = ds[0]
+            assert kept_caps is not None
+            self.assertTrue(np.array_equal(kept_caps, np.array(seqs[0][2], dtype=np.uint16)))
+
+    @unittest.skipUnless(np is not None, "numpy not installed; run with `uv run`")
+    def test_rejects_trailing_bytes_and_bad_token_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p_trail = Path(td) / "trailing.bin"
+            write_gdex_v1(p_trail, [(1, [10, 11], [[1] * tdm.CAPTURE_W, [2] * tdm.CAPTURE_W])])
+            p_trail.write_bytes(p_trail.read_bytes() + b"\x00\x00\x00\x00")
+            with self.assertRaisesRegex(ValueError, "trailing bytes"):
+                tdm.index_gdex(p_trail)
+
+            p_bad = Path(td) / "bad_tok.bin"
+            write_gdex_v1(p_bad, [(1, [10, tdm.VOCAB_SIZE], [[1] * tdm.CAPTURE_W, [2] * tdm.CAPTURE_W])])
+            with tdm.GdexDataset(p_bad) as ds, self.assertRaisesRegex(ValueError, "out-of-range token id"):
                 _ = ds[0]
 
 
@@ -246,10 +274,49 @@ class TestSlidingWindowMask(unittest.TestCase):
                         f"attended count mismatch at pos={pos}, r={r}, s_len={s_len}",
                     )
 
-    def test_mlx_forward_blocks_uses_same_predicate(self) -> None:
-        src = (SCRIPT_DIR / "train_dflash2_mlx.py").read_text(encoding="utf-8")
-        self.assertIn("(ctx_j < anc) & (ctx_j + WINDOW > anc + blk_r)", src)
-        self.assertIn("blk_j <= blk_r", src)
+    @unittest.skipUnless(mx is not None and np is not None, "mlx/numpy not installed; run with `uv run`")
+    def test_mlx_forward_blocks_sliding_window_perturbation(self) -> None:
+        orig_window = tdm.WINDOW
+        try:
+            tdm.WINDOW = window = 12
+            mx.set_default_device(mx.cpu)
+            mx.random.seed(0)
+            layer = tdm.DFlash2Layer()
+            # Identity tap-0 conv isolates attention per block row.
+            layer.attn_dyn.weight = mx.zeros_like(layer.attn_dyn.weight)
+            layer.mlp_dyn.weight = mx.zeros_like(layer.mlp_dyn.weight)
+            base = np.zeros((2, 2, tdm.H), dtype=np.float32)
+            base[:, 0] = 1.0
+            layer.attn_base = mx.array(base)
+            layer.mlp_base = mx.array(base)
+            s_len = 24
+            cos, sin = tdm.precompute_rope(s_len + 32)
+            h = mx.random.normal((1, tdm.BLOCK, tdm.H))
+            k = mx.random.normal((s_len, tdm.KV_HEADS, tdm.HEAD_DIM))
+            v = mx.random.normal((s_len, tdm.KV_HEADS, tdm.HEAD_DIM))
+            for pos in (0, 1, 5, 11, 12, 13, 20):
+                anc = mx.array([pos], dtype=mx.int32)
+                ref = np.array(layer.forward_blocks(h, k, v, anc, cos, sin))
+                for j in range(s_len):
+                    v2 = np.array(v)
+                    v2[j] += 50.0
+                    out = np.array(layer.forward_blocks(h, k, mx.array(v2), anc, cos, sin))
+                    changed = [bool(np.abs(out[0, r] - ref[0, r]).max() > 1e-6) for r in range(tdm.BLOCK)]
+                    want = [max(0, pos + r + 1 - window) <= j < pos for r in range(tdm.BLOCK)]
+                    self.assertEqual(changed, want, f"ctx mask mismatch at pos={pos}, slot={j}")
+            pos = 13
+            anc = mx.array([pos], dtype=mx.int32)
+            ref = np.array(layer.forward_blocks(h, k, v, anc, cos, sin))
+            rng = np.random.default_rng(7)
+            for j in range(tdm.BLOCK):
+                h2 = np.array(h)
+                h2[0, j] = rng.normal(size=tdm.H)
+                out = np.array(layer.forward_blocks(mx.array(h2), k, v, anc, cos, sin))
+                changed = [bool(np.abs(out[0, r] - ref[0, r]).max() > 1e-6) for r in range(tdm.BLOCK)]
+                want = [j <= r for r in range(tdm.BLOCK)]
+                self.assertEqual(changed, want, f"blk mask mismatch at slot={j}")
+        finally:
+            tdm.WINDOW = orig_window
 
 
 class TestBalancedPrompts(unittest.TestCase):
@@ -284,7 +351,7 @@ class TestBalancedPrompts(unittest.TestCase):
                 p_norm = normalize_text(p)
                 p_toks = token_set(p)
                 self.assertNotEqual(p_norm, bp_norm, f"exact match with bench prompt on line {i}")
-                ratio = difflib.SequenceMatcher(None, p_norm, bp_norm).ratio()
+                ratio = difflib.SequenceMatcher(None, p_norm, bp_norm, autojunk=False).ratio()
                 self.assertLess(
                     ratio,
                     0.55,

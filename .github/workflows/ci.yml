@@ -173,6 +173,8 @@ jobs:
         run: build/dequant_prop_test
       - name: Test how the command line is read
         run: python3 tools/cli_test.py
+      - name: Test DFlash2 training helpers
+        run: python3 tools/draft_train/test_train_helpers.py
       - name: Test how cache files are made and removed
         run: build/cache_test
       - name: Test the DMG's installer

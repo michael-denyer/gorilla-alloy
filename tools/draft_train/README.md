@@ -6,7 +6,7 @@ On `Qwen4-35B-A3B-Ora-3.5bpw`, stock DFlash2 accepts far fewer draft tokens on `
 
 - `../draft_export.mm`: exports:
   - `target_io.safetensors`: frozen target `embed_tokens` (`BF16 [248320, 2048]`) and `narrow_head` (`BF16 [96064, 2048]`).
-  - `*.bin` (`GDEX` v1): real GPU-captured target features (`[L, 10240]` BF16 from 0-indexed layers `[19, 23, 27, 31, 35]`, i.e. layers 20, 24, 28, 32, 36 in `src/engine.hpp:98`) paired with target greedy `token_ids`.
+  - `*.bin` (`GDEX` v1): real GPU-captured target features (`[L, 10240]` BF16 from mixer-mix inputs of 0-indexed layers `20, 24, 28, 32, 36`, i.e. `target_layer_ids` `19, 23, 27, 31, 35`) paired with target greedy `token_ids`.
 - `train_dflash2_mlx.py`: Apple MLX trainer implementing the exact DFlash2 forward pass from `src/draft_ref.cpp` (5 layers, NeoX RoPE `theta=1e7`, dynamic 2-tap group-16 attention/MLP convolutions with residual stage 1, GQA 16Q/2KV, SwiGLU 6144). Streams `GDEX` v1 captures via read-only `np.memmap` and writes a drop-in 81-tensor BF16 `model.safetensors`.
 - `starter_prompts.jsonl`: small 24-prompt starter mix (12 prose + 12 code/json/math/sql) for smoke testing.
 - `balanced_prompts.jsonl`: 200-prompt balanced mix (100 prose + 100 structured) checked against `tools/bench_prompts.json` for zero duplicates or close matches. For larger runs, expand to ~2,000+ diverse prompts keeping ~50% prose and ~50% structured text so structured acceptance does not regress.
@@ -28,8 +28,9 @@ On `Qwen4-35B-A3B-Ora-3.5bpw`, stock DFlash2 accepts far fewer draft tokens on `
    DRAFT=<path-to-stock-DFlash2-model.safetensors>
 
    build/draft_export io "$GGUF" /tmp/dflash_work/target_io.safetensors
+   # Use starter_prompts.jsonl for a quick smoke run or balanced_prompts.jsonl (200 prompts) for a balanced run.
    build/draft_export data "$GGUF" build/gorilla-alloy.metallib "$DRAFT" \
-     tools/draft_train/starter_prompts.jsonl /tmp/dflash_work/starter.bin --max-tokens 256
+     tools/draft_train/balanced_prompts.jsonl /tmp/dflash_work/balanced.bin --max-tokens 256
    ```
 
 3. Verify stock checkpoint alignment (`--verify-only`) and fine-tune:
@@ -56,5 +57,5 @@ On `Qwen4-35B-A3B-Ora-3.5bpw`, stock DFlash2 accepts far fewer draft tokens on `
 - `candidate_selector.predecessor_codebook`, `candidate_selector.successor_codebook`, and `candidate_selector.hidden_projection.weight` stay frozen and are copied verbatim into the output checkpoint. The trainer includes the frozen edge score term alongside the narrow head logits during both loss computation and reported top-1 accuracy.
 - Training loads BF16 weights into float32 master copies (so small AdamW updates are not rounded away) and rounds back to BF16 on export. Because `gorilla-alloy` packs the draft to 4-bit at load time, judge real gains with `bench` rather than trainer loss alone.
 - Captures cost `20.5 KB` per token (~12 GB on disk for ~2,000 prompts). `train_dflash2_mlx.py` indexes sequence headers once and reads `GDEX` v1 capture slices lazily through a read-only `np.memmap`, keeping peak RAM proportional to a single sequence rather than the full dataset.
-- Run model-free helper tests with `python3 tools/draft_train/test_train_helpers.py` (or `uv run --with numpy python3 tools/draft_train/test_train_helpers.py` to include the `np.memmap` test path).
+- Run model-free helper tests with `uv run tools/draft_train/test_train_helpers.py` (uses the PEP 723 header to run `numpy` + MLX CPU perturbation checks on Python 3.11+). `python3 tools/draft_train/test_train_helpers.py` also runs the stdlib subset on Python 3.11+.
 - A weaker or fine-tuned draft can only change speed (acceptance rate), never greedy or sampled target output.

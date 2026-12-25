@@ -52,7 +52,8 @@ ROPE_THETA = 1e7
 WINDOW = 2048
 NARROW_LOW = 95744
 NARROW_HIGH = 248000
-NARROW_V = NARROW_LOW + (248320 - NARROW_HIGH)
+VOCAB_SIZE = 248320
+NARROW_V = NARROW_LOW + (VOCAB_SIZE - NARROW_HIGH)
 CAPTURE_W = 5 * H
 GDEX_MAGIC = b"GDEX"
 GDEX_VERSION = 1
@@ -98,6 +99,8 @@ def index_gdex(path: Path) -> list[GdexEntry]:
                 )
             entries.append(GdexEntry(int(prompt_len), int(total_len), ids_offset, caps_offset))
             offset = next_offset
+        if offset != file_size:
+            raise ValueError(f"{path}: unexpected trailing bytes ({file_size - offset} bytes past last sequence)")
     return entries
 
 
@@ -127,7 +130,10 @@ class GdexDataset:
         if self._mm is None:
             raise RuntimeError("GDEX dataset is closed")
         e = self.entries[idx]
-        ids = np.frombuffer(self._mm, dtype="<u4", count=e.total_len, offset=e.ids_offset).astype(np.int32)
+        raw_ids = np.frombuffer(self._mm, dtype="<u4", count=e.total_len, offset=e.ids_offset)
+        if raw_ids.size and int(raw_ids.max()) >= VOCAB_SIZE:
+            raise ValueError(f"{self.path}: seq {idx} has out-of-range token id {int(raw_ids.max())} >= {VOCAB_SIZE}")
+        ids = raw_ids.astype(np.int32)
         caps_u16 = np.frombuffer(self._mm, dtype="<u2", count=e.total_len * CAPTURE_W, offset=e.caps_offset).reshape(
             e.total_len, CAPTURE_W
         )
@@ -138,11 +144,8 @@ class GdexDataset:
             yield self[i]
 
     def close(self) -> None:
-        if self._mm is not None:
-            mmap_obj = getattr(self._mm, "_mmap", None)
-            if mmap_obj is not None:
-                mmap_obj.close()
-            self._mm = None
+        # Release our reference without force-unmapping so any kept capture views stay memory-safe.
+        self._mm = None
 
     def __enter__(self) -> Self:
         return self
