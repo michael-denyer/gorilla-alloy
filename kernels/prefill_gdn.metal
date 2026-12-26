@@ -106,8 +106,8 @@ kernel void prefill_gdn_conv_prep(device const bfloat *convIn [[buffer(0)]], dev
 //    Grid: (32 value heads, nBlocks), Group: (128).
 kernel void prefill_gdn_solve_blocks(device const bfloat *qIn [[buffer(0)]], device const bfloat *kIn [[buffer(1)]],
                                      device const bfloat *vIn [[buffer(2)]], device const float *logDecay [[buffer(3)]],
-                                     device const bfloat *betaIn [[buffer(4)]], device float *wOut [[buffer(5)]],
-                                     device float *uOut [[buffer(6)]], device float *mOut [[buffer(7)]],
+                                     device const bfloat *betaIn [[buffer(4)]], device bfloat *wOut [[buffer(5)]],
+                                     device bfloat *uOut [[buffer(6)]], device float *mOut [[buffer(7)]],
                                      device float *gOut [[buffer(8)]], device float *gToEndOut [[buffer(9)]],
                                      device float *gEndOut [[buffer(10)]], constant PrefillGdnArgs &a [[buffer(11)]],
                                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -123,19 +123,22 @@ kernel void prefill_gdn_solve_blocks(device const bfloat *qIn [[buffer(0)]], dev
   threadgroup bfloat shK[kGdnB * kGdnD]; // 8 KB
   threadgroup bfloat shQ[kGdnB * kGdnD]; // 8 KB
   threadgroup float shL[kGdnB * kGdnB];  // 4 KB
-  threadgroup float shM[kGdnB * kGdnB];  // 4 KB (total TG = 24.4 KB)
+  threadgroup float shM[kGdnB * kGdnB];  // 4 KB (total TG = 24.5 KB)
+  threadgroup uint shOverflow[1];
 
   if (tid < kGdnB) {
     shG[tid] = tid < live ? logDecay[ulong(first + tid) * kGdnHv + tv] : 0.f;
     shBeta[tid] = tid < live ? float(betaIn[ulong(first + tid) * kGdnHv + tv]) : 0.f;
   }
-  for (uint i = 0; i < kGdnB; ++i) {
-    if (i < live) {
-      shK[i * kGdnD + tid] = kIn[ulong(first + i) * 2048u + h * kGdnD + tid];
-      shQ[i * kGdnD + tid] = qIn[ulong(first + i) * 2048u + h * kGdnD + tid];
+  for (uint p = 0; p < 8u; ++p) {
+    const uint idx4 = p * 128u + tid;
+    const uint r = idx4 >> 5, c4 = (idx4 & 31u) * 4u;
+    if (r < live) {
+      *(threadgroup bfloat4 *)(shK + r * kGdnD + c4) = *(device const bfloat4 *)(kIn + ulong(first + r) * 2048u + h * kGdnD + c4);
+      *(threadgroup bfloat4 *)(shQ + r * kGdnD + c4) = *(device const bfloat4 *)(qIn + ulong(first + r) * 2048u + h * kGdnD + c4);
     } else {
-      shK[i * kGdnD + tid] = 0.0bf;
-      shQ[i * kGdnD + tid] = 0.0bf;
+      *(threadgroup bfloat4 *)(shK + r * kGdnD + c4) = bfloat4(0.0bf);
+      *(threadgroup bfloat4 *)(shQ + r * kGdnD + c4) = bfloat4(0.0bf);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -162,19 +165,18 @@ kernel void prefill_gdn_solve_blocks(device const bfloat *qIn [[buffer(0)]], dev
   kkAcc.store(tL);
   qkAcc.store(tM);
 
-  if (tid == 0u) {
-    float acc = 0.f;
-    for (uint i = 0; i < kGdnB; ++i) {
-      if (i < live) acc += shG[i];
-      shPrefix[i] = acc;
-      shGamma[i] = i < live ? pg_exp_clamped(acc) : 0.f;
-      gOut[blkHead * kGdnB + i] = shGamma[i];
-    }
-    gEndOut[blkHead] = live > 0u ? shGamma[live - 1u] : 1.f;
-    const float tot = live > 0u ? shPrefix[live - 1u] : 0.f;
-    for (uint i = 0; i < live; ++i)
-      gToEndOut[blkHead * kGdnB + i] = pg_exp_clamped(tot - shPrefix[i]);
-    for (uint i = live; i < kGdnB; ++i) gToEndOut[blkHead * kGdnB + i] = 0.f;
+  const uint sg = tid >> 5, lane = tid & 31u;
+  if (sg == 0u) {
+    const float g = (lane < live) ? shG[lane] : 0.f;
+    const float p = simd_prefix_inclusive_sum(g);
+    const float tot = simd_broadcast(p, kGdnB - 1u);
+    const float gam = (lane < live) ? pg_exp_clamped(p) : 0.f;
+    shPrefix[lane] = p;
+    shGamma[lane] = gam;
+    gOut[blkHead * kGdnB + lane] = gam;
+    gToEndOut[blkHead * kGdnB + lane] = (lane < live) ? pg_exp_clamped(tot - p) : 0.f;
+    const float gEnd = live > 0u ? simd_broadcast(gam, live - 1u) : 1.f;
+    if (lane == 0u) gEndOut[blkHead] = gEnd;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -195,7 +197,6 @@ kernel void prefill_gdn_solve_blocks(device const bfloat *qIn [[buffer(0)]], dev
   // Exact fp32 block-triangular inversion (I + L)^-1 via 8x8 -> 16x16 -> 32x32,
   // then W = A @ (beta*gamma*K), U = A @ (beta*V) via exact fp32 simdgroup_float8x8!
   // (shQ and shM are dead after mOut is written -> reuse shM [32x32 float] for A!)
-  const uint sg = tid >> 5, lane = tid & 31u;
   // Step 1: Invert all four 8x8 diagonal blocks in parallel (1 SG/block, 1 col per lane&7).
   // shM holds A = (I + L)^-1 (initialized to 0 off-diagonal, I + lower inverse on diagonal blocks).
   for (uint idx = tid; idx < kGdnB * kGdnB; idx += 128u) shM[idx] = 0.f;
@@ -269,13 +270,76 @@ kernel void prefill_gdn_solve_blocks(device const bfloat *qIn [[buffer(0)]], dev
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Step 4: Exact fp32 U = A @ (beta * V) and W = A @ (beta * gamma * K) via simdgroup_float8x8!
-  // Compute in 4 chunks of 32 cols (each SG owns 8 cols, 4 vertical 8x8 tiles = full 32 rows!).
-  device float *uDst = uOut + blkHead * kGdnB * kGdnD;
-  device float *wDst = wOut + blkHead * kGdnB * kGdnD;
+  // Step 4: U = A @ (beta * V) and W = A @ (beta * gamma * K), stored as bfloat.
+  // Fast path: Metal 4 matmul2d(32, 32, 32) with fp16 A (10-bit mantissa) x bf16 V/K -> fp32 acc.
+  // Exact fp32 simdgroup_float8x8 fallback if any |A| > 1024 (or non-finite).
+  device bfloat *uDst = uOut + blkHead * kGdnB * kGdnD;
+  device bfloat *wDst = wOut + blkHead * kGdnB * kGdnD;
+  if (tid == 0u) shOverflow[0] = 0u;
+  threadgroup half *shAh = (threadgroup half *)shT;                  // 2 KB (32x32 half)
+  threadgroup bfloat *shVbf = (threadgroup bfloat *)(shAh + 1024u);  // 2 KB (32x32 bfloat)
+  threadgroup bfloat *shKbf = shVbf + 1024u;                         // 2 KB (32x32 bfloat)
+  bool bad = false;
+  for (uint idx = tid; idx < kGdnB * kGdnB; idx += 128u) {
+    const float v = shM[idx];
+    if (!(abs(v) <= 1024.f)) bad = true;
+    shAh[idx] = half(v);
+  }
+  if (simd_any(bad)) shOverflow[0] = 1u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (!shOverflow[0]) {
+    constexpr auto desc32 = matmul2d_descriptor(32, 32, 32, false, false, false,
+                                                matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc32, execution_simdgroups<4>> op32;
+    const array<int, 2> st32{1, 32};
+    auto tA = tensor(shAh, extents<int, 32, 32>(), st32);
+    auto tV = tensor(shVbf, extents<int, 32, 32>(), st32);
+    auto tK = tensor(shKbf, extents<int, 32, 32>(), st32);
+    auto tOutU = tensor(shL, extents<int, 32, 32>(), st32);
+    auto tOutW = tensor(shM, extents<int, 32, 32>(), st32); // shM dead on fast path (we return below)
+    for (uint cBase = 0; cBase < kGdnD; cBase += 32u) {
+      for (uint p = 0; p < 2u; ++p) {
+        const uint idx4 = p * 128u + tid;
+        const uint r = idx4 >> 3, c4 = (idx4 & 7u) * 4u;
+        if (r < live) {
+          const float bi = shBeta[r];
+          const float4 vv = bi * float4(*(device const bfloat4 *)(vIn + ulong(first + r) * 4096u + tv * kGdnD + cBase + c4));
+          const float4 kv = (bi * shGamma[r]) * float4(*(threadgroup const bfloat4 *)(shK + r * kGdnD + cBase + c4));
+          *(threadgroup bfloat4 *)(shVbf + r * 32u + c4) = bfloat4(vv);
+          *(threadgroup bfloat4 *)(shKbf + r * 32u + c4) = bfloat4(kv);
+        } else {
+          *(threadgroup bfloat4 *)(shVbf + r * 32u + c4) = bfloat4(0.0bf);
+          *(threadgroup bfloat4 *)(shKbf + r * 32u + c4) = bfloat4(0.0bf);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      auto uAcc = op32.template get_destination_cooperative_tensor<decltype(tA), decltype(tV), float>();
+      auto wAcc = op32.template get_destination_cooperative_tensor<decltype(tA), decltype(tK), float>();
+#pragma unroll
+      for (ushort i = 0; i < uAcc.get_capacity(); ++i) uAcc[i] = 0.f, wAcc[i] = 0.f;
+      op32.run(tA, tV, uAcc);
+      op32.run(tA, tK, wAcc);
+      uAcc.store(tOutU);
+      wAcc.store(tOutW);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint p = 0; p < 2u; ++p) {
+        const uint idx4 = p * 128u + tid;
+        const uint r = idx4 >> 3, c4 = (idx4 & 7u) * 4u;
+        if (r < live) {
+          *(device bfloat4 *)(uDst + r * kGdnD + cBase + c4) = bfloat4(*(threadgroup const float4 *)(shL + r * 32u + c4));
+          *(device bfloat4 *)(wDst + r * kGdnD + cBase + c4) = bfloat4(*(threadgroup const float4 *)(shM + r * 32u + c4));
+        }
+      }
+      if (cBase + 32u < kGdnD) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return;
+  }
+
+  threadgroup float *myOutU = shL + sg * 128u;
+  threadgroup float *myOutW = myOutU + 64u;
   for (uint cBase = 0; cBase < kGdnD; cBase += 32u) {
     const uint col = cBase + sg * 8u;
-    // Load rhsV[32][8] and rhsK[32][8] into shT[0..255] / shT[256..511] (per SG: offset sg*512)!
     threadgroup float *myV = shT + sg * 512u;
     threadgroup float *myK = myV + 256u;
     for (uint i = lane; i < 32u * 8u; i += 32u) {
@@ -300,8 +364,15 @@ kernel void prefill_gdn_solve_blocks(device const bfloat *qIn [[buffer(0)]], dev
         simdgroup_multiply_accumulate(uAcc, aBlk, vBlk, uAcc);
         simdgroup_multiply_accumulate(wAcc, aBlk, kBlk, wAcc);
       }
-      simdgroup_store(uAcc, uDst + tr * kGdnD + col, kGdnD);
-      simdgroup_store(wAcc, wDst + tr * kGdnD + col, kGdnD);
+      simdgroup_store(uAcc, myOutU, 8u);
+      simdgroup_store(wAcc, myOutW, 8u);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (lane < 16u) {
+        const uint r = tr + (lane >> 1), c4 = (lane & 1u) * 4u;
+        *(device bfloat4 *)(uDst + r * kGdnD + col + c4) = bfloat4(*(threadgroup const float4 *)(myOutU + (lane >> 1) * 8u + c4));
+        *(device bfloat4 *)(wDst + r * kGdnD + col + c4) = bfloat4(*(threadgroup const float4 *)(myOutW + (lane >> 1) * 8u + c4));
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
 }
@@ -312,8 +383,8 @@ kernel void prefill_gdn_solve_blocks(device const bfloat *qIn [[buffer(0)]], dev
 //    the transient W@S^T and Q@S^T matmul2d reads; delta update accumulates in exact fp32!).
 //    TG memory: sS (16 KB bfloat [64][128]) + sA (8 KB bfloat [32][128]) + sTU (4 KB bfloat [32][64]) = 28 KB!
 kernel void prefill_gdn_scan_blocks(device float *S [[buffer(0)]], device const bfloat *qIn [[buffer(1)]],
-                                    device const bfloat *kIn [[buffer(2)]], device const float *wBuf [[buffer(3)]],
-                                    device const float *uBuf [[buffer(4)]], device const float *mBuf [[buffer(5)]],
+                                    device const bfloat *kIn [[buffer(2)]], device const bfloat *wBuf [[buffer(3)]],
+                                    device const bfloat *uBuf [[buffer(4)]], device const float *mBuf [[buffer(5)]],
                                     device const float *gBuf [[buffer(6)]], device const float *gToEndBuf [[buffer(7)]],
                                     device const float *gEndBuf [[buffer(8)]], device bfloat *oOut [[buffer(9)]],
                                     constant PrefillGdnArgs &a [[buffer(10)]],
@@ -323,7 +394,6 @@ kernel void prefill_gdn_scan_blocks(device float *S [[buffer(0)]], device const 
   const uint rowBase = tg.y * 64u;
   device float *sGlobal = S + (ulong(tv) * kGdnD + rowBase) * kGdnD;
 
-  // Keep S[64][128] in exact fp32 in global? Wait: 64*128 = 8192 floats -> 64 floats/thread in registers!
   // Hold sBf[64][128] (16 KB) in TG for matmul2d W@S^T and Q@S^T!
   // Total TG: sBf (16 KB) + sA (8 KB) + sTU (4 KB) = 28 KB (fits in 32 KB limit!).
   threadgroup bfloat sBf[64 * kGdnD];
@@ -348,15 +418,13 @@ kernel void prefill_gdn_scan_blocks(device float *S [[buffer(0)]], device const 
   const array<int, 2> st32{1, 32};
   auto sampleA = tensor(sA, extents<int, 32, 32>(), stD);
   auto sampleS = tensor(sBf, extents<int, 32, 64>(), stD);
-  auto sampleTU = tensor(sTU, extents<int, 32, 64>(), array<int, 2>{64, 1}); // [K=32, N=64] row-major
-  auto oT = tensor(sTU, extents<int, 64, 32>(), st64);
 
   for (uint b = 0; b < a.nBlocks; ++b) {
     const uint first = b * kGdnB;
     const uint live = min(kGdnB, a.rows - first);
     const ulong blkHead = ulong(b) * kGdnHv + tv;
-    device const float *wB = wBuf + blkHead * kGdnB * kGdnD;
-    device const float *uB = uBuf + blkHead * kGdnB * kGdnD;
+    device const bfloat *wB = wBuf + blkHead * kGdnB * kGdnD;
+    device const bfloat *uB = uBuf + blkHead * kGdnB * kGdnD;
     device const float *mB = mBuf + blkHead * kGdnB * kGdnB;
     device const float *gB = gBuf + blkHead * kGdnB;
     device const float *gteB = gToEndBuf + blkHead * kGdnB;
@@ -367,7 +435,7 @@ kernel void prefill_gdn_scan_blocks(device float *S [[buffer(0)]], device const 
       const uint idx4 = p * 128u + tid;
       const uint r = idx4 >> 5, c4 = (idx4 & 31u) * 4u;
       *(threadgroup bfloat4 *)(sA + r * kGdnD + c4) =
-          r < live ? bfloat4(*(device const float4 *)(wB + r * kGdnD + c4)) : bfloat4(0.0bf);
+          r < live ? *(device const bfloat4 *)(wB + r * kGdnD + c4) : bfloat4(0.0bf);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto wsAcc = op.template get_destination_cooperative_tensor<decltype(sampleA), decltype(sampleS), float>();
@@ -388,7 +456,7 @@ kernel void prefill_gdn_scan_blocks(device float *S [[buffer(0)]], device const 
     for (uint i = tid; i < kGdnB * 16u; i += 128u) {
       const uint r = i >> 4, c4 = (i & 15u) * 4u;
       const float4 ws4 = *(threadgroup const float4 *)(shTmp + r * 64u + c4);
-      const float4 u4 = r < live ? *(device const float4 *)(uB + r * kGdnD + rowBase + c4) : float4(0.f);
+      const float4 u4 = r < live ? float4(*(device const bfloat4 *)(uB + r * kGdnD + rowBase + c4)) : float4(0.f);
       *(threadgroup bfloat4 *)(sTU + r * 64u + c4) = r < live ? bfloat4(u4 - ws4) : bfloat4(0.0bf);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -427,7 +495,6 @@ kernel void prefill_gdn_scan_blocks(device float *S [[buffer(0)]], device const 
       auto tut = tensor(sTU, extents<int, 64, 32>(), st64);
       opNT.run(mt, tut, oAcc);
     }
-    // Store O via shTmp (8 KB inside sA — wait: barrier first so opNT finished reading sA!).
     threadgroup_barrier(mem_flags::mem_threadgroup);
     oAcc.store(tmpT);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -438,7 +505,6 @@ kernel void prefill_gdn_scan_blocks(device float *S [[buffer(0)]], device const 
     }
 
     // Step C: S = gEnd * S + tildeU^T @ (diag(gammaToEnd) * K)
-    // Scale fp32 sReg in place!
 #pragma unroll
     for (uint p = 0; p < 16u; ++p) sReg[p] *= gEnd;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -450,7 +516,6 @@ kernel void prefill_gdn_scan_blocks(device float *S [[buffer(0)]], device const 
       *(threadgroup bfloat4 *)(sA + r * kGdnD + c4) = bfloat4(kv);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Compute dS[64][128] = tildeU^T[64, 32] @ K[32, 128] in 2 halves of 64 cols (exact fp32 accumulate into sReg!).
     constexpr auto descTN = matmul2d_descriptor(64, 64, 32, true, false, false,
                                                 matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descTN, execution_simdgroups<4>> opTN;
@@ -475,13 +540,15 @@ kernel void prefill_gdn_scan_blocks(device float *S [[buffer(0)]], device const 
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    // Refresh sBf[64][128] from exact fp32 sReg for the next sub-chunk!
-    for (uint p = 0; p < 16u; ++p) {
-      const uint idx4 = p * 128u + tid;
-      const uint r = idx4 >> 5, c4 = (idx4 & 31u) * 4u;
-      *(threadgroup bfloat4 *)(sBf + r * kGdnD + c4) = bfloat4(sReg[p]);
+    // Skip redundant sBf refresh on the final sub-chunk.
+    if (b + 1u < a.nBlocks) {
+      for (uint p = 0; p < 16u; ++p) {
+        const uint idx4 = p * 128u + tid;
+        const uint r = idx4 >> 5, c4 = (idx4 & 31u) * 4u;
+        *(threadgroup bfloat4 *)(sBf + r * kGdnD + c4) = bfloat4(sReg[p]);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   // Write exact fp32 S back to global memory ONCE!
   for (uint p = 0; p < 16u; ++p) {
@@ -489,8 +556,6 @@ kernel void prefill_gdn_scan_blocks(device float *S [[buffer(0)]], device const 
     const uint r = idx4 >> 5, c4 = (idx4 & 31u) * 4u;
     *(device float4 *)(sGlobal + r * kGdnD + c4) = sReg[p];
   }
-  (void)sampleTU;
-  (void)oT;
 }
 
 // 4. Gated RMSNorm per (row, value head tv) -> hOutBf [rows][4096].
