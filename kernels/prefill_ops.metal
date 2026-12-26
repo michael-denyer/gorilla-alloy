@@ -325,14 +325,6 @@ kernel void prefill_ple_conv(device float *streams [[buffer(0)]], device const f
   }
 }
 
-// Zero tail rows [rows .. alignedRows - 1] in a bfloat matrix [alignedRows][width].
-// Grid: (width / 4, alignedRows - rows).
-kernel void prefill_zero_bf4(device bfloat4 *buf [[buffer(0)]], constant uint2 &dim [[buffer(1)]],
-                             uint2 gid [[thread_position_in_grid]]) {
-  // dim.x = width / 4, dim.y = rows
-  buf[ulong(dim.y + gid.y) * dim.x + gid.x] = bfloat4(0.0bf);
-}
-
 // Copy final prompt row into Engine::s.{streams, branch, w1} so Engine::head(enc, 1) predicts the first token.
 // Grid: (2048), group: (256).
 kernel void prefill_copy_last_row(device const float *pStreams [[buffer(0)]], device const bfloat *pBranchBf [[buffer(1)]],

@@ -53,12 +53,28 @@ bool hasSharedGuCombo(uint32_t tg, uint32_t tu) {
   return (tg == 13 && tu == 13) || (tg == 13 && tu == 23) || (tg == 14 && tu == 13);
 }
 
+bool useSg2(uint32_t rows) {
+  if (rows <= 64u || rows >= 256u) return false;
+  const uint32_t rem = rows & 63u;
+  return rem != 0u && rem <= 32u;
+}
+
 void dispatchDense(Encoder &enc, const PlaneViews &w, BufView xBf, BufView yBf, uint32_t rows,
                    uint32_t xStride, uint32_t yStride, bool hcLow = false) {
   if (!w || !hasDenseType(w.type) || (w.K % 256u) != 0 || (w.N % 64u) != 0)
     throw std::runtime_error("prefill: unsupported dense weight format " + std::to_string(w.type));
   PrefillDenseArgs a{w.K, w.N, rows, xStride, yStride, 0};
-  const std::string k = (hcLow ? "prefill_hc_down_low_" : "prefill_dense_") + std::to_string(w.type);
+  if (hcLow) {
+    const std::string k = "prefill_hc_down_low_" + std::to_string(w.type);
+    enc.dispatch(k, {w.p0, w.p1, w.meta, xBf, yBf}, sz(w.N / 64u, ceilDiv(rows, 64u)), sz(128), &a, sizeof a);
+    return;
+  }
+  if (useSg2(rows)) {
+    const std::string k = "prefill_dense_sg2_" + std::to_string(w.type);
+    enc.dispatch(k, {w.p0, w.p1, w.meta, xBf, yBf}, sz(w.N / 32u, ceilDiv(rows, 32u)), sz(32), &a, sizeof a);
+    return;
+  }
+  const std::string k = "prefill_dense_" + std::to_string(w.type);
   enc.dispatch(k, {w.p0, w.p1, w.meta, xBf, yBf}, sz(w.N / 64u, ceilDiv(rows, 64u)), sz(128), &a, sizeof a);
 }
 
@@ -74,6 +90,12 @@ void dispatchPair(Encoder &enc, const PlaneViews &w0, BufView y0, uint32_t y0Str
     a.N[1] = w1.N;
     a.yStride[0] = y0Stride;
     a.yStride[1] = y1Stride;
+    if (useSg2(rows)) {
+      const std::string k = "prefill_dense_pair_sg2_" + std::to_string(w0.type) + "_" + std::to_string(w1.type);
+      enc.dispatch(k, {w0.p0, w0.p1, w0.meta, y0, w1.p0, w1.p1, w1.meta, y1, xBf},
+                   sz((w0.N + w1.N) / 32u, ceilDiv(rows, 32u)), sz(32), &a, sizeof a);
+      return;
+    }
     const std::string k = "prefill_dense_pair_" + std::to_string(w0.type) + "_" + std::to_string(w1.type);
     enc.dispatch(k, {w0.p0, w0.p1, w0.meta, y0, w1.p0, w1.p1, w1.meta, y1, xBf},
                  sz((w0.N + w1.N) / 64u, ceilDiv(rows, 64u)), sz(128), &a, sizeof a);
@@ -98,6 +120,13 @@ void dispatchTriple(Encoder &enc, const PlaneViews &w0, BufView y0, uint32_t y0S
     a.yStride[0] = y0Stride;
     a.yStride[1] = y1Stride;
     a.yStride[2] = y2Stride;
+    if (useSg2(rows)) {
+      const std::string k = "prefill_dense_triple_sg2_" + std::to_string(w0.type) + "_" +
+                            std::to_string(w1.type) + "_" + std::to_string(w2.type);
+      enc.dispatch(k, {w0.p0, w0.p1, w0.meta, y0, w1.p0, w1.p1, w1.meta, y1, w2.p0, w2.p1, w2.meta, y2, xBf},
+                   sz((w0.N + w1.N + w2.N) / 32u, ceilDiv(rows, 32u)), sz(32), &a, sizeof a);
+      return;
+    }
     const std::string k = "prefill_dense_triple_" + std::to_string(w0.type) + "_" +
                           std::to_string(w1.type) + "_" + std::to_string(w2.type);
     enc.dispatch(k, {w0.p0, w0.p1, w0.meta, y0, w1.p0, w1.p1, w1.meta, y1, w2.p0, w2.p1, w2.meta, y2, xBf},
@@ -135,7 +164,9 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   w0_ = f32(R * 4, "pf-w0");
   w1_ = f32(R * 4, "pf-w1");
   captures_ = f32(R * 5 * 2048, "pf-captures");
-  tileBuf_ = g.alloc((kPrefillTileHeader + kPrefillMaxExpTiles * 3u) * 4ull, "pf-exp-tiles");
+  tileBuf_ = g.alloc(kPrefillTileBufWords * 4ull, "pf-exp-tiles");
+  hcDone_ = g.alloc(256ull, "pf-hc-done");
+  std::memset(hcDone_.host, 0, 256ull);
 
   const bool hasQsaAlloc = eng_.maxContext() > kQsaThreshold && eng_.maxQsaBlocks() > 0 && eng_.layers[3].qsaKProj.t;
   if (hasQsaAlloc) {
@@ -147,6 +178,7 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   uint64_t hcOff = 0;
   const uint64_t offNBf = hcOff; hcOff += align256(R * 8192 * 2ull);
   const uint64_t offLowBf = hcOff; hcOff += align256(R * 256 * 2ull);
+  const uint64_t offHcPart = hcOff; hcOff += align256(4ull * 1024 * 256 * 4ull);
 
   uint64_t pleOff = 0;
   const uint64_t offPleIdx = pleOff; pleOff += align256(R * 16 * 4ull);
@@ -166,8 +198,8 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   const uint64_t offBeta = gdnOff; gdnOff += align256(R * 32 * 2ull);
   const uint64_t offOGdn = gdnOff; gdnOff += align256(R * 4096 * 2ull);
   const uint64_t offHOutBf = gdnOff; gdnOff += align256(R * 4096 * 2ull);
-  const uint64_t offGdnW = gdnOff; gdnOff += align256(B * 32 * kGdnBlock * 128 * 4ull);
-  const uint64_t offGdnU = gdnOff; gdnOff += align256(B * 32 * kGdnBlock * 128 * 4ull);
+  const uint64_t offGdnW = gdnOff; gdnOff += align256(B * 32 * kGdnBlock * 128 * 2ull);
+  const uint64_t offGdnU = gdnOff; gdnOff += align256(B * 32 * kGdnBlock * 128 * 2ull);
   const uint64_t offGdnM = gdnOff; gdnOff += align256(B * 32 * kGdnBlock * kGdnBlock * 4ull);
   const uint64_t offGdnG = gdnOff; gdnOff += align256(B * 32 * kGdnBlock * 4ull);
   const uint64_t offGdnGte = gdnOff; gdnOff += align256(B * 32 * kGdnBlock * 4ull);
@@ -204,6 +236,7 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
 
   nBf_ = slice(stageArena_, offNBf);
   lowBf_ = slice(stageArena_, offLowBf);
+  hcPart_ = slice(stageArena_, offHcPart);
 
   pleIdx_ = slice(stageArena_, offPleIdx);
   pleRows_ = slice(stageArena_, offPleRows);
@@ -259,41 +292,46 @@ void Prefill::ensureTokens(uint32_t count) {
   allTokensCap_ = cap;
 }
 
-void Prefill::zeroTail(Encoder &enc, BufView buf, uint32_t width, uint32_t rows) {
-  const uint32_t aligned = ((rows + 63u) / 64u) * 64u;
-  if (aligned <= rows) return;
-  const uint32_t dim[2] = {width / 4u, rows};
-  enc.dispatchThreads("prefill_zero_bf4", {buf}, sz(width / 4u, aligned - rows), sz(256, 1), dim, sizeof dim);
-}
-
 void Prefill::hcNorm(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combine, BufView wPrev, BufView wNew) {
   const PrefillHcArgs a{rows, combine ? 1u : 0u, h.inject.buffer != nil ? 1u : 0u, 0};
   const char *kern = (h.inject.buffer && h.down.t->type == GgmlType::Q8_0) ? "prefill_hc_norm_q8"
                                                                            : "prefill_hc_norm_f32";
   enc.dispatch(kern, {streams_, h.norm, h.inject.buffer ? h.inject : streams_, nBf_, wNew, branchBf_, wPrev},
                sz(rows), sz(1024), &a, sizeof a);
-  zeroTail(enc, nBf_, 8192u, rows);
 }
 
 void Prefill::hcDownUp(Encoder &enc, const HyperWeights &h, uint32_t rows) {
   const PlaneViews dn = fromDense(h.down);
   PrefillDenseArgs da{dn.K, dn.N, rows, 8192u, 256u, 0};
-  if (rows <= 512u) {
+  if (rows <= 112u) {
     const std::string dk = "prefill_hc_down_ksplit_" + std::to_string(dn.type);
     enc.dispatch(dk, {dn.p0, dn.p1, dn.meta, nBf_, lowBf_},
                  sz(dn.N / 32u, ceilDiv(rows, 16u)), sz(256), &da, sizeof da);
+  } else if (rows <= 256u) {
+    const std::string dk = "prefill_hc_down_ksplit_m2_" + std::to_string(dn.type);
+    enc.dispatch(dk, {dn.p0, dn.p1, dn.meta, nBf_, lowBf_},
+                 sz(dn.N / 32u, ceilDiv(rows, 32u)), sz(256), &da, sizeof da);
+  } else if (rows <= 1024u && dn.N == 256u) {
+    da.pad = 4u;
+    const std::string dk = "prefill_hc_down_n256_ks_" + std::to_string(dn.type);
+    enc.dispatch(dk, {dn.p0, dn.p1, dn.meta, nBf_, hcPart_, hcDone_, lowBf_},
+                 sz(4u, ceilDiv(rows, 16u)), sz(256), &da, sizeof da);
   } else {
     const std::string dk = "prefill_hc_down_low_" + std::to_string(dn.type);
     enc.dispatch(dk, {dn.p0, dn.p1, dn.meta, nBf_, lowBf_},
                  sz(dn.N / 64u, ceilDiv(rows, 64u)), sz(128), &da, sizeof da);
   }
-  zeroTail(enc, lowBf_, 256u, rows);
   const PlaneViews up = fromDense(h.up);
   PrefillDenseArgs ua{up.K, up.N, rows, 256u, 2048u, 0};
-  const std::string uk = "prefill_hc_up_mix_" + std::to_string(up.type);
-  enc.dispatch(uk, {up.p0, up.p1, up.meta, lowBf_, nBf_, xBf_},
-               sz(2048u / 64u, ceilDiv(rows, 64u)), sz(128), &ua, sizeof ua);
-  zeroTail(enc, xBf_, 2048u, rows);
+  if (rows <= 128u) {
+    const std::string uk = "prefill_hc_up_mix_sg1_" + std::to_string(up.type);
+    enc.dispatch(uk, {up.p0, up.p1, up.meta, lowBf_, nBf_, xBf_},
+                 sz(2048u / 32u, ceilDiv(rows, 16u)), sz(32), &ua, sizeof ua);
+  } else {
+    const std::string uk = "prefill_hc_up_mix_sg2_" + std::to_string(up.type);
+    enc.dispatch(uk, {up.p0, up.p1, up.meta, lowBf_, nBf_, xBf_},
+                 sz(2048u / 32u, ceilDiv(rows, 32u)), sz(32), &ua, sizeof ua);
+  }
 }
 
 void Prefill::gdn(Encoder &enc, uint32_t L, uint32_t rows, uint32_t convInHalf) {
@@ -317,7 +355,6 @@ void Prefill::gdn(Encoder &enc, uint32_t L, uint32_t rows, uint32_t convInHalf) 
                {st.S, qGdn_, kGdn_, gdnW_, gdnU_, gdnM_, gdnG_, gdnGte_, gdnGend_, oGdn_},
                sz(32, 2), sz(128), &ga, sizeof ga);
   enc.dispatch("prefill_gdn_norm_gate", {oGdn_, P_, w.ssmNorm, hOutBf_}, sz(rows, 32), sz(32));
-  zeroTail(enc, hOutBf_, 4096u, rows);
   dispatchDense(enc, fromDense(w.ssmOut), hOutBf_, branchBf_, rows, 4096u, 2048u);
 }
 
@@ -341,10 +378,10 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
     const BufView qsaPendIn{st.qsaPending.buffer, st.qsaPending.offset + uint64_t(qsaPendHalf) * kQsaPendHalfBytes,
                             nullptr};
     const PrefillQsaArgs qa{pos0, rows, firstBlk, nNewBlks, maxComplete, qsaScoreStride_, needSparse ? 1u : 0u, 0u};
-    if (rows <= 512u) {
-      enc.dispatch("prefill_qsa_proj_qk_16x32",
+    if (rows <= 256u) {
+      enc.dispatch("prefill_qsa_proj_qk_ksplit",
                    {w.qsaQProj.view, w.qsaKProj.view, xBf_, qsaQ_, qsaK_},
-                   sz(needSparse ? 20u : 4u, ceilDiv(rows, 16u)), sz(128), &qa, sizeof qa);
+                   sz(needSparse ? 20u : 4u, ceilDiv(rows, 16u)), sz(256), &qa, sizeof qa);
     } else {
       enc.dispatch("prefill_qsa_proj_qk",
                    {w.qsaQProj.view, w.qsaKProj.view, xBf_, qsaQ_, qsaK_},
@@ -385,16 +422,15 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
                  {qOut_, Q_, st.kCodes, st.kScales, st.vCodes, st.vScales, qsaSel_, gOutBf_},
                  sz(rows - sparse0, 2), sz(32), &aa, sizeof aa);
   }
-  zeroTail(enc, gOutBf_, 4096u, rows);
   dispatchDense(enc, fromDense(w.o), gOutBf_, branchBf_, rows, 4096u, 2048u);
 }
 
 void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows) {
   const LayerWeights &w = eng_.layers[L];
   // 1. Exact BF16 -> FP32 router.
-  if (rows <= 512u) {
-    enc.dispatch("prefill_moe_router_16x32", {w.routerBf16, xBf_, routerLogits_},
-                 sz(256u / 32u, ceilDiv(rows, 16u)), sz(128), &rows, sizeof rows);
+  if (rows <= 256u) {
+    enc.dispatch("prefill_moe_router_ksplit", {w.routerBf16, xBf_, routerLogits_},
+                 sz(256u / 32u, ceilDiv(rows, 16u)), sz(256), &rows, sizeof rows);
   } else {
     enc.dispatch("prefill_moe_router", {w.routerBf16, xBf_, routerLogits_},
                  sz(256u / 64u, ceilDiv(rows, 64u)), sz(128), &rows, sizeof rows);
@@ -405,14 +441,21 @@ void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows) {
   // 3. Group slots by expert + build indirect dispatch tile table.
   enc.dispatch("prefill_moe_group", {ids_, expSlots_, expSlotRows_, tileBuf_}, sz(1), sz(256), &rows, sizeof rows);
 
-  // 4. Routed experts gate+up+SiLU -> contiguous grouped expActBf_.
-  const std::string guKey = "prefill_moe_gu_silu_" + std::to_string(w.gateM2d.type) + "_" +
-                            std::to_string(w.upM2d.type);
-  enc.dispatchIndirect(guKey,
+  // 4. Routed experts gate+up+SiLU -> contiguous grouped expActBf_ (r16 <= 16 rows, then r32 > 16 rows).
+  const std::string guSuffix = std::to_string(w.gateM2d.type) + "_" + std::to_string(w.upM2d.type);
+  const bool hasR32 = (rows > 256u);
+  enc.dispatchIndirect("prefill_moe_gu_silu_r16_" + guSuffix,
                        {w.gateM2d.p0, w.gateM2d.p1, w.gateM2d.meta,
                         w.upM2d.p0, w.upM2d.p1, w.upM2d.meta,
                         xBf_, expSlotRows_, tileBuf_, expActBf_},
-                       tileBuf_, 0, sz(512));
+                       tileBuf_, 0, sz(64));
+  if (hasR32) {
+    enc.dispatchIndirect("prefill_moe_gu_silu_" + guSuffix,
+                         {w.gateM2d.p0, w.gateM2d.p1, w.gateM2d.meta,
+                          w.upM2d.p0, w.upM2d.p1, w.upM2d.meta,
+                          xBf_, expSlotRows_, tileBuf_, expActBf_},
+                         tileBuf_, kPrefillTileR32Args * sizeof(uint32_t), sz(64));
+  }
 
   // 5. Shared expert gate+up+SiLU + down (dense large-M GEMMs).
   const PlaneViews sg = fromMoe(w.gateSharedM2d);
@@ -420,21 +463,32 @@ void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows) {
   const PlaneViews sd = fromMoe(w.downSharedM2d);
   if (hasSharedGuCombo(sg.type, su.type)) {
     PrefillDenseArgs sa{sg.K, sg.N, rows, 2048u, 512u, 0};
-    const std::string shk = "prefill_shared_gu_silu_" + std::to_string(sg.type) + "_" + std::to_string(su.type);
-    enc.dispatch(shk, {sg.p0, sg.p1, sg.meta, su.p0, su.p1, su.meta, xBf_, sharedActBf_},
-                 sz(512u / 64u, ceilDiv(rows, 64u)), sz(128), &sa, sizeof sa);
+    if (rows <= 160u) {
+      const std::string shk = "prefill_shared_gu_silu_sep16_" + std::to_string(sg.type) + "_" + std::to_string(su.type);
+      enc.dispatch(shk, {sg.p0, sg.p1, sg.meta, su.p0, su.p1, su.meta, xBf_, sharedActBf_},
+                   sz(512u / 32u, ceilDiv(rows, 16u)), sz(64), &sa, sizeof sa);
+    } else {
+      const std::string shk = "prefill_shared_gu_silu_sep32_" + std::to_string(sg.type) + "_" + std::to_string(su.type);
+      enc.dispatch(shk, {sg.p0, sg.p1, sg.meta, su.p0, su.p1, su.meta, xBf_, sharedActBf_},
+                   sz(512u / 32u, ceilDiv(rows, 32u)), sz(64), &sa, sizeof sa);
+    }
   } else {
     throw std::runtime_error("prefill: unsupported shared gate/up combo");
   }
-  zeroTail(enc, sharedActBf_, 512u, rows);
   dispatchDense(enc, sd, sharedActBf_, sharedOutBf_, rows, 512u, 2048u);
 
-  // 6. Routed experts down -> expOutBf_[slot].
-  const std::string dnKey = "prefill_moe_down_" + std::to_string(w.downM2d.type);
-  enc.dispatchIndirect(dnKey,
+  // 6. Routed experts down -> expOutBf_[slot] (r16 <= 16 rows, then r32 > 16 rows; 2 SGs/TG).
+  const std::string dnSuffix = std::to_string(w.downM2d.type);
+  enc.dispatchIndirect("prefill_moe_down_r16_" + dnSuffix,
                        {w.downM2d.p0, w.downM2d.p1, w.downM2d.meta,
                         expActBf_, expSlots_, tileBuf_, expOutBf_},
-                       tileBuf_, kPrefillTileDownX * sizeof(uint32_t), sz(512));
+                       tileBuf_, kPrefillTileDownX * sizeof(uint32_t), sz(64));
+  if (hasR32) {
+    enc.dispatchIndirect("prefill_moe_down_" + dnSuffix,
+                         {w.downM2d.p0, w.downM2d.p1, w.downM2d.meta,
+                          expActBf_, expSlots_, tileBuf_, expOutBf_},
+                         tileBuf_, (kPrefillTileR32Args + kPrefillTileDownX) * sizeof(uint32_t), sz(64));
+  }
 
   // 7. Combine routed + shared -> branchBf_.
   enc.dispatchThreads("prefill_moe_combine", {expOutBf_, routeW_, sharedOutBf_, sharedGate_, branchBf_},
@@ -451,7 +505,6 @@ void Prefill::ple(Encoder &enc, uint32_t pos0, uint32_t rows) {
   pa.rows = rows;
   enc.dispatchThreads("prefill_ple_hash", {allTokens_, pleIdx_}, sz(16, rows), sz(16, 1), &pa, sizeof pa);
   enc.dispatchThreads("prefill_ple_gather", {eng_.pleTable.view, pleIdx_, pleRows_}, sz(64, rows), sz(64, 1));
-  zeroTail(enc, pleRows_, 2048u, rows);
   dispatchDense(enc, fromDense(w.pleKey), pleRows_, pleK_, rows, 2048u, 8192u);
   dispatchDense(enc, fromDense(w.pleValue), pleRows_, pleV_, rows, 2048u, 2048u);
   enc.dispatch("prefill_ple_gate",
@@ -524,6 +577,7 @@ void Prefill::extract(const uint32_t *tokens, uint32_t count, uint32_t chunkSize
   if (onLogits && !kdHeadBuf_.buffer)
     kdHeadBuf_ = eng_.gpu().alloc(uint64_t(kHeadBatch) * Engine::kVocab * 2ull, "pf-kd-head");
   const uint32_t nChunks = ceilDiv(count, chunkSize);
+  std::memset(hcDone_.host, 0, 256ull);
   const uint32_t initHalf = eng_.parity() ^ 1u;
   uint32_t convInHalf = initHalf;
   uint32_t pos0 = 0;
@@ -567,6 +621,7 @@ std::optional<uint32_t> Prefill::ingest(const uint32_t *tokens, uint32_t count, 
 
   const uint32_t rem = count - startPos;
   const uint32_t nChunks = ceilDiv(rem, chunkSize);
+  std::memset(hcDone_.host, 0, 256ull);
   // Balance chunk sizes evenly (e.g. 1045 with maxChunk=1024 -> 523 + 522 instead of 1024 + 21)
   // so no tiny tail chunk wastes a full model-weight read!
   const uint32_t baseChunk = rem / nChunks;

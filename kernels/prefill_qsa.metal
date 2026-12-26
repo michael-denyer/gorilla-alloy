@@ -73,6 +73,53 @@ kernel void prefill_qsa_proj_qk_16x32(device const bfloat *Wq [[buffer(0)]], dev
   prefill_qsa_proj_qk_impl<16, 32>(Wq, Wk, xBf, qOut, kOut, a, tg);
 }
 
+// Small-batch K-split exact BF16 -> FP32 Q+K (or K-only) projection: 16x32 tile, 8 in-TG K-splits of 256.
+// Grid: (needQ ? 20 : 4, ceil(rows / 16)), Group: (256).
+kernel void prefill_qsa_proj_qk_ksplit(device const bfloat *Wq [[buffer(0)]], device const bfloat *Wk [[buffer(1)]],
+                                       device const bfloat *xBf [[buffer(2)]], device float *qOut [[buffer(3)]],
+                                       device float *kOut [[buffer(4)]], constant PrefillQsaArgs &a [[buffer(5)]],
+                                       uint2 tg [[threadgroup_position_in_grid]],
+                                       uint sg [[simdgroup_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float parts[8][16 * 32];
+  const uint mBase = tg.y * 16u;
+  if (mBase >= a.rows) return;
+  const uint qTiles = 512u / 32u;
+  const bool isQ = a.needQ && (tg.x < qTiles);
+  const uint nBase = (isQ ? tg.x : (a.needQ ? tg.x - qTiles : tg.x)) * 32u;
+  const uint N = isQ ? 512u : 128u;
+  const uint validM = min(16u, a.rows - mBase);
+  device bfloat *wPtr = const_cast<device bfloat *>((isQ ? Wq : Wk) + ulong(nBase) * kPqHidden);
+  device bfloat *xPtr = const_cast<device bfloat *>(xBf + ulong(mBase) * kPqHidden);
+  device float *yPtr = (isQ ? qOut : kOut) + ulong(mBase) * N + nBase;
+  const uint k0 = sg * 256u;
+  constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false,
+                                            matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  const array<int, 2> st{1, int(kPqHidden)};
+  auto sampleX = tensor(xPtr, extents<int, 32, 16>(), st);
+  auto sampleW = tensor(wPtr, extents<int, 32, 32>(), st);
+  auto acc = op.template get_destination_cooperative_tensor<decltype(sampleX), decltype(sampleW), float>();
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.f;
+  for (uint k = k0; k < k0 + 256u; k += 32u) {
+    auto xs = tensor(xPtr + k, extents<int, 32, 16>(), st);
+    auto ws = tensor(wPtr + k, extents<int, 32, 32>(), st);
+    op.run(xs, ws, acc);
+  }
+  auto pt = tensor(parts[sg], extents<int, 32, 16>(), array<int, 2>{1, 32});
+  acc.store(pt);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint tid = sg * 32u + lane;
+  for (uint idx = tid; idx < validM * 32u; idx += 256u) {
+    const uint r = idx >> 5, c = idx & 31u;
+    float s = 0.f;
+#pragma unroll
+    for (uint i = 0; i < 8u; ++i) s += parts[i][idx];
+    yPtr[ulong(r) * N + c] = s;
+  }
+}
+
 inline void pq_norm_rope_store(float val, device const float *normW, device const float *invFreq, uint pos,
                                device bfloat *out, threadgroup float *sgSums, threadgroup float *rot,
                                uint tid, uint sg, uint lane) {
