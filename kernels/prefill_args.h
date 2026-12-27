@@ -17,6 +17,8 @@ typedef uint64_t u64;
 // Max expert tiles emitted for one chunk of up to 2048 rows with TILE_M = 32: 16384/32 + 256 = 768.
 #define kPrefillMaxExpTiles 768u
 #define kPrefillMoeTileM 32u
+// For chunks up to this many rows, keep all routed MoE tiles in r16 to avoid sparse r32 waves.
+#define kPrefillMoeForceR16MaxRows 256u
 
 struct PrefillDenseArgs {
   u32 K;
@@ -24,7 +26,7 @@ struct PrefillDenseArgs {
   u32 rows;
   u32 xStride;
   u32 yStride;
-  u32 pad;
+  u32 kSplit; // K-split count for prefill_hc_down_n256_ks; 0 otherwise
 };
 
 struct PrefillMultiDenseArgs {

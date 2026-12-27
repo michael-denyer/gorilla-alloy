@@ -312,7 +312,7 @@ void Prefill::hcDownUp(Encoder &enc, const HyperWeights &h, uint32_t rows) {
     enc.dispatch(dk, {dn.p0, dn.p1, dn.meta, nBf_, lowBf_},
                  sz(dn.N / 32u, ceilDiv(rows, 32u)), sz(256), &da, sizeof da);
   } else if (rows <= 1024u && dn.N == 256u) {
-    da.pad = 4u;
+    da.kSplit = 4u;
     const std::string dk = "prefill_hc_down_n256_ks_" + std::to_string(dn.type);
     enc.dispatch(dk, {dn.p0, dn.p1, dn.meta, nBf_, hcPart_, hcDone_, lowBf_},
                  sz(4u, ceilDiv(rows, 16u)), sz(256), &da, sizeof da);
@@ -443,7 +443,7 @@ void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows) {
 
   // 4. Routed experts gate+up+SiLU -> contiguous grouped expActBf_ (r16 <= 16 rows, then r32 > 16 rows).
   const std::string guSuffix = std::to_string(w.gateM2d.type) + "_" + std::to_string(w.upM2d.type);
-  const bool hasR32 = (rows > 256u);
+  const bool hasR32 = (rows > kPrefillMoeForceR16MaxRows);
   enc.dispatchIndirect("prefill_moe_gu_silu_r16_" + guSuffix,
                        {w.gateM2d.p0, w.gateM2d.p1, w.gateM2d.meta,
                         w.upM2d.p0, w.upM2d.p1, w.upM2d.meta,

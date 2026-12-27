@@ -1,12 +1,9 @@
 // Chunked prefill MoE kernels on execution_simdgroup matmul2d(16, 32, 16) over native tile-of-64 IQ planes.
 //
-// Round 5:
-//   - Router: exact BF16->FP32 Metal 4 matmul2d (64x64 / 16x32 tiles, 4 SGs, NO half rounding!).
-//   - Gate+Up+SiLU: 16 SGs/TG (512 threads, 1 SG per 32-col tile of N=512), ZERO TG, ZERO barriers.
-//     Single-pass fused Gate+Up: reads X ONCE and reuses the left cooperative tensor across both G and U,
-//     holds only 4 slotRow indices per lane (down from 32), and skips the 2nd M=16 half when nRows <= 16.
-//   - Down: 16 SGs/TG (512 threads, 4 N-groups of 512 cols = 2048), ZERO TG, ZERO barriers.
-//     Reads contiguous expActBf directly with clamped row pointers (no OOB past nRows).
+//   - Router: exact BF16->FP32 Metal 4 matmul2d (64x64 for M > 256, 8-way K-split 16x32 for M <= 256).
+//   - Gate+Up+SiLU: 2 SGs/TG (64 threads, 1 SG per 16-row half on r32 or 16-col half on r16), split gate/up
+//     with 1 KB tgGate so weights stay streamed and register pressure stays low; hoisted !gt8 fast path on r16.
+//   - Down: 2 SGs/TG (64 threads), reads contiguous expActBf with clamped row pointers and bfloat4 stores.
 #pragma clang fp reassociate(off)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
@@ -64,15 +61,7 @@ kernel void prefill_moe_router(device const bfloat *routerBf16 [[buffer(0)]], de
   prefill_moe_router_impl<64, 64>(routerBf16, xBf, logits, rows, tg);
 }
 
-// 1b. Small-batch exact BF16 -> FP32 router matmul: 16x32 tile, 4 SGs (NO half rounding!).
-// Grid: (256 / 32, ceil(rows / 16)), Group: (128).
-kernel void prefill_moe_router_16x32(device const bfloat *routerBf16 [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
-                                     device float *logits [[buffer(2)]], constant uint &rows [[buffer(3)]],
-                                     uint2 tg [[threadgroup_position_in_grid]]) {
-  prefill_moe_router_impl<16, 32>(routerBf16, xBf, logits, rows, tg);
-}
-
-// 1c. Small-batch K-split exact BF16 -> FP32 router matmul: 16x32 tile, 8 in-TG K-splits of 256 (~2x faster for M<=160!).
+// 1b. Small-batch K-split exact BF16 -> FP32 router matmul: 16x32 tile, 8 in-TG K-splits of 256 (M <= 256).
 // Grid: (256 / 32, ceil(rows / 16)), Group: (256).
 kernel void prefill_moe_router_ksplit(device const bfloat *routerBf16 [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
                                       device float *logits [[buffer(2)]], constant uint &rows [[buffer(3)]],
@@ -187,7 +176,7 @@ kernel void prefill_moe_group(device const uint *ids [[buffer(0)]], device uint 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const uint cnt = atomic_load_explicit(&counts[tid], memory_order_relaxed);
-  const bool forceR16 = (rows <= 256u);
+  const bool forceR16 = (rows <= kPrefillMoeForceR16MaxRows);
   const uint nFull32 = forceR16 ? 0u : (cnt / kPmTileM);
   const uint rem = cnt - nFull32 * kPmTileM;
   const uint nTiles = forceR16 ? ((cnt + 15u) >> 4) : (nFull32 + (rem ? 1u : 0u));

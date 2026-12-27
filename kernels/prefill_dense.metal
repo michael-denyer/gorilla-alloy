@@ -147,8 +147,8 @@ inline void decode_tile_64x32(device const uchar *p0, device const uchar *p1, de
 }
 
 // Compute 64 rows x 64 cols using execution_simdgroups<4> matmul2d(64, 64, 32).
-// Non-HC_LOW: 16 KB threadgroup buffer (sOut overlays sW[2]) + ping-pong decode(g+1) with op.run(g)
-// for higher occupancy and overlapped weight decode (+5-7% faster across dense projections!).
+// Unless HC_LOW && TYPE == GGML_Q8_0, uses a 16 KB overlaid buffer (sOut overlays sW[2]) and
+// ping-pongs decode(g+1) with op.run(g) for higher occupancy and overlapped weight decode.
 // Grid: (N / 64, ceil(rows / 64)), Group: (128 = 4 SGs).
 template <uint TYPE, bool HC_LOW>
 inline void run_64x64(device const uchar *p0, device const uchar *p1, device const uchar *meta,
@@ -475,7 +475,7 @@ kernel void prefill_hc_down_ksplit_m2(device const uchar *p0 [[buffer(0)]], devi
 template <uint TYPE>
 kernel void prefill_hc_down_n256_ks(device const uchar *p0 [[buffer(0)]], device const uchar *p1 [[buffer(1)]],
                                     device const uchar *meta [[buffer(2)]], device const bfloat *xBf [[buffer(3)]],
-                                    device float *partial [[buffer(4)]], device atomic_uint *done [[buffer(5)]],
+                                    device coherent(device) float *partial [[buffer(4)]], device atomic_uint *done [[buffer(5)]],
                                     device bfloat *Y [[buffer(6)]], constant PrefillDenseArgs &a [[buffer(7)]],
                                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]]) {
@@ -488,9 +488,9 @@ kernel void prefill_hc_down_n256_ks(device const uchar *p0 [[buffer(0)]], device
                              ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
   const ushort chunk = xy.x >> 2;
   const uint groups = a.K >> 5;
-  const uint gPer = groups / a.pad;
+  const uint gPer = groups / a.kSplit;
   const uint gStart = tg.x * gPer;
-  const uint gEnd = (tg.x + 1u == a.pad) ? groups : (gStart + gPer);
+  const uint gEnd = (tg.x + 1u == a.kSplit) ? groups : (gStart + gPer);
   const uint ptile = col0 >> 6;
   const uint prow = (col0 & 63u) + xy.y;
 
@@ -530,23 +530,22 @@ kernel void prefill_hc_down_n256_ks(device const uchar *p0 [[buffer(0)]], device
     op.run(a1, r1, acc);
   }
   const uint nRows = min(16u, a.rows - mBase);
-  device float *tilePart = partial + ulong(tg.y) * a.pad * 16u * 256u;
-  device float *myPart = tilePart + ulong(tg.x) * 16u * 256u + col0 + xy.x;
+  device coherent(device) float *tilePart = partial + ulong(tg.y) * a.kSplit * 16u * 256u;
+  device coherent(device) float *myPart = tilePart + ulong(tg.x) * 16u * 256u + col0 + xy.x;
   if (uint(xy.y) < nRows) {
-    *(device float4 *)(myPart + ulong(xy.y) * 256u) = float4(acc[0], acc[1], acc[2], acc[3]);
-    *(device float4 *)(myPart + ulong(xy.y) * 256u + 16u) = float4(acc[8], acc[9], acc[10], acc[11]);
+    *(device coherent(device) float4 *)(myPart + ulong(xy.y) * 256u) = float4(acc[0], acc[1], acc[2], acc[3]);
+    *(device coherent(device) float4 *)(myPart + ulong(xy.y) * 256u + 16u) = float4(acc[8], acc[9], acc[10], acc[11]);
   }
   if (uint(xy.y) + 8u < nRows) {
-    *(device float4 *)(myPart + ulong(xy.y + 8u) * 256u) = float4(acc[4], acc[5], acc[6], acc[7]);
-    *(device float4 *)(myPart + ulong(xy.y + 8u) * 256u + 16u) = float4(acc[12], acc[13], acc[14], acc[15]);
+    *(device coherent(device) float4 *)(myPart + ulong(xy.y + 8u) * 256u) = float4(acc[4], acc[5], acc[6], acc[7]);
+    *(device coherent(device) float4 *)(myPart + ulong(xy.y + 8u) * 256u + 16u) =
+        float4(acc[12], acc[13], acc[14], acc[15]);
   }
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0u) {
     const uint prev = atomic_fetch_add_explicit(done + tg.y, 1u, memory_order_relaxed);
-    const bool last = (prev + 1u == a.pad);
-    isLast[0] = last ? 1u : 0u;
-    if (last) atomic_store_explicit(done + tg.y, 0u, memory_order_relaxed);
+    isLast[0] = (prev + 1u == a.kSplit) ? 1u : 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!isLast[0]) return;
@@ -554,13 +553,14 @@ kernel void prefill_hc_down_n256_ks(device const uchar *p0 [[buffer(0)]], device
   for (uint idx = tid; idx < nRows * 64u; idx += 256u) {
     const uint r = idx >> 6, c4 = idx & 63u;
     float4 sum = float4(0.0f);
-    for (uint k = 0; k < a.pad; ++k)
-      sum += *(device const float4 *)(tilePart + ulong(k) * 16u * 256u + ulong(r) * 256u + c4 * 4u);
+    for (uint k = 0; k < a.kSplit; ++k)
+      sum += *(device coherent(device) const float4 *)(tilePart + ulong(k) * 16u * 256u + ulong(r) * 256u + c4 * 4u);
     const float4 x = float4(bfloat4(sum)) * 0.25f;
     *(device bfloat4 *)(Y + ulong(mBase + r) * a.yStride + c4 * 4u) =
         bfloat4(bfloat(pm2d4::silu(x.x)), bfloat(pm2d4::silu(x.y)),
                 bfloat(pm2d4::silu(x.z)), bfloat(pm2d4::silu(x.w)));
   }
+  if (tid == 0u) atomic_store_explicit(done + tg.y, 0u, memory_order_relaxed);
 }
 
 // ---- Single-SG execution_simdgroup matmul2d(16, 32, 16) kernels (zero TG memory, zero barriers). ----
@@ -578,12 +578,11 @@ template <> struct SgFmt<GGML_Q8_0> {
   struct Meta { uint unused; };
   static inline Meta loadMeta(device const uchar *) { return {0u}; }
   static inline void decode(device const uchar *g0, device const uchar *, device const uchar *gm, Meta,
-                            ushort, ushort c, thread half4 &lo, thread half4 &hi) {
-    const half d = *(device const half *)(gm + 8u * 0u);
+                            ushort, ushort, thread half4 &lo, thread half4 &hi) {
+    const half d = *(device const half *)gm;
     const uint2 q = *(device const uint2 *)(g0);
     lo = half4(as_type<char4>(q.x)) * d;
     hi = half4(as_type<char4>(q.y)) * d;
-    (void)c;
   }
 };
 
@@ -835,7 +834,7 @@ kernel void prefill_shared_gu_silu_sep(device const uchar *gp0 [[buffer(0)]], de
   const uint col0 = tg.x * 32u;
   const ushort2 xy = psg::lane_quad(ushort(lane));
   const ushort c = xy.x >> 2;
-  const uint groups = a.K >> 5, units = groups / 8u, ptile = col0 >> 6;
+  const uint groups = a.K >> 5, ptile = col0 >> 6;
   const uint prow = (col0 & 63u) + xy.y;
 
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
@@ -858,6 +857,8 @@ kernel void prefill_shared_gu_silu_sep(device const uchar *gp0 [[buffer(0)]], de
 
   const auto runMat = [&](auto tag, device const uchar *p0, device const uchar *p1, device const uchar *pm) {
     using F = decltype(tag);
+    static_assert(F::MG == 8u, "prefill_shared_gu_silu_sep requires MG == 8");
+    const uint units = groups / F::MG;
     device const uchar *c0 = p0 + (ulong(ptile) * groups * 64u + prow) * F::P0 + c * F::C0;
     device const uchar *c1 = p1 + (ulong(ptile) * groups * 64u + prow) * F::P1 + c * F::C1;
     device const uchar *cm = pm + (ulong(ptile) * units * 64u + prow) * F::MB;
@@ -964,6 +965,7 @@ kernel void prefill_hc_up_mix_sg(device const uchar *p0 [[buffer(0)]], device co
   const uint mBase = tg.y * (TWO ? 32u : 16u);
   if (mBase >= a.rows) return;
   using F = psg::SgFmt<TYPE>;
+  static_assert(F::MG == 1u, "prefill_hc_up_mix_sg requires MG == 1");
   const uint d0 = tg.x * 32u;
   const ushort2 xy = psg::lane_quad(ushort(lane));
   const ushort c = xy.x >> 2;
@@ -1109,7 +1111,7 @@ DEF_PHC_DOWN(30)
   device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device bfloat*, \
   constant PrefillDenseArgs&, uint2, uint, uint); \
   template [[host_name("prefill_hc_down_n256_ks_" #T)]] kernel void prefill_hc_down_n256_ks<T>( \
-  device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device float*, \
+  device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device coherent(device) float*, \
   device atomic_uint*, device bfloat*, constant PrefillDenseArgs&, uint2, uint, uint);
 DEF_PHC_DOWN_KSPLIT(8)
 DEF_PHC_DOWN_KSPLIT(30)

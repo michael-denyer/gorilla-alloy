@@ -195,7 +195,8 @@ kernel void prefill_gdn_solve_blocks(device const bfloat *qIn [[buffer(0)]], dev
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Exact fp32 block-triangular inversion (I + L)^-1 via 8x8 -> 16x16 -> 32x32,
-  // then W = A @ (beta*gamma*K), U = A @ (beta*V) via exact fp32 simdgroup_float8x8!
+  // then U = A @ (beta*V), W = A @ (beta*gamma*K) via half(A) x bfloat(RHS) matmul2d
+  // fast path (with exact fp32 simdgroup_float8x8 fallback when |A| > 1024 or non-finite).
   // (shQ and shM are dead after mOut is written -> reuse shM [32x32 float] for A!)
   // Step 1: Invert all four 8x8 diagonal blocks in parallel (1 SG/block, 1 col per lane&7).
   // shM holds A = (I + L)^-1 (initialized to 0 off-diagonal, I + lower inverse on diagonal blocks).
@@ -268,6 +269,7 @@ kernel void prefill_gdn_solve_blocks(device const bfloat *qIn [[buffer(0)]], dev
     const uint r = idx >> 4, c = idx & 15u;
     shM[(16u + r) * kGdnB + c] *= -1.f;
   }
+  if (tid == 0u) shOverflow[0] = 0u;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Step 4: U = A @ (beta * V) and W = A @ (beta * gamma * K), stored as bfloat.
@@ -275,17 +277,18 @@ kernel void prefill_gdn_solve_blocks(device const bfloat *qIn [[buffer(0)]], dev
   // Exact fp32 simdgroup_float8x8 fallback if any |A| > 1024 (or non-finite).
   device bfloat *uDst = uOut + blkHead * kGdnB * kGdnD;
   device bfloat *wDst = wOut + blkHead * kGdnB * kGdnD;
-  if (tid == 0u) shOverflow[0] = 0u;
   threadgroup half *shAh = (threadgroup half *)shT;                  // 2 KB (32x32 half)
   threadgroup bfloat *shVbf = (threadgroup bfloat *)(shAh + 1024u);  // 2 KB (32x32 bfloat)
   threadgroup bfloat *shKbf = shVbf + 1024u;                         // 2 KB (32x32 bfloat)
   bool bad = false;
   for (uint idx = tid; idx < kGdnB * kGdnB; idx += 128u) {
     const float v = shM[idx];
-    if (!(abs(v) <= 1024.f)) bad = true;
+    // Compare IEEE 754 magnitude bits directly so Metal fast-math cannot fold NaN/Inf checks.
+    if ((as_type<uint>(v) & 0x7FFFFFFFu) > 0x44800000u) bad = true;
     shAh[idx] = half(v);
   }
-  if (simd_any(bad)) shOverflow[0] = 1u;
+  const bool sgBad = simd_any(bad);
+  if (lane == 0u && sgBad) shOverflow[0] = 1u;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (!shOverflow[0]) {

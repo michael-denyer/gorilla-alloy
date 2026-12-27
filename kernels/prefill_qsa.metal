@@ -64,15 +64,6 @@ kernel void prefill_qsa_proj_qk(device const bfloat *Wq [[buffer(0)]], device co
   prefill_qsa_proj_qk_impl<32, 64>(Wq, Wk, xBf, qOut, kOut, a, tg);
 }
 
-// Small-batch Q+K (or K-only) projection: 16x32 tile, 4 SGs (4x more TGs on short prompts).
-// Grid: (needQ ? 20 : 4, ceil(rows / 16)), Group: (128).
-kernel void prefill_qsa_proj_qk_16x32(device const bfloat *Wq [[buffer(0)]], device const bfloat *Wk [[buffer(1)]],
-                                      device const bfloat *xBf [[buffer(2)]], device float *qOut [[buffer(3)]],
-                                      device float *kOut [[buffer(4)]], constant PrefillQsaArgs &a [[buffer(5)]],
-                                      uint2 tg [[threadgroup_position_in_grid]]) {
-  prefill_qsa_proj_qk_impl<16, 32>(Wq, Wk, xBf, qOut, kOut, a, tg);
-}
-
 // Small-batch K-split exact BF16 -> FP32 Q+K (or K-only) projection: 16x32 tile, 8 in-TG K-splits of 256.
 // Grid: (needQ ? 20 : 4, ceil(rows / 16)), Group: (256).
 kernel void prefill_qsa_proj_qk_ksplit(device const bfloat *Wq [[buffer(0)]], device const bfloat *Wk [[buffer(1)]],

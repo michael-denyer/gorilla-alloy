@@ -23,7 +23,7 @@ public:
 
   static bool enabled(const Engine &eng);
 
-  // Allocates the bf16/fp32 prefill scratch bound to `eng`, 349 MiB at the default context length.
+  // Allocates the bf16/fp32 prefill scratch bound to `eng`, ~340 MiB at the default 32K context length.
   explicit Prefill(Engine &eng);
 
   // Ingests prompt[startPos..count-1] into `eng` (startPos must match eng.position() with fold()==0),
