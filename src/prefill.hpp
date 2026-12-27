@@ -23,7 +23,7 @@ public:
 
   static bool enabled(const Engine &eng);
 
-  // Allocates the bf16/fp32 prefill scratch bound to `eng`, 349 MiB at the default context length.
+  // Allocates the bf16/fp32 prefill scratch bound to `eng`, ~340 MiB at the default 32K context length.
   explicit Prefill(Engine &eng);
 
   // Ingests prompt[startPos..count-1] into `eng` (startPos must match eng.position() with fold()==0),
@@ -54,7 +54,6 @@ private:
   void attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, uint32_t qsaPendHalf);
   void moe(Encoder &enc, uint32_t L, uint32_t rows);
   void ple(Encoder &enc, uint32_t pos0, uint32_t rows);
-  void zeroTail(Encoder &enc, BufView buf, uint32_t width, uint32_t rows);
 
   Engine &eng_;
   // Token buffer (grown as needed for long prompts).
@@ -62,7 +61,7 @@ private:
   uint32_t allTokensCap_ = 0;
 
   // Per-chunk scratch (allocated for kMaxChunk rows, 16-row aligned).
-  BufView streams_, nBf_, lowBf_, xBf_, branchBf_, w0_, w1_;
+  BufView streams_, nBf_, lowBf_, hcPart_, hcDone_, xBf_, branchBf_, w0_, w1_;
   BufView P_, BA_, qGdn_, kGdn_, vGdn_, logDecay_, beta_, oGdn_, hOutBf_;
   BufView gdnW_, gdnU_, gdnM_, gdnG_, gdnGte_, gdnGend_;
   BufView Q_, K_, V_, qOut_, gOutBf_;

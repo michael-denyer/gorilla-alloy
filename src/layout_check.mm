@@ -248,7 +248,7 @@ void probePrefillMoe(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelPr
   enc.dispatch(p.kernel,
                {d.planes.p0, d.planes.p1, d.planes.meta, bf16ProbeBuffer(gpu, act), u32ProbeBuffer(gpu, slots),
                 u32ProbeBuffer(gpu, tiles), p.out},
-               MTLSizeMake(2, H / 512, 1), MTLSizeMake(512, 1, 1));
+               MTLSizeMake(H / 64, 2, 1), MTLSizeMake(64, 1, 1));
   probes.push_back(std::move(p));
 }
 

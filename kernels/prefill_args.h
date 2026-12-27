@@ -17,6 +17,8 @@ typedef uint64_t u64;
 // Max expert tiles emitted for one chunk of up to 2048 rows with TILE_M = 32: 16384/32 + 256 = 768.
 #define kPrefillMaxExpTiles 768u
 #define kPrefillMoeTileM 32u
+// For chunks up to this many rows, keep all routed MoE tiles in r16 to avoid sparse r32 waves.
+#define kPrefillMoeForceR16MaxRows 256u
 
 struct PrefillDenseArgs {
   u32 K;
@@ -24,7 +26,7 @@ struct PrefillDenseArgs {
   u32 rows;
   u32 xStride;
   u32 yStride;
-  u32 pad;
+  u32 kSplit; // K-split count for prefill_hc_down_n256_ks; 0 otherwise
 };
 
 struct PrefillMultiDenseArgs {
@@ -80,11 +82,15 @@ struct PrefillHcArgs {
 };
 
 // Indirect dispatch header at start of expTileBuf:
-//   [0..2]:   MTLDispatchThreadgroupsIndirectArguments for gate+up (nTiles, 1, 1)
-//   [3..5]:   MTLDispatchThreadgroupsIndirectArguments for down    (nTiles, 4, 1)
-//   [6]:      nTiles
-//   [7]:      pad
-//   [8..]:    tile meta triples (expert, start, count), 3 uints per tile
+//   [0..2]:   MTLDispatchThreadgroupsIndirectArguments for gate+up r16 (16, n16, 1)
+//   [3..5]:   MTLDispatchThreadgroupsIndirectArguments for down r16    (32, n16, 1)
+//   [6]:      totalTiles (n16 + n32)
+//   [7]:      n16 (index of first r32 tile; 0 in tests that omit r16/r32 split)
+//   [8..]:    tile meta triples (expert, start, count), 3 uints per tile ([0..n16) then [n16..total))
+//   [kPrefillTileR32Args..+5]: indirect args for gu r32 and down r32
 #define kPrefillTileHeader 8u
 #define kPrefillTileDownX 3u
 #define kPrefillTileCount 6u
+#define kPrefillTileR16Count 7u
+#define kPrefillTileR32Args (kPrefillTileHeader + kPrefillMaxExpTiles * 3u)
+#define kPrefillTileBufWords (kPrefillTileR32Args + 8u)
