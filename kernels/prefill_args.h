@@ -32,6 +32,22 @@ struct PrefillDenseArgs {
   u32 kSplit; // K-split count for prefill_hc_down_n256_ks; 0 otherwise
 };
 
+struct PrefillI8QuantArgs {
+  u32 K;
+  u32 rows;
+  u32 xStride;
+  u32 storageRows;
+};
+
+struct PrefillI8DenseArgs {
+  u32 K;
+  u32 N;
+  u32 rows;
+  u32 storageRows;
+  u32 yStride;
+  u32 pad;
+};
+
 struct PrefillMultiDenseArgs {
   u32 K;
   u32 rows;
