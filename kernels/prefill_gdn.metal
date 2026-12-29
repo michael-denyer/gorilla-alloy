@@ -662,7 +662,11 @@ kernel void prefill_gdn_norm_gate_i8(device const bfloat *oIn [[buffer(0)]], dev
     m = max(m, simd_shuffle_xor(m, 1));
     m = max(m, simd_shuffle_xor(m, 2));
     m = max(m, simd_shuffle_xor(m, 4));
-    const bool coded = m > 0x1p-100f;
+    uint fin = all(isfinite(o)) ? 1u : 0u;
+    fin &= simd_shuffle_xor(fin, 1);
+    fin &= simd_shuffle_xor(fin, 2);
+    fin &= simd_shuffle_xor(fin, 4);
+    const bool coded = (fin != 0u) && (m > 0x1p-100f);
     const float invQ = coded ? precise::divide(127.0f, m) : 0.0f;
     const float sc = coded ? precise::divide(m, 127.0f) : 0.0f;
     const int4 q = int4(clamp(rint(o * invQ), -127.0f, 127.0f));
@@ -671,8 +675,9 @@ kernel void prefill_gdn_norm_gate_i8(device const bfloat *oIn [[buffer(0)]], dev
     cs += simd_shuffle_xor(cs, 1);
     cs += simd_shuffle_xor(cs, 2);
     cs += simd_shuffle_xor(cs, 4);
-    sc4[r] = sc;
-    tm4[r] = sc * float(cs);
+    const float qnan = as_type<float>(0x7fc00000u);
+    sc4[r] = fin ? sc : qnan;
+    tm4[r] = fin ? (sc * float(cs)) : qnan;
   }
   const ulong sAt = (ulong(tg.x) * 128u + group) * 8u + y;
   i8Codes[sAt * 8u + x * 2u + t] = words;

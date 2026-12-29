@@ -142,7 +142,7 @@ kernel void prefill_moe_route(device const float *logits [[buffer(0)]], device c
       }
     }
     const float m = simd_max(best);
-    const uint winLane = ctz(uint(static_cast<simd_vote::vote_t>(simd_ballot(best == m))));
+    const uint winLane = min(uint(ctz(uint(static_cast<simd_vote::vote_t>(simd_ballot(best == m))))), 31u);
     const uint winSlot = simd_shuffle(bestSlot, winLane);
     chosenV[r] = m;
     chosenI[r] = winLane * 8u + winSlot;

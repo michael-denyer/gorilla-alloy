@@ -86,7 +86,7 @@ uint32_t ingestPinned(Engine &eng, Prefill &pf, const std::vector<uint32_t> &tok
   uint32_t pos = 0, layer = 0, others = 0, chunkRows = 0;
   eng.gpu().afterDispatch = [&](const std::string &kernel, std::initializer_list<BufView> buffers, MTLSize grid) {
     if (kernel == "prefill_hc_norm_q8_codes" || kernel == "prefill_hc_norm_q8" ||
-        kernel == "prefill_hc_norm_f32") {
+        kernel == "prefill_hc_norm_f32" || kernel == "prefill_moe_combine_hc_norm_q8_codes") {
       chunkRows = uint32_t(grid.width);
       return;
     }

@@ -1428,7 +1428,10 @@ kernel void prefill_hc_up_mix_sg2_i8_8(device const uchar *p0 [[buffer(0)]], dev
     float m = max(max(max(a0.x, a0.y), max(a0.z, a0.w)), max(max(a1.x, a1.y), max(a1.z, a1.w)));
     m = max(m, simd_shuffle_xor(m, 1));
     m = max(m, simd_shuffle_xor(m, 8));
-    const bool coded = m > 0x1p-100f;
+    uint fin = (all(isfinite(v0)) && all(isfinite(v1))) ? 1u : 0u;
+    fin &= simd_shuffle_xor(fin, 1);
+    fin &= simd_shuffle_xor(fin, 8);
+    const bool coded = (fin != 0u) && (m > 0x1p-100f);
     const float inv = coded ? precise::divide(127.0f, m) : 0.0f;
     const float sc = coded ? precise::divide(m, 127.0f) : 0.0f;
     const int4 i0 = int4(clamp(rint(v0 * inv), -127.0f, 127.0f));
@@ -1436,7 +1439,9 @@ kernel void prefill_hc_up_mix_sg2_i8_8(device const uchar *p0 [[buffer(0)]], dev
     int cs = i0.x + i0.y + i0.z + i0.w + i1.x + i1.y + i1.z + i1.w;
     cs += simd_shuffle_xor(cs, 1);
     cs += simd_shuffle_xor(cs, 8);
-    return {as_type<uint>(char4(i0)), as_type<uint>(char4(i1)), sc, sc * float(cs)};
+    const float qnan = as_type<float>(0x7fc00000u);
+    return {as_type<uint>(char4(i0)), as_type<uint>(char4(i1)),
+            fin ? sc : qnan, fin ? (sc * float(cs)) : qnan};
   };
   const QRow q0 = quantRow(has0R0, float4(mix0[0], mix0[1], mix0[2], mix0[3]), float4(mix0[8], mix0[9], mix0[10], mix0[11]));
   const QRow q1 = quantRow(has0R1, float4(mix0[4], mix0[5], mix0[6], mix0[7]), float4(mix0[12], mix0[13], mix0[14], mix0[15]));
