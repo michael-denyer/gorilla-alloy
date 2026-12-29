@@ -158,7 +158,7 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   };
 
   // Persistent across stages inside a chunk.
-  streams_ = f32(R * 8192, "pf-streams");
+  streams_ = bf(R * 8192, "pf-streams");
   xBf_ = bf(R * 2048, "pf-x-bf");
   branchBf_ = bf(R * 2048, "pf-branch-bf");
   w0_ = f32(R * 4, "pf-w0");

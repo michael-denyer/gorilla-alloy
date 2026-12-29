@@ -32,16 +32,16 @@ inline float p_tg_sum(float v, threadgroup float *scratch, uint tid) {
   return out;
 }
 
-// Embed tokens[0..rows-1] into all 4 fp32 hyper-connection streams.
+// Embed tokens[0..rows-1] into all 4 bf16 hyper-connection streams.
 // Grid: (2048, rows), group: (256, 1).
 kernel void prefill_hc_init(device const ushort *embd [[buffer(0)]], device const uint *tokens [[buffer(1)]],
-                            device float *streams [[buffer(2)]], constant uint &vocab [[buffer(3)]],
+                            device bfloat *streams [[buffer(2)]], constant uint &vocab [[buffer(3)]],
                             uint2 gid [[thread_position_in_grid]]) {
   const uint d = gid.x, row = gid.y;
   const uint tok = tokens[row];
   const ushort bits = tok < vocab ? embd[ulong(tok) * kPHidden + d] : ushort(0);
-  const float v = float(as_type<bfloat>(bits));
-  device float *dst = streams + ulong(row) * kPWidth + d;
+  const bfloat v = as_type<bfloat>(bits);
+  device bfloat *dst = streams + ulong(row) * kPWidth + d;
   dst[0] = v;
   dst[kPHidden] = v;
   dst[2u * kPHidden] = v;
@@ -50,21 +50,21 @@ kernel void prefill_hc_init(device const ushort *embd [[buffer(0)]], device cons
 
 // Combine branchBf[row] * wPrev[row][s] into streams (layer 0 only).
 // Grid: (2048, rows), group: (256, 1).
-kernel void prefill_hc_combine(device float *streams [[buffer(0)]], device const bfloat *branchBf [[buffer(1)]],
+kernel void prefill_hc_combine(device bfloat *streams [[buffer(0)]], device const bfloat *branchBf [[buffer(1)]],
                                device const float *wPrev [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
   const uint d = gid.x, row = gid.y;
   const float b = float(branchBf[ulong(row) * kPHidden + d]);
-  device float *st = streams + ulong(row) * kPWidth + d;
+  device bfloat *st = streams + ulong(row) * kPWidth + d;
   device const float *wp = wPrev + ulong(row) * kPStreams;
-  st[0] += b * wp[0];
-  st[kPHidden] += b * wp[1];
-  st[2u * kPHidden] += b * wp[2];
-  st[3u * kPHidden] += b * wp[3];
+  st[0] = bfloat(float(st[0]) + b * wp[0]);
+  st[kPHidden] = bfloat(float(st[kPHidden]) + b * wp[1]);
+  st[2u * kPHidden] = bfloat(float(st[2u * kPHidden]) + b * wp[2]);
+  st[3u * kPHidden] = bfloat(float(st[3u * kPHidden]) + b * wp[3]);
 }
 
 // Single-pass fused hc_combine + RMS norm writing nBf [rows][8192] directly (Q8_0 interleaved inject weights).
 // Grid: (rows), group: (1024).
-kernel void prefill_hc_norm_q8(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
+kernel void prefill_hc_norm_q8(device bfloat *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
                                device const uchar *inject [[buffer(2)]], device bfloat *nBf [[buffer(3)]],
                                device float *wNew [[buffer(4)]], device const bfloat *branchBf [[buffer(5)]],
                                device const float *wPrev [[buffer(6)]], constant PrefillHcArgs &a [[buffer(7)]],
@@ -79,11 +79,11 @@ kernel void prefill_hc_norm_q8(device float *streams [[buffer(0)]], device const
   const uint c0 = s * kPHidden + d0;
   const uint c1 = s * kPHidden + d1;
 
-  device float4 *st4 = (device float4 *)(streams + ulong(row) * kPWidth);
+  device bfloat4 *st4 = (device bfloat4 *)(streams + ulong(row) * kPWidth);
   device const float4 *nm4 = (device const float4 *)norm;
 
-  float4 x0 = st4[c0 >> 2];
-  float4 x1 = st4[c1 >> 2];
+  float4 x0 = float4(st4[c0 >> 2]);
+  float4 x1 = float4(st4[c1 >> 2]);
   const float4 nm0 = nm4[c0 >> 2];
   const float4 nm1 = nm4[c1 >> 2];
   if (a.combine) {
@@ -108,8 +108,8 @@ kernel void prefill_hc_norm_q8(device float *streams [[buffer(0)]], device const
     p3 = dot(xn0, float4(as_type<char4>(u0.w)) * sc0.w) + dot(xn1, float4(as_type<char4>(u1.w)) * sc1.w);
   }
   if (a.combine) {
-    st4[c0 >> 2] = x0;
-    st4[c1 >> 2] = x1;
+    st4[c0 >> 2] = bfloat4(x0);
+    st4[c1 >> 2] = bfloat4(x1);
   }
   const float ss = simd_sum(dot(x0, x0) + dot(x1, x1));
   if (a.inject) p0 = simd_sum(p0), p1 = simd_sum(p1), p2 = simd_sum(p2), p3 = simd_sum(p3);
@@ -142,7 +142,7 @@ kernel void prefill_hc_norm_q8(device float *streams [[buffer(0)]], device const
 
 // Fallback F32 inject variant (if any layer's down_inject is not Q8_0).
 // Grid: (rows), group: (1024).
-kernel void prefill_hc_norm_f32(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
+kernel void prefill_hc_norm_f32(device bfloat *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
                                 device const float *inject [[buffer(2)]], device bfloat *nBf [[buffer(3)]],
                                 device float *wNew [[buffer(4)]], device const bfloat *branchBf [[buffer(5)]],
                                 device const float *wPrev [[buffer(6)]], constant PrefillHcArgs &a [[buffer(7)]],
@@ -157,11 +157,11 @@ kernel void prefill_hc_norm_f32(device float *streams [[buffer(0)]], device cons
   const uint c0 = s * kPHidden + d0;
   const uint c1 = s * kPHidden + d1;
 
-  device float4 *st4 = (device float4 *)(streams + ulong(row) * kPWidth);
+  device bfloat4 *st4 = (device bfloat4 *)(streams + ulong(row) * kPWidth);
   device const float4 *nm4 = (device const float4 *)norm;
 
-  float4 x0 = st4[c0 >> 2];
-  float4 x1 = st4[c1 >> 2];
+  float4 x0 = float4(st4[c0 >> 2]);
+  float4 x1 = float4(st4[c1 >> 2]);
   const float4 nm0 = nm4[c0 >> 2];
   const float4 nm1 = nm4[c1 >> 2];
   if (a.combine) {
@@ -169,8 +169,8 @@ kernel void prefill_hc_norm_f32(device float *streams [[buffer(0)]], device cons
     const float wp = wPrev[row * kPStreams + s];
     x0 = x0 + float4(br4[d0 >> 2]) * wp;
     x1 = x1 + float4(br4[d1 >> 2]) * wp;
-    st4[c0 >> 2] = x0;
-    st4[c1 >> 2] = x1;
+    st4[c0 >> 2] = bfloat4(x0);
+    st4[c1 >> 2] = bfloat4(x1);
   }
   const float4 xn0 = x0 * nm0;
   const float4 xn1 = x1 * nm1;
@@ -256,13 +256,13 @@ kernel void prefill_ple_gather(device const uchar *table [[buffer(0)]], device c
 
 // PLE gate reading bfloat pleK [rows][8192], pleV [rows][2048].
 // Grid: (rows), group: (256).
-kernel void prefill_ple_gate(device const float *streams [[buffer(0)]], device const bfloat *k [[buffer(1)]],
+kernel void prefill_ple_gate(device const bfloat *streams [[buffer(0)]], device const bfloat *k [[buffer(1)]],
                              device const bfloat *val [[buffer(2)]], device const float *keyNorm [[buffer(3)]],
                              device const float *queryNorm [[buffer(4)]], device const float *convNorm [[buffer(5)]],
                              device float *cin [[buffer(6)]], device float *gated [[buffer(7)]],
                              uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float scratch[8];
-  device const float *st = streams + ulong(row) * kPWidth;
+  device const bfloat *st = streams + ulong(row) * kPWidth;
   device const bfloat *kr = k + ulong(row) * kPWidth;
   device const bfloat *vr = val + ulong(row) * kPHidden;
   float gate[kPStreams];
@@ -270,7 +270,7 @@ kernel void prefill_ple_gate(device const float *streams [[buffer(0)]], device c
     float kss = 0.f, xss = 0.f;
     for (uint i = 0; i < 8u; ++i) {
       const uint c = s * kPHidden + tid + 256u * i;
-      const float kf = float(kr[c]), xf = st[c];
+      const float kf = float(kr[c]), xf = float(st[c]);
       kss += kf * kf;
       xss += xf * xf;
     }
@@ -279,7 +279,7 @@ kernel void prefill_ple_gate(device const float *streams [[buffer(0)]], device c
     float dotv = 0.f;
     for (uint i = 0; i < 8u; ++i) {
       const uint c = s * kPHidden + tid + 256u * i;
-      dotv += (float(kr[c]) * ks * keyNorm[c]) * (st[c] * qs * queryNorm[c]);
+      dotv += (float(kr[c]) * ks * keyNorm[c]) * (float(st[c]) * qs * queryNorm[c]);
     }
     const float score = p_tg_sum(dotv, scratch, tid) / sqrt(float(kPHidden));
     gate[s] = p_sigm(sign(score) * sqrt(max(fabs(score), 1e-6f)));
@@ -303,7 +303,7 @@ kernel void prefill_ple_gate(device const float *streams [[buffer(0)]], device c
 
 // Dilated causal depthwise conv (4 taps, dilation 3) over the chunk, then update hist with last 9 rows.
 // Grid: (8192), group: (256) — sequential over chunk per channel keeps hist update race-free in 1 dispatch!
-kernel void prefill_ple_conv(device float *streams [[buffer(0)]], device const float *cin [[buffer(1)]],
+kernel void prefill_ple_conv(device bfloat *streams [[buffer(0)]], device const float *cin [[buffer(1)]],
                              device const float *gated [[buffer(2)]], device const float *taps [[buffer(3)]],
                              device float *hist [[buffer(4)]], constant uint &rows [[buffer(5)]],
                              uint c [[thread_position_in_grid]]) {
@@ -317,7 +317,8 @@ kernel void prefill_ple_conv(device float *streams [[buffer(0)]], device const f
     const float v2 = i2 >= 0 ? cin[ulong(i2) * kPWidth + c] : h[uint(9 + i2)];
     const float v3 = cin[ulong(r) * kPWidth + c];
     const float sum = ((v0 * w0) + (v1 * w1)) + ((v2 * w2) + (v3 * w3));
-    streams[ulong(r) * kPWidth + c] += gated[ulong(r) * kPWidth + c] + p_silu(sum);
+    const ulong off = ulong(r) * kPWidth + c;
+    streams[off] = bfloat(float(streams[off]) + gated[off] + p_silu(sum));
   }
   for (uint j = 0; j < 9u; ++j) {
     const int src = int(j) + int(rows) - 9;
@@ -327,15 +328,15 @@ kernel void prefill_ple_conv(device float *streams [[buffer(0)]], device const f
 
 // Copy final prompt row into Engine::s.{streams, branch, w1} so Engine::head(enc, 1) predicts the first token.
 // Grid: (2048), group: (256).
-kernel void prefill_copy_last_row(device const float *pStreams [[buffer(0)]], device const bfloat *pBranchBf [[buffer(1)]],
+kernel void prefill_copy_last_row(device const bfloat *pStreams [[buffer(0)]], device const bfloat *pBranchBf [[buffer(1)]],
                                   device const float *pW1 [[buffer(2)]], device float *eStreams [[buffer(3)]],
                                   device float *eBranch [[buffer(4)]], device float *eW1 [[buffer(5)]],
                                   constant uint &lastRow [[buffer(6)]], uint d [[thread_position_in_grid]]) {
-  device const float *srcS = pStreams + ulong(lastRow) * kPWidth + d;
-  eStreams[d] = srcS[0];
-  eStreams[kPHidden + d] = srcS[kPHidden];
-  eStreams[2u * kPHidden + d] = srcS[2u * kPHidden];
-  eStreams[3u * kPHidden + d] = srcS[3u * kPHidden];
+  device const bfloat *srcS = pStreams + ulong(lastRow) * kPWidth + d;
+  eStreams[d] = float(srcS[0]);
+  eStreams[kPHidden + d] = float(srcS[kPHidden]);
+  eStreams[2u * kPHidden + d] = float(srcS[2u * kPHidden]);
+  eStreams[3u * kPHidden + d] = float(srcS[3u * kPHidden]);
   eBranch[d] = float(pBranchBf[ulong(lastRow) * kPHidden + d]);
   if (d < 4u) eW1[d] = pW1[ulong(lastRow) * 4u + d];
 }
