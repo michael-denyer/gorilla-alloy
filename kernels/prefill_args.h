@@ -46,11 +46,18 @@ struct PrefillGdnArgs {
   u32 pad;
 };
 
+// Max blocks in one 4-row sparse attention union list: 4 * 512 + 1 = 2049, rounded up to 2080.
+#define kPrefillSparseListStride 2080u
+
 struct PrefillAttnArgs {
   u32 pos0;      // committed tokens before this chunk
   u32 rows;      // rows in this chunk
   u32 maxRows;   // for mixed dense/sparse chunks: causal stops at min(rows, maxRows)
   u32 sparse0;   // first local row >= kQsaThreshold (rows when all dense)
+  u32 firstGrp;  // first absolute 4-row sparse group: (pos0 + sparse0) >> 2
+  u32 nGrps;     // number of absolute 4-row sparse groups covering [pos0+sparse0, pos0+rows)
+  u32 maxComplete; // (pos0 + rows) / 4
+  u32 pad;
 };
 
 struct PrefillQsaArgs {

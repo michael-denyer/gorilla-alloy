@@ -66,6 +66,7 @@ private:
   BufView gdnW_, gdnU_, gdnM_, gdnG_, gdnGte_, gdnGend_;
   BufView Q_, K_, V_, qOut_, gOutBf_;
   BufView qsaQ_, qsaK_, qsaQBf_, qsaScores_, qsaSel_;
+  BufView qsaUnionLists_, qsaUnionCounts_;
   uint32_t qsaScoreStride_ = 0;
   BufView routerLogits_, ids_, routeW_, sharedGate_;
   BufView expSlots_, expSlotRows_, tileBuf_;

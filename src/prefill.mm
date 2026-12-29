@@ -209,14 +209,18 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   const uint64_t offQ = attnOff; attnOff += align256(R * 8192 * 2ull);
   const uint64_t offK = attnOff; attnOff += align256(R * 512 * 2ull);
   const uint64_t offV = attnOff; attnOff += align256(R * 512 * 2ull);
-  const uint64_t offQOut = attnOff; attnOff += align256(R * 4096 * 2ull);
+  const uint64_t offQOut = attnOff; attnOff += align256(2ull * (R + 6ull) * 8ull * 256ull * 2ull);
   const uint64_t offGOutBf = attnOff; attnOff += align256(R * 4096 * 2ull);
   uint64_t offQsaQ = 0, offQsaK = 0, offQsaQBf = 0, offQsaScores = 0;
+  uint64_t offQsaUnionLists = 0, offQsaUnionCounts = 0;
   if (hasQsaAlloc) {
     offQsaQ = attnOff; attnOff += align256(R * 512 * 4ull);
     offQsaK = attnOff; attnOff += align256(R * 128 * 4ull);
     offQsaQBf = attnOff; attnOff += align256(R * 512 * 2ull);
     offQsaScores = attnOff; attnOff += align256(R * uint64_t(qsaScoreStride_) * 4ull);
+    const uint64_t maxGrps = (R / 4ull) + 2ull;
+    offQsaUnionLists = attnOff; attnOff += align256(maxGrps * kPrefillSparseListStride * 4ull);
+    offQsaUnionCounts = attnOff; attnOff += align256(maxGrps * 4ull);
   }
 
   uint64_t moeOff = 0;
@@ -271,6 +275,8 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
     qsaK_ = slice(stageArena_, offQsaK);
     qsaQBf_ = slice(stageArena_, offQsaQBf);
     qsaScores_ = slice(stageArena_, offQsaScores);
+    qsaUnionLists_ = slice(stageArena_, offQsaUnionLists);
+    qsaUnionCounts_ = slice(stageArena_, offQsaUnionCounts);
   }
 
   routerLogits_ = slice(stageArena_, offRouterLogits);
@@ -408,7 +414,11 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
     }
   }
 
-  const PrefillAttnArgs aa{pos0, rows, denseRows, sparse0};
+  const uint32_t sparsePos0 = pos0 + sparse0;
+  const uint32_t firstGrp = needSparse ? (sparsePos0 >> 2) : 0u;
+  const uint32_t lastGrp = needSparse ? ((endPos - 1u) >> 2) : 0u;
+  const uint32_t nGrps = needSparse ? (lastGrp - firstGrp + 1u) : 0u;
+  const PrefillAttnArgs aa{pos0, rows, denseRows, sparse0, firstGrp, nGrps, endPos / kQsaBlock, 0u};
   enc.dispatch("prefill_attn_prepare",
                {Q_, K_, V_, w.qNorm, w.kNorm, eng_.invFreq, qOut_, st.kCodes, st.kScales, st.vCodes, st.vScales},
                sz(rows, 18), sz(32), &aa, sizeof aa);
@@ -418,9 +428,12 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
                  sz(ceilDiv(denseRows, 2u), 2, 2), sz(32), &aa, sizeof aa);
   }
   if (needSparse) {
+    enc.dispatch("prefill_attn_sparse_list",
+                 {qsaSel_, qsaUnionLists_, qsaUnionCounts_},
+                 sz(nGrps), sz(256), &aa, sizeof aa);
     enc.dispatch("prefill_attn_sparse",
-                 {qOut_, Q_, st.kCodes, st.kScales, st.vCodes, st.vScales, qsaSel_, gOutBf_},
-                 sz(rows - sparse0, 2), sz(32), &aa, sizeof aa);
+                 {qOut_, Q_, st.kCodes, st.kScales, st.vCodes, st.vScales, qsaUnionLists_, qsaUnionCounts_, gOutBf_},
+                 sz(nGrps, 2), sz(256), &aa, sizeof aa);
   }
   dispatchDense(enc, fromDense(w.o), gOutBf_, branchBf_, rows, 4096u, 2048u);
 }
