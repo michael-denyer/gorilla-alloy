@@ -72,7 +72,7 @@ private:
   BufView expSlots_, expSlotRows_, tileBuf_;
   BufView expActBf_, expOutBf_, sharedActBf_, sharedOutBf_;
   BufView pleIdx_, pleRows_, pleK_, pleV_, pleCin_, pleGated_;
-  BufView i8Act_, i8Codes_, i8Scales_, i8Terms_, i8Units_;
+  BufView i8Act_, i8Codes_, i8Scales_, i8Terms_;
   BufView captures_;
   BufView kdHeadBuf_; // lazily allocated on first extract() call
   BufView stageArena_; // aliased scratch shared by mutually-exclusive hc/ple/gdn/attn+qsa/moe stages

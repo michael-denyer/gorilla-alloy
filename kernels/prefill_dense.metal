@@ -1270,12 +1270,16 @@ kernel void prefill_hc_down_low_i8_8(device const uchar *p0 [[buffer(0)]], devic
   st4(xRow + 24u, 16u, float4(sum1[12], sum1[13], sum1[14], sum1[15]));
 }
 
-// HC up+mix reading int8 nCodes/nScales directly (halves norm read traffic vs nBf!).
+// HC up+mix reading int8 nCodes/nScales directly AND fusing tiled INT8 quantization of xBf (bfloat4 terms)!
+// Eliminates prefill_i8_quantize_tiles on xBf (480 calls at 22.6K!).
 // Grid: (2048/32, ceil(rows/32)), Group: (32).
 kernel void prefill_hc_up_mix_sg2_i8_8(device const uchar *p0 [[buffer(0)]], device const uchar *p1 [[buffer(1)]],
                                        device const uchar *meta [[buffer(2)]], device const bfloat *lowBf [[buffer(3)]],
                                        device const char *nCodes [[buffer(4)]], device const float *nScales [[buffer(5)]],
-                                       device bfloat *xBf [[buffer(6)]], constant PrefillDenseArgs &a [[buffer(7)]],
+                                       device bfloat *xBf [[buffer(6)]],
+                                       device uint4 *i8Codes [[buffer(7)]], device float4 *i8Scales [[buffer(8)]],
+                                       device bfloat4 *i8Terms [[buffer(9)]],
+                                       constant PrefillDenseArgs &a [[buffer(10)]],
                                        uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   (void)p1;
   const uint mBase = tg.y * 32u;
@@ -1392,4 +1396,36 @@ kernel void prefill_hc_up_mix_sg2_i8_8(device const uchar *p0 [[buffer(0)]], dev
   };
   storeMix(mBase, has0R0, has0R1, mix0);
   if (hasM1) storeMix(mBase + 16u, has1R0, has1R1, mix1);
+
+  // Fuse tiled INT8 quantization directly from mix0/mix1 (zero extra read of xBf, exact lane-quad layout!).
+  struct QRow { uint q0, q1; float sc, tm; };
+  const auto quantRow = [&](bool ok, float4 v0, float4 v1) -> QRow {
+    v0 = ok ? (v0 * 0.25f) : float4(0.f);
+    v1 = ok ? (v1 * 0.25f) : float4(0.f);
+    const float4 a0 = fabs(v0), a1 = fabs(v1);
+    float m = max(max(max(a0.x, a0.y), max(a0.z, a0.w)), max(max(a1.x, a1.y), max(a1.z, a1.w)));
+    m = max(m, simd_shuffle_xor(m, 1));
+    m = max(m, simd_shuffle_xor(m, 8));
+    const bool coded = m > 0x1p-100f;
+    const float inv = coded ? precise::divide(127.0f, m) : 0.0f;
+    const float sc = coded ? precise::divide(m, 127.0f) : 0.0f;
+    const int4 i0 = int4(clamp(rint(v0 * inv), -127.0f, 127.0f));
+    const int4 i1 = int4(clamp(rint(v1 * inv), -127.0f, 127.0f));
+    int cs = i0.x + i0.y + i0.z + i0.w + i1.x + i1.y + i1.z + i1.w;
+    cs += simd_shuffle_xor(cs, 1);
+    cs += simd_shuffle_xor(cs, 8);
+    return {as_type<uint>(char4(i0)), as_type<uint>(char4(i1)), sc, sc * float(cs)};
+  };
+  const QRow q0 = quantRow(has0R0, float4(mix0[0], mix0[1], mix0[2], mix0[3]), float4(mix0[8], mix0[9], mix0[10], mix0[11]));
+  const QRow q1 = quantRow(has0R1, float4(mix0[4], mix0[5], mix0[6], mix0[7]), float4(mix0[12], mix0[13], mix0[14], mix0[15]));
+  const QRow q2 = quantRow(has1R0, float4(mix1[0], mix1[1], mix1[2], mix1[3]), float4(mix1[8], mix1[9], mix1[10], mix1[11]));
+  const QRow q3 = quantRow(has1R1, float4(mix1[4], mix1[5], mix1[6], mix1[7]), float4(mix1[12], mix1[13], mix1[14], mix1[15]));
+  const ulong sAt = (ulong(tg.y) * 64u + tg.x) * 8u + xy.y;
+  const ulong cBase = sAt * 8u + ulong(c) * 2u;
+  i8Codes[cBase] = uint4(q0.q0, q1.q0, q2.q0, q3.q0);
+  i8Codes[cBase + 1u] = uint4(q0.q1, q1.q1, q2.q1, q3.q1);
+  if ((lane & 9u) == 0u) {
+    i8Scales[sAt] = float4(q0.sc, q1.sc, q2.sc, q3.sc);
+    i8Terms[sAt] = bfloat4(bfloat(q0.tm), bfloat(q1.tm), bfloat(q2.tm), bfloat(q3.tm));
+  }
 }

@@ -62,14 +62,14 @@ bool useSg2(uint32_t rows) {
 bool isStagedI8Type(uint32_t t) { return t == GGML_Q5_K || t == GGML_IQ4_XS || t == GGML_Q8_0; }
 
 struct I8ActViews {
-  BufView codes, scales, terms, units;
+  BufView codes, scales, terms;
 };
 
 void dispatchI8Quant(Encoder &enc, BufView xBf, const I8ActViews &act, uint32_t rows, uint32_t K, uint32_t xStride) {
   const uint32_t storageRows = ceilDiv(rows, 32u) * 32u;
   const PrefillI8QuantArgs qa{K, rows, xStride, storageRows};
   enc.dispatch("prefill_i8_quantize_tiles",
-               {xBf, act.codes, act.scales, act.terms, act.units},
+               {xBf, act.codes, act.scales, act.terms},
                sz(ceilDiv(K / 32u, 32u), ceilDiv(rows, 32u)), sz(256), &qa, sizeof qa);
 }
 
@@ -78,16 +78,17 @@ void dispatchI8Dense(Encoder &enc, const PlaneViews &w, const I8ActViews &act, B
   const uint32_t storageRows = ceilDiv(rows, 32u) * 32u;
   const PrefillI8DenseArgs da{w.K, w.N, rows, storageRows, yStride, 0};
   const std::string k = "prefill_dense_i8_" + std::to_string(w.type);
-  enc.dispatch(k, {act.codes, act.scales, act.terms, act.units, w.p0, w.p1, w.meta, yBf},
+  enc.dispatch(k, {act.codes, act.scales, act.terms, w.p0, w.p1, w.meta, yBf},
                sz(w.N / 32u, ceilDiv(rows, 128u)), sz(128), &da, sizeof da);
 }
 
 void dispatchDense(Encoder &enc, const PlaneViews &w, BufView xBf, BufView yBf, uint32_t rows,
-                   uint32_t xStride, uint32_t yStride, bool hcLow = false, const I8ActViews *act = nullptr) {
+                   uint32_t xStride, uint32_t yStride, bool hcLow = false, const I8ActViews *act = nullptr,
+                   bool preQuantized = false) {
   if (!w || !hasDenseType(w.type) || (w.K % 256u) != 0 || (w.N % 64u) != 0)
     throw std::runtime_error("prefill: unsupported dense weight format " + std::to_string(w.type));
   if (!hcLow && act && rows > 256u && isStagedI8Type(w.type) && w.K <= 4096u) {
-    dispatchI8Quant(enc, xBf, *act, rows, w.K, xStride);
+    if (!preQuantized) dispatchI8Quant(enc, xBf, *act, rows, w.K, xStride);
     dispatchI8Dense(enc, w, *act, yBf, rows, yStride);
     return;
   }
@@ -108,10 +109,11 @@ void dispatchDense(Encoder &enc, const PlaneViews &w, BufView xBf, BufView yBf, 
 
 void dispatchPair(Encoder &enc, const PlaneViews &w0, BufView y0, uint32_t y0Stride,
                   const PlaneViews &w1, BufView y1, uint32_t y1Stride,
-                  BufView xBf, uint32_t rows, uint32_t xStride, const I8ActViews *act = nullptr) {
+                  BufView xBf, uint32_t rows, uint32_t xStride, const I8ActViews *act = nullptr,
+                  bool preQuantized = false) {
   if (act && rows > 256u && w0.K == w1.K && w0.K <= 4096u &&
       (isStagedI8Type(w0.type) || isStagedI8Type(w1.type))) {
-    dispatchI8Quant(enc, xBf, *act, rows, w0.K, xStride);
+    if (!preQuantized) dispatchI8Quant(enc, xBf, *act, rows, w0.K, xStride);
     if (isStagedI8Type(w0.type)) dispatchI8Dense(enc, w0, *act, y0, rows, y0Stride);
     else dispatchDense(enc, w0, xBf, y0, rows, xStride, y0Stride);
     if (isStagedI8Type(w1.type)) dispatchI8Dense(enc, w1, *act, y1, rows, y1Stride);
@@ -145,10 +147,11 @@ void dispatchPair(Encoder &enc, const PlaneViews &w0, BufView y0, uint32_t y0Str
 void dispatchTriple(Encoder &enc, const PlaneViews &w0, BufView y0, uint32_t y0Stride,
                     const PlaneViews &w1, BufView y1, uint32_t y1Stride,
                     const PlaneViews &w2, BufView y2, uint32_t y2Stride,
-                    BufView xBf, uint32_t rows, uint32_t xStride, const I8ActViews *act = nullptr) {
+                    BufView xBf, uint32_t rows, uint32_t xStride, const I8ActViews *act = nullptr,
+                    bool preQuantized = false) {
   if (act && rows > 256u && w0.K == w1.K && w0.K == w2.K && w0.K <= 4096u &&
       (isStagedI8Type(w0.type) || isStagedI8Type(w1.type) || isStagedI8Type(w2.type))) {
-    dispatchI8Quant(enc, xBf, *act, rows, w0.K, xStride);
+    if (!preQuantized) dispatchI8Quant(enc, xBf, *act, rows, w0.K, xStride);
     if (isStagedI8Type(w0.type)) dispatchI8Dense(enc, w0, *act, y0, rows, y0Stride);
     else dispatchDense(enc, w0, xBf, y0, rows, xStride, y0Stride);
     if (isStagedI8Type(w1.type)) dispatchI8Dense(enc, w1, *act, y1, rows, y1Stride);
@@ -216,18 +219,16 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   hcDone_ = g.alloc(256ull, "pf-hc-done");
   std::memset(hcDone_.host, 0, 256ull);
 
-  // Staged INT8 activation buffer (sized for R rows x K=4096 max; ~9.6 MiB).
+  // Staged INT8 activation buffer (sized for R rows x K=4096 max; ~9.5 MiB, bfloat4 terms, no units!).
   const uint64_t kI8MaxK = 4096ull;
   const uint64_t offI8Codes = 0ull;
   const uint64_t offI8Scales = align256(R * kI8MaxK);
   const uint64_t offI8Terms = offI8Scales + align256(R * (kI8MaxK / 32ull) * 4ull);
-  const uint64_t offI8Units = offI8Terms + align256(R * (kI8MaxK / 32ull) * 2ull);
-  const uint64_t i8Bytes = offI8Units + align256(R * (kI8MaxK / 512ull) * 4ull);
+  const uint64_t i8Bytes = offI8Terms + align256(R * (kI8MaxK / 32ull) * 2ull);
   i8Act_ = g.allocScratch(i8Bytes, "pf-i8-act");
   i8Codes_ = slice(i8Act_, offI8Codes);
   i8Scales_ = slice(i8Act_, offI8Scales);
   i8Terms_ = slice(i8Act_, offI8Terms);
-  i8Units_ = slice(i8Act_, offI8Units);
 
   const bool hasQsaAlloc = eng_.maxContext() > kQsaThreshold && eng_.maxQsaBlocks() > 0 && eng_.layers[3].qsaKProj.t;
   if (hasQsaAlloc) {
@@ -411,7 +412,8 @@ void Prefill::hcDownUp(Encoder &enc, const HyperWeights &h, uint32_t rows) {
     enc.dispatch(uk, {up.p0, up.p1, up.meta, lowBf_, nBf_, xBf_},
                  sz(2048u / 32u, ceilDiv(rows, 16u)), sz(32), &ua, sizeof ua);
   } else if (hcI8) {
-    enc.dispatch("prefill_hc_up_mix_sg2_i8_8", {up.p0, up.p1, up.meta, lowBf_, nCodes_, nScales_, xBf_},
+    enc.dispatch("prefill_hc_up_mix_sg2_i8_8",
+                 {up.p0, up.p1, up.meta, lowBf_, nCodes_, nScales_, xBf_, i8Codes_, i8Scales_, i8Terms_},
                  sz(2048u / 32u, ceilDiv(rows, 32u)), sz(32), &ua, sizeof ua);
   } else {
     const std::string uk = "prefill_hc_up_mix_sg2_" + std::to_string(up.type);
@@ -423,8 +425,9 @@ void Prefill::hcDownUp(Encoder &enc, const HyperWeights &h, uint32_t rows) {
 void Prefill::gdn(Encoder &enc, uint32_t L, uint32_t rows, uint32_t convInHalf) {
   const LayerWeights &w = eng_.layers[L];
   const LayerState &st = eng_.state[L];
-  const I8ActViews act{i8Codes_, i8Scales_, i8Terms_, i8Units_};
-  dispatchPair(enc, fromDense(w.qkvGate), P_, 12288u, fromDense(w.betaAlpha), BA_, 64u, xBf_, rows, 2048u, &act);
+  const I8ActViews act{i8Codes_, i8Scales_, i8Terms_};
+  const bool xPreQ = useHcI8(w.mixerHyper, rows);
+  dispatchPair(enc, fromDense(w.qkvGate), P_, 12288u, fromDense(w.betaAlpha), BA_, 64u, xBf_, rows, 2048u, &act, xPreQ);
 
   constexpr uint64_t kConvHalfBytes = 3ull * 8192 * 2;
   const BufView convIn{st.conv.buffer, st.conv.offset + uint64_t(convInHalf) * kConvHalfBytes, nullptr};
@@ -438,16 +441,24 @@ void Prefill::gdn(Encoder &enc, uint32_t L, uint32_t rows, uint32_t convInHalf) 
   enc.dispatch("prefill_gdn_scan_blocks",
                {st.S, gdnKq_, vGdn_, gdnSol_, oGdn_},
                sz(256), sz(32), &ga, sizeof ga);
-  enc.dispatch("prefill_gdn_norm_gate", {oGdn_, P_, w.ssmNorm, hOutBf_}, sz(rows, 32), sz(32));
-  dispatchDense(enc, fromDense(w.ssmOut), hOutBf_, branchBf_, rows, 4096u, 2048u, false, &act);
+  const PlaneViews ssmOutW = fromDense(w.ssmOut);
+  if (rows > 256u && isStagedI8Type(ssmOutW.type) && ssmOutW.K <= 4096u) {
+    enc.dispatch("prefill_gdn_norm_gate_i8", {oGdn_, P_, w.ssmNorm, i8Codes_, i8Scales_, i8Terms_},
+                 sz(ceilDiv(rows, 32u), 32), sz(256), &rows, sizeof rows);
+    dispatchDense(enc, ssmOutW, hOutBf_, branchBf_, rows, 4096u, 2048u, false, &act, true);
+  } else {
+    enc.dispatch("prefill_gdn_norm_gate", {oGdn_, P_, w.ssmNorm, hOutBf_}, sz(rows, 32), sz(32));
+    dispatchDense(enc, ssmOutW, hOutBf_, branchBf_, rows, 4096u, 2048u, false, &act);
+  }
 }
 
 void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, uint32_t qsaPendHalf) {
   const LayerWeights &w = eng_.layers[L];
   const LayerState &st = eng_.state[L];
-  const I8ActViews act{i8Codes_, i8Scales_, i8Terms_, i8Units_};
+  const I8ActViews act{i8Codes_, i8Scales_, i8Terms_};
+  const bool xPreQ = useHcI8(w.mixerHyper, rows);
   dispatchTriple(enc, fromDense(w.q), Q_, 8192u, fromDense(w.k), K_, 512u, fromDense(w.v), V_, 512u,
-                 xBf_, rows, 2048u, &act);
+                 xBf_, rows, 2048u, &act, xPreQ);
 
   const bool hasQsa = st.qsaIndex.buffer && w.qsaKProj.t && qsaK_.buffer;
   const uint32_t endPos = pos0 + rows; // exclusive
@@ -603,7 +614,7 @@ void Prefill::ple(Encoder &enc, uint32_t pos0, uint32_t rows) {
   pa.rows = rows;
   enc.dispatchThreads("prefill_ple_hash", {allTokens_, pleIdx_}, sz(16, rows), sz(16, 1), &pa, sizeof pa);
   enc.dispatchThreads("prefill_ple_gather", {eng_.pleTable.view, pleIdx_, pleRows_}, sz(64, rows), sz(64, 1));
-  const I8ActViews act{i8Codes_, i8Scales_, i8Terms_, i8Units_};
+  const I8ActViews act{i8Codes_, i8Scales_, i8Terms_};
   dispatchPair(enc, fromDense(w.pleKey), pleK_, 8192u, fromDense(w.pleValue), pleV_, 2048u, pleRows_, rows, 2048u, &act);
   enc.dispatch("prefill_ple_gate",
                {streams_, pleK_, pleV_, w.pleKeyNorm, w.pleQueryNorm, w.pleConvNorm, pleCin_, pleGated_},

@@ -138,14 +138,15 @@ __attribute__((always_inline)) inline void stage_superblock(
 }
 
 __attribute__((always_inline)) inline void stage_mins(
-    device const uint4 *headers, device const half4 *terms, device const float4 *units,
+    device const uint4 *headers, device const bfloat4 *terms,
     uint superblocks, uint x, uint unit, thread float (&sums)[kRowFrags][kElements]) {
   constexpr auto desc = matmul2d_descriptor(kTileRows, kFragN, kStageTerms, false, true, false);
   matmul2d<desc, execution_simdgroup> op;
-  auto a = op.template get_left_input_cooperative_tensor<half, half, float>();
-  auto b = op.template get_right_input_cooperative_tensor<half, half, float>();
+  auto a = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
+  auto b = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto prod = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
-  half4 term[4] = {}, mins[4] = {};
+  bfloat4 term[4] = {};
+  half4 mins[4] = {};
   const uint sb = 2u * unit + (x >> 1);
   if (sb < superblocks) {
 #pragma unroll
@@ -163,18 +164,17 @@ __attribute__((always_inline)) inline void stage_mins(
     }
   }
   op.run(a, b, prod);
-  const float4 sc = -units[unit * 8u];
 #pragma unroll
   for (int f = 0; f < kRowFrags; ++f) {
 #pragma unroll
     for (int e = 0; e < kElements; ++e)
-      sums[f][e] = fma(sc[2 * f + ((e >> 2) & 1)], prod[kElements * f + e], sums[f][e]);
+      sums[f][e] -= prod[kElements * f + e];
   }
 }
 
 template <uint TYPE>
 inline void run_staged_i8(device const uint4 *codes, device const float4 *scales,
-                          device const half4 *terms, device const float4 *units,
+                          device const bfloat4 *terms,
                           device const uchar *p0, device const uchar *p1, device const uchar *meta,
                           device bfloat *Y, constant PrefillI8DenseArgs &a,
                           uint2 tg, uint sg, ushort lane, threadgroup WeightStage *stages) {
@@ -207,7 +207,6 @@ inline void run_staged_i8(device const uint4 *codes, device const float4 *scales
   const uint row0 = tile * kTileRows;
   const uint steps = a.K >> 8;
   const uint groups = steps * kStageGroups;
-  const uint nUnits = (a.K + 511u) >> 9;
   const bool live = row0 < a.rows;
 
   const uint ptile = col0 >> 6;
@@ -222,7 +221,6 @@ inline void run_staged_i8(device const uint4 *codes, device const float4 *scales
   codes += ((ulong(tile) * groups) * 8u + y) * 8u + x * 2u;
   scales += (ulong(tile) * groups) * 8u + y;
   terms += (ulong(tile) * groups) * 8u + y;
-  units += (ulong(tile) * nUnits) * 8u + y;
 
   const auto lookUp = [&](uint step) __attribute__((always_inline)) {
     stage_superblock<TYPE>(reinterpret_cast<threadgroup uint2 *>(stages[step & 1u].codes),
@@ -283,7 +281,7 @@ inline void run_staged_i8(device const uint4 *codes, device const float4 *scales
     }
     if constexpr (TYPE == GGML_Q5_K) {
       if ((step & 1u) == 1u || step + 1u == steps)
-        stage_mins(headers, terms, units, steps, x, step >> 1, sums);
+        stage_mins(headers, terms, steps, x, step >> 1, sums);
     }
   }
   if (!live) return;
@@ -301,14 +299,13 @@ inline void run_staged_i8(device const uint4 *codes, device const float4 *scales
 
 } // namespace pi8
 
-// Tiled activation quantizer (32-input groups, exact matmul2d lane-quad layout).
+// Tiled activation quantizer (32-input groups, exact matmul2d lane-quad layout, bfloat4 terms).
 // Grid: (ceil(K/32, 32), ceil(rows, 32)), Group: (256 = 8 SGs).
 kernel void prefill_i8_quantize_tiles(device const bfloat4 *input [[buffer(0)]],
                                       device uint4 *codes [[buffer(1)]],
                                       device float4 *scales [[buffer(2)]],
-                                      device half4 *terms [[buffer(3)]],
-                                      device float4 *units [[buffer(4)]],
-                                      constant PrefillI8QuantArgs &a [[buffer(5)]],
+                                      device bfloat4 *terms [[buffer(3)]],
+                                      constant PrefillI8QuantArgs &a [[buffer(4)]],
                                       uint2 tid [[threadgroup_position_in_grid]],
                                       ushort lane [[thread_index_in_simdgroup]],
                                       ushort y [[simdgroup_index_in_threadgroup]]) {
@@ -351,12 +348,7 @@ kernel void prefill_i8_quantize_tiles(device const bfloat4 *input [[buffer(0)]],
     sum[r] = blk.scale * float(csum);
     finite[r] = (largest < 0x7f80u);
   }
-  float4 unit = sc;
-#pragma unroll
-  for (ushort step = 1u; step < pi8::kStageTerms; step *= 2u)
-    unit = max(unit, simd_shuffle_xor(unit, step));
   if (!live) return;
-  unit = max(unit, 0x1p-120f);
 
   const ulong cBase = ((ulong(tid.y) * groups + group) * 8u + y) * 8u;
 #pragma unroll
@@ -364,57 +356,50 @@ kernel void prefill_i8_quantize_tiles(device const bfloat4 *input [[buffer(0)]],
     codes[cBase + (w & 3u) * 2u + (w >> 2)] = words[w];
   const ulong sAt = (ulong(tid.y) * groups + group) * 8u + y;
   scales[sAt] = pi8::finite_or_nan(sc, finite);
-  terms[sAt] = half4(pi8::finite_or_nan(sum, finite) / unit);
-  if ((group & (pi8::kStageTerms - 1u)) == 0u) {
-    const uint nUnits = (a.K + 511u) >> 9;
-    units[(ulong(tid.y) * nUnits + (group >> 4)) * 8u + y] = select(float4(0.0f), unit, rowsOk);
-  }
+  terms[sAt] = bfloat4(pi8::finite_or_nan(sum, finite));
 }
 
 kernel void prefill_dense_i8_13(device const uint4 *codes [[buffer(0)]],
                                 device const float4 *scales [[buffer(1)]],
-                                device const half4 *terms [[buffer(2)]],
-                                device const float4 *units [[buffer(3)]],
-                                device const uchar *p0 [[buffer(4)]],
-                                device const uchar *p1 [[buffer(5)]],
-                                device const uchar *meta [[buffer(6)]],
-                                device bfloat *Y [[buffer(7)]],
-                                constant PrefillI8DenseArgs &a [[buffer(8)]],
+                                device const bfloat4 *terms [[buffer(2)]],
+                                device const uchar *p0 [[buffer(3)]],
+                                device const uchar *p1 [[buffer(4)]],
+                                device const uchar *meta [[buffer(5)]],
+                                device bfloat *Y [[buffer(6)]],
+                                constant PrefillI8DenseArgs &a [[buffer(7)]],
                                 uint2 tg [[threadgroup_position_in_grid]],
                                 uint sg [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
   threadgroup pi8::WeightStage stages[2];
-  pi8::run_staged_i8<GGML_Q5_K>(codes, scales, terms, units, p0, p1, meta, Y, a, tg, sg, ushort(lane), stages);
+  pi8::run_staged_i8<GGML_Q5_K>(codes, scales, terms, p0, p1, meta, Y, a, tg, sg, ushort(lane), stages);
 }
 
 kernel void prefill_dense_i8_23(device const uint4 *codes [[buffer(0)]],
                                 device const float4 *scales [[buffer(1)]],
-                                device const half4 *terms [[buffer(2)]],
-                                device const float4 *units [[buffer(3)]],
-                                device const uchar *p0 [[buffer(4)]],
-                                device const uchar *p1 [[buffer(5)]],
-                                device const uchar *meta [[buffer(6)]],
-                                device bfloat *Y [[buffer(7)]],
-                                constant PrefillI8DenseArgs &a [[buffer(8)]],
+                                device const bfloat4 *terms [[buffer(2)]],
+                                device const uchar *p0 [[buffer(3)]],
+                                device const uchar *p1 [[buffer(4)]],
+                                device const uchar *meta [[buffer(5)]],
+                                device bfloat *Y [[buffer(6)]],
+                                constant PrefillI8DenseArgs &a [[buffer(7)]],
                                 uint2 tg [[threadgroup_position_in_grid]],
                                 uint sg [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
   threadgroup pi8::WeightStage stages[2];
-  pi8::run_staged_i8<GGML_IQ4_XS>(codes, scales, terms, units, p0, p1, meta, Y, a, tg, sg, ushort(lane), stages);
+  pi8::run_staged_i8<GGML_IQ4_XS>(codes, scales, terms, p0, p1, meta, Y, a, tg, sg, ushort(lane), stages);
 }
 
 kernel void prefill_dense_i8_8(device const uint4 *codes [[buffer(0)]],
                                device const float4 *scales [[buffer(1)]],
-                               device const half4 *terms [[buffer(2)]],
-                               device const float4 *units [[buffer(3)]],
-                               device const uchar *p0 [[buffer(4)]],
-                               device const uchar *p1 [[buffer(5)]],
-                               device const uchar *meta [[buffer(6)]],
-                               device bfloat *Y [[buffer(7)]],
-                               constant PrefillI8DenseArgs &a [[buffer(8)]],
+                               device const bfloat4 *terms [[buffer(2)]],
+                               device const uchar *p0 [[buffer(3)]],
+                               device const uchar *p1 [[buffer(4)]],
+                               device const uchar *meta [[buffer(5)]],
+                               device bfloat *Y [[buffer(6)]],
+                               constant PrefillI8DenseArgs &a [[buffer(7)]],
                                uint2 tg [[threadgroup_position_in_grid]],
                                uint sg [[simdgroup_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]]) {
   threadgroup pi8::WeightStage stages[2];
-  pi8::run_staged_i8<GGML_Q8_0>(codes, scales, terms, units, p0, p1, meta, Y, a, tg, sg, ushort(lane), stages);
+  pi8::run_staged_i8<GGML_Q8_0>(codes, scales, terms, p0, p1, meta, Y, a, tg, sg, ushort(lane), stages);
 }

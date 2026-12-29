@@ -619,3 +619,65 @@ kernel void prefill_gdn_norm_gate(device const bfloat *oIn [[buffer(0)]], device
               bfloat(n2 / (1.f + fast::exp2(-kGdnLog2e * z.z))),
               bfloat(n3 / (1.f + fast::exp2(-kGdnLog2e * z.w))));
 }
+
+// 4b. Gated RMSNorm fused directly into tiled INT8 codes/scales/bfloat4-terms (skips writing dead hOutBf!).
+// Eliminates 360 prefill_i8_quantize_tiles calls AND 5.28 GB of hOutBf traffic at 22.6K!
+// Grid: (ceil(rows/32), 32 heads), Group: (256 = 8 SGs).
+kernel void prefill_gdn_norm_gate_i8(device const bfloat *oIn [[buffer(0)]], device const bfloat *P [[buffer(1)]],
+                                     device const float *ssmNorm [[buffer(2)]],
+                                     device uint4 *i8Codes [[buffer(3)]], device float4 *i8Scales [[buffer(4)]],
+                                     device bfloat4 *i8Terms [[buffer(5)]], constant uint &rows [[buffer(6)]],
+                                     uint2 tg [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+  const uint tv = tg.y;
+  const uint y = sg;
+  const uint row0 = tg.x * 32u + y;
+  if (row0 >= rows) return;
+  const float4 nw = reinterpret_cast<device const float4 *>(ssmNorm)[lane];
+  const uint subGrp = lane >> 3;        // 0..3 within head's 128 dims
+  const uint group = tv * 4u + subGrp;  // 0..127 across K=4096
+  const uint subLane = lane & 7u;       // 0..7 -> k = subGrp*32 + subLane*4
+  const uint x = subLane & 3u;          // 0..3
+  const uint t = subLane >> 2;          // 0..1
+  uint4 words = uint4(0u);
+  float4 sc4 = float4(0.f), tm4 = float4(0.f);
+#pragma unroll
+  for (uint r = 0u; r < 4u; ++r) {
+    const uint row = row0 + r * 8u;
+    float4 o = float4(0.f);
+    if (row < rows) {
+      const float4 v = float4(reinterpret_cast<device const bfloat4 *>(oIn + ulong(row) * 4096u + tv * kGdnD)[lane]);
+      const float inv = rsqrt(simd_sum(dot(v, v)) / 128.f + kGdnEps);
+      const float4 z = float4(reinterpret_cast<device const bfloat4 *>(P + ulong(row) * 12288u + 8192u + tv * kGdnD)[lane]);
+      const float4 n = float4(bfloat4(bfloat((v.x * inv) * nw.x), bfloat((v.y * inv) * nw.y),
+                                      bfloat((v.z * inv) * nw.z), bfloat((v.w * inv) * nw.w)));
+      o = float4(bfloat4(bfloat(n.x / (1.f + fast::exp2(-kGdnLog2e * z.x))),
+                         bfloat(n.y / (1.f + fast::exp2(-kGdnLog2e * z.y))),
+                         bfloat(n.z / (1.f + fast::exp2(-kGdnLog2e * z.z))),
+                         bfloat(n.w / (1.f + fast::exp2(-kGdnLog2e * z.w)))));
+    }
+    const float4 ax = fabs(o);
+    float m = max(max(ax.x, ax.y), max(ax.z, ax.w));
+    m = max(m, simd_shuffle_xor(m, 1));
+    m = max(m, simd_shuffle_xor(m, 2));
+    m = max(m, simd_shuffle_xor(m, 4));
+    const bool coded = m > 0x1p-100f;
+    const float invQ = coded ? precise::divide(127.0f, m) : 0.0f;
+    const float sc = coded ? precise::divide(m, 127.0f) : 0.0f;
+    const int4 q = int4(clamp(rint(o * invQ), -127.0f, 127.0f));
+    words = select(words, uint4(as_type<uint>(char4(q))), uint4(0u, 1u, 2u, 3u) == r);
+    int cs = q.x + q.y + q.z + q.w;
+    cs += simd_shuffle_xor(cs, 1);
+    cs += simd_shuffle_xor(cs, 2);
+    cs += simd_shuffle_xor(cs, 4);
+    sc4[r] = sc;
+    tm4[r] = sc * float(cs);
+  }
+  const ulong sAt = (ulong(tg.x) * 128u + group) * 8u + y;
+  i8Codes[sAt * 8u + x * 2u + t] = words;
+  if (subLane == 0u) {
+    i8Scales[sAt] = sc4;
+    i8Terms[sAt] = bfloat4(tm4);
+  }
+}
