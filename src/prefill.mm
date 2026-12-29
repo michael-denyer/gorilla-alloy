@@ -171,7 +171,8 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   const bool hasQsaAlloc = eng_.maxContext() > kQsaThreshold && eng_.maxQsaBlocks() > 0 && eng_.layers[3].qsaKProj.t;
   if (hasQsaAlloc) {
     qsaScoreStride_ = ceilDiv(eng_.maxQsaBlocks(), 64u) * 64u;
-    qsaSel_ = g.alloc(R * 512 * 4ull, "pf-qsa-sel");
+    qsaMaskWords_ = ceilDiv(eng_.maxQsaBlocks(), 32u);
+    qsaMasks_ = g.alloc(R * uint64_t(qsaMaskWords_) * 4ull, "pf-qsa-masks");
   }
 
   // Compute max size across 5 mutually-exclusive stage groups: hc, ple, gdn, attn+qsa, moe.
@@ -371,7 +372,8 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
     constexpr uint64_t kQsaPendHalfBytes = uint64_t(kQsaPending) * kQsaDim * 2;
     const BufView qsaPendIn{st.qsaPending.buffer, st.qsaPending.offset + uint64_t(qsaPendHalf) * kQsaPendHalfBytes,
                             nullptr};
-    const PrefillQsaArgs qa{pos0, rows, firstBlk, nNewBlks, maxComplete, qsaScoreStride_, needSparse ? 1u : 0u, 0u};
+    const PrefillQsaArgs qa{pos0, rows, firstBlk, nNewBlks, maxComplete, qsaScoreStride_, needSparse ? 1u : 0u,
+                            qsaMaskWords_};
     if (rows <= 256u) {
       enc.dispatch("prefill_qsa_proj_qk_ksplit",
                    {w.qsaQProj.view, w.qsaKProj.view, xBf_, qsaQ_, qsaK_},
@@ -397,7 +399,7 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
                    {qsaQBf_, st.qsaIndex, qsaScores_},
                    sz(ceilDiv(maxComplete, 64u), ceilDiv(rows, 8u)), sz(256), &qa, sizeof qa);
       enc.dispatch("prefill_qsa_select",
-                   {qsaScores_, qsaSel_},
+                   {qsaScores_, qsaMasks_},
                    sz(rows), sz(256), &qa, sizeof qa);
     }
   }
@@ -406,7 +408,7 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
   const uint32_t firstGrp = needSparse ? (sparsePos0 >> 2) : 0u;
   const uint32_t lastGrp = needSparse ? ((endPos - 1u) >> 2) : 0u;
   const uint32_t nGrps = needSparse ? (lastGrp - firstGrp + 1u) : 0u;
-  const PrefillAttnArgs aa{pos0, rows, denseRows, sparse0, firstGrp, nGrps, endPos / kQsaBlock, 0u};
+  const PrefillAttnArgs aa{pos0, rows, denseRows, sparse0, firstGrp, nGrps, endPos / kQsaBlock, qsaMaskWords_};
   enc.dispatch("prefill_attn_prepare",
                {Q_, K_, V_, w.qNorm, w.kNorm, eng_.invFreq, qOut_, st.kCodes, st.kScales, st.vCodes, st.vScales},
                sz(rows, 18), sz(32), &aa, sizeof aa);
@@ -417,7 +419,7 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
   }
   if (needSparse) {
     enc.dispatch("prefill_attn_sparse_list",
-                 {qsaSel_, qsaUnionLists_, qsaUnionCounts_},
+                 {qsaMasks_, qsaUnionLists_, qsaUnionCounts_},
                  sz(nGrps), sz(256), &aa, sizeof aa);
     enc.dispatch("prefill_attn_sparse",
                  {qOut_, Q_, st.kCodes, st.kScales, st.vCodes, st.vScales, qsaUnionLists_, qsaUnionCounts_, gOutBf_},

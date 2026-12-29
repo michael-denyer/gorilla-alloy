@@ -64,9 +64,10 @@ private:
   BufView streams_, nBf_, lowBf_, hcPart_, hcDone_, xBf_, branchBf_, w0_, w1_;
   BufView P_, BA_, gdnKq_, vGdn_, decay_, beta_, oGdn_, hOutBf_, gdnSol_;
   BufView Q_, K_, V_, qOut_, gOutBf_;
-  BufView qsaQ_, qsaK_, qsaQBf_, qsaScores_, qsaSel_;
+  BufView qsaQ_, qsaK_, qsaQBf_, qsaScores_, qsaMasks_;
   BufView qsaUnionLists_, qsaUnionCounts_;
   uint32_t qsaScoreStride_ = 0;
+  uint32_t qsaMaskWords_ = 0;
   BufView routerLogits_, ids_, routeW_, sharedGate_;
   BufView expSlots_, expSlotRows_, tileBuf_;
   BufView expActBf_, expOutBf_, sharedActBf_, sharedOutBf_;

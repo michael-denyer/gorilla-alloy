@@ -60,7 +60,7 @@ struct PrefillAttnArgs {
   u32 firstGrp;  // first absolute 4-row sparse group: (pos0 + sparse0) >> 2
   u32 nGrps;     // number of absolute 4-row sparse groups covering [pos0+sparse0, pos0+rows)
   u32 maxComplete; // (pos0 + rows) / 4
-  u32 pad;
+  u32 maskWords;   // uint32 words per row in qsaMasks
 };
 
 struct PrefillQsaArgs {
@@ -71,7 +71,7 @@ struct PrefillQsaArgs {
   u32 maxComplete; // (pos0 + rows) / 4
   u32 scoreStride; // floats between rows in qsaScores (aligned to 64)
   u32 needQ;       // 1 if chunk has any row >= kQsaThreshold
-  u32 pad;
+  u32 maskWords;   // uint32 words per row in qsaMasks
 };
 
 struct PrefillPleArgs {

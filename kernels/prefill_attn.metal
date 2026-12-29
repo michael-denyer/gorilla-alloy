@@ -297,12 +297,13 @@ kernel void prefill_attn_causal(device const bfloat *qIn [[buffer(0)]], device c
   }
 }
 
-// Build ascending union block lists for 4-row groups aligned to absolute position (g = pos >> 2).
+// Build ascending union block lists for 4-row groups aligned to absolute position (g = pos >> 2)
+// directly from per-row QSA bitmaps (zero atomics, zero scattering).
 // Entry encoding: (blk << 4) | rowMask (bit lr in 0..3 means pos = g*4 + lr attends to block blk).
 // Open partial block g is unconditionally included for active rows with lr < 3 (partialLen = lr + 1);
-// for lr == 3 block g is complete and only included if row 3 selected it in qsaSel.
+// for lr == 3 block g is complete and only included if row 3 selected it in masks.
 // Grid: (nGrps), Group: (256).
-kernel void prefill_attn_sparse_list(device const uint *selected [[buffer(0)]],
+kernel void prefill_attn_sparse_list(device const uint *masks [[buffer(0)]],
                                      device uint *lists [[buffer(1)]],
                                      device uint *counts [[buffer(2)]],
                                      constant PrefillAttnArgs &a [[buffer(3)]],
@@ -310,54 +311,46 @@ kernel void prefill_attn_sparse_list(device const uint *selected [[buffer(0)]],
                                      uint tid [[thread_index_in_threadgroup]],
                                      uint sg [[simdgroup_index_in_threadgroup]],
                                      uint lane [[thread_index_in_simdgroup]]) {
-  constexpr uint kWinWords = 256u; // 8192 blocks per window (1 pass for ctx <= 32K)
-  threadgroup atomic_uint maskBits[4][kWinWords];
   threadgroup uint simdCounts[8];
 
   const uint g = a.firstGrp + gi;
   const uint grpPosBase = g * 4u;
   const uint sparsePos0 = a.pos0 + a.sparse0;
   const uint sparseEnd = a.pos0 + a.rows;
-  // Include block g as well if any active row has lr < 3 (open partial block).
   const uint totalBlocks = max(a.maxComplete, g + 1u);
-  const uint totalWords = (totalBlocks + 31u) >> 5;
+  const uint totalWords = min(a.maskWords, (totalBlocks + 31u) >> 5);
   device uint *outList = lists + ulong(gi) * kPrefillSparseListStride;
 
+  uint rowWords[4] = {0u, 0u, 0u, 0u};
+  bool rowActive[4] = {false, false, false, false};
+  device const uint *rowPtr[4];
+#pragma unroll
+  for (uint lr = 0u; lr < 4u; ++lr) {
+    const uint pos = grpPosBase + lr;
+    rowActive[lr] = (pos >= sparsePos0 && pos < sparseEnd);
+    const uint complete = (pos + 1u) >> 2;
+    rowWords[lr] = (complete + 31u) >> 5;
+    rowPtr[lr] = masks + ulong(pos - a.pos0) * a.maskWords;
+  }
+
   uint outOffset = 0u;
-  for (uint wordBase = 0u; wordBase < totalWords; wordBase += kWinWords) {
-    const uint blkLo = wordBase * 32u;
-    const uint blkHi = blkLo + kWinWords * 32u;
-#pragma unroll
-    for (uint lr = 0u; lr < 4u; ++lr) atomic_store_explicit(&maskBits[lr][tid], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint lr = 0u; lr < 4u; ++lr) {
-      const uint pos = grpPosBase + lr;
-      if (pos < sparsePos0 || pos >= sparseEnd) continue;
-      const uint r = pos - a.pos0;
-      device const uint *selRow = selected + ulong(r) * 512u;
-#pragma unroll
-      for (uint k = tid; k < 512u; k += 256u) {
-        const uint blk = selRow[k];
-        if (blk >= blkLo && blk < blkHi) {
-          const uint w = (blk >> 5) - wordBase;
-          atomic_fetch_or_explicit(&maskBits[lr][w], 1u << (blk & 31u), memory_order_relaxed);
-        }
-      }
-      if (lr < 3u && tid == 0u && g >= blkLo && g < blkHi) {
-        const uint w = (g >> 5) - wordBase;
-        atomic_fetch_or_explicit(&maskBits[lr][w], 1u << (g & 31u), memory_order_relaxed);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+  for (uint wordBase = 0u; wordBase < totalWords; wordBase += 256u) {
     const uint w = wordBase + tid;
     uint r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, any = 0u;
     if (w < totalWords) {
-      r0 = atomic_load_explicit(&maskBits[0][tid], memory_order_relaxed);
-      r1 = atomic_load_explicit(&maskBits[1][tid], memory_order_relaxed);
-      r2 = atomic_load_explicit(&maskBits[2][tid], memory_order_relaxed);
-      r3 = atomic_load_explicit(&maskBits[3][tid], memory_order_relaxed);
+      if (rowActive[0]) {
+        if (w < rowWords[0]) r0 = rowPtr[0][w];
+        if (w == (g >> 5)) r0 |= 1u << (g & 31u);
+      }
+      if (rowActive[1]) {
+        if (w < rowWords[1]) r1 = rowPtr[1][w];
+        if (w == (g >> 5)) r1 |= 1u << (g & 31u);
+      }
+      if (rowActive[2]) {
+        if (w < rowWords[2]) r2 = rowPtr[2][w];
+        if (w == (g >> 5)) r2 |= 1u << (g & 31u);
+      }
+      if (rowActive[3] && w < rowWords[3]) r3 = rowPtr[3][w];
       any = r0 | r1 | r2 | r3;
     }
     const uint cnt = popcount(any);
@@ -378,7 +371,7 @@ kernel void prefill_attn_sparse_list(device const uint *selected [[buffer(0)]],
       ++before;
     }
     outOffset = min(outOffset + winTot, kPrefillSparseListStride);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wordBase + 256u < totalWords) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (tid == 255u) counts[gi] = outOffset;
 }
