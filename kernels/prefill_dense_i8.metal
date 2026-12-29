@@ -172,12 +172,13 @@ __attribute__((always_inline)) inline void stage_mins(
   }
 }
 
-template <uint TYPE>
+template <uint TYPE, bool SILU_MUL = false>
 inline void run_staged_i8(device const uint4 *codes, device const float4 *scales,
                           device const bfloat4 *terms,
                           device const uchar *p0, device const uchar *p1, device const uchar *meta,
                           device bfloat *Y, constant PrefillI8DenseArgs &a,
-                          uint2 tg, uint sg, ushort lane, threadgroup WeightStage *stages) {
+                          uint2 tg, uint sg, ushort lane, threadgroup WeightStage *stages,
+                          device const bfloat *gateIn = nullptr) {
   constexpr uint kP0 = (TYPE == GGML_Q8_0) ? 32u : 16u;
   constexpr uint kP1 = (TYPE == GGML_Q5_K) ? 4u : 0u;
   constexpr uint kMB = (TYPE == GGML_Q5_K) ? 16u : ((TYPE == GGML_IQ4_XS) ? 8u : 2u);
@@ -292,7 +293,13 @@ inline void run_staged_i8(device const uint4 *codes, device const float4 *scales
       const uint2 off = out_offset(e);
       const uint m = row0 + y + uint(f) * kFragRows + off.y;
       if (m >= a.rows) continue;
-      Y[ulong(m) * a.yStride + col0 + coord.x + off.x] = bfloat(sums[f][e]);
+      const ulong o = ulong(m) * a.yStride + col0 + coord.x + off.x;
+      if constexpr (SILU_MUL) {
+        const float gv = float(gateIn[o]);
+        Y[o] = bfloat((gv / (1.0f + fast::exp2(-1.44269504089f * gv))) * sums[f][e]);
+      } else {
+        Y[o] = bfloat(sums[f][e]);
+      }
     }
   }
 }
@@ -402,4 +409,36 @@ kernel void prefill_dense_i8_8(device const uint4 *codes [[buffer(0)]],
                                uint lane [[thread_index_in_simdgroup]]) {
   threadgroup pi8::WeightStage stages[2];
   pi8::run_staged_i8<GGML_Q8_0>(codes, scales, terms, p0, p1, meta, Y, a, tg, sg, ushort(lane), stages);
+}
+
+kernel void prefill_dense_i8_13_smul(device const uint4 *codes [[buffer(0)]],
+                                     device const float4 *scales [[buffer(1)]],
+                                     device const bfloat4 *terms [[buffer(2)]],
+                                     device const uchar *p0 [[buffer(3)]],
+                                     device const uchar *p1 [[buffer(4)]],
+                                     device const uchar *meta [[buffer(5)]],
+                                     device const bfloat *gateIn [[buffer(6)]],
+                                     device bfloat *Y [[buffer(7)]],
+                                     constant PrefillI8DenseArgs &a [[buffer(8)]],
+                                     uint2 tg [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup pi8::WeightStage stages[2];
+  pi8::run_staged_i8<GGML_Q5_K, true>(codes, scales, terms, p0, p1, meta, Y, a, tg, sg, ushort(lane), stages, gateIn);
+}
+
+kernel void prefill_dense_i8_23_smul(device const uint4 *codes [[buffer(0)]],
+                                     device const float4 *scales [[buffer(1)]],
+                                     device const bfloat4 *terms [[buffer(2)]],
+                                     device const uchar *p0 [[buffer(3)]],
+                                     device const uchar *p1 [[buffer(4)]],
+                                     device const uchar *meta [[buffer(5)]],
+                                     device const bfloat *gateIn [[buffer(6)]],
+                                     device bfloat *Y [[buffer(7)]],
+                                     constant PrefillI8DenseArgs &a [[buffer(8)]],
+                                     uint2 tg [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup pi8::WeightStage stages[2];
+  pi8::run_staged_i8<GGML_IQ4_XS, true>(codes, scales, terms, p0, p1, meta, Y, a, tg, sg, ushort(lane), stages, gateIn);
 }

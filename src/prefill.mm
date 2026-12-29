@@ -570,7 +570,19 @@ void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows) {
   const PlaneViews sg = fromMoe(w.gateSharedM2d);
   const PlaneViews su = fromMoe(w.upSharedM2d);
   const PlaneViews sd = fromMoe(w.downSharedM2d);
-  if (hasSharedGuCombo(sg.type, su.type)) {
+  if (useHcI8(w.ffnHyper, rows) && isStagedI8Type(sg.type) && isStagedI8Type(su.type) &&
+      sg.K == 2048u && su.K == 2048u && sg.N == 512u && su.N == 512u) {
+    // Reuse already-quantized xI8 from hc_up_mix (0 ms quantize!) and alias 2 MiB gate scratch inside expOutBf_.
+    const I8ActViews act{i8Codes_, i8Scales_, i8Terms_};
+    const uint32_t storageRows = ceilDiv(rows, 32u) * 32u;
+    const PrefillI8DenseArgs da{2048u, 512u, rows, storageRows, 512u, 0};
+    enc.dispatch("prefill_dense_i8_" + std::to_string(sg.type),
+                 {act.codes, act.scales, act.terms, sg.p0, sg.p1, sg.meta, expOutBf_},
+                 sz(512u / 32u, ceilDiv(rows, 128u)), sz(128), &da, sizeof da);
+    enc.dispatch("prefill_dense_i8_" + std::to_string(su.type) + "_smul",
+                 {act.codes, act.scales, act.terms, su.p0, su.p1, su.meta, expOutBf_, sharedActBf_},
+                 sz(512u / 32u, ceilDiv(rows, 128u)), sz(128), &da, sizeof da);
+  } else if (hasSharedGuCombo(sg.type, su.type)) {
     PrefillDenseArgs sa{sg.K, sg.N, rows, 2048u, 512u, 0};
     if (rows <= 160u) {
       const std::string shk = "prefill_shared_gu_silu_sep16_" + std::to_string(sg.type) + "_" + std::to_string(su.type);
