@@ -1218,29 +1218,45 @@ kernel void prefill_hc_down_low_i8_8(device const uchar *p0 [[buffer(0)]], devic
   device const uchar *wBase0 = p0 + (ulong(ptile) * groups * 64u + prowBase) * 32u + cx * 8u;
   device const half *mBasePtr = reinterpret_cast<device const half *>(meta) + ulong(ptile) * groups * 64u;
 
-  for (uint g = 0u; g < groups; ++g) {
-    device const uchar *g0 = wBase0 + ulong(g) * (64u * 32u);
+  const auto loadQ = [&](uint gg, thread uint2 (&q)[4]) __attribute__((always_inline)) {
+    device const uchar *g0 = wBase0 + ulong(gg) * (64u * 32u);
 #pragma unroll
-    for (ushort c4 = 0u; c4 < 4u; ++c4) {
-      const uint2 q = *(device const uint2 *)(g0 + (8u * c4) * 32u);
-      hc_i8_put(ctB, int(4u * c4), q.x);
-      hc_i8_put(ctB, int(16u + 4u * c4), q.y);
+    for (ushort c4 = 0u; c4 < 4u; ++c4) q[c4] = *(device const uint2 *)(g0 + (8u * c4) * 32u);
+  };
+  const auto loadX = [&](uint gg, thread uint (&xa)[4], thread uint (&xb)[4]) __attribute__((always_inline)) {
+    const uint xOff = gg * 8u + cx;
+    xa[0] = xLo0[xOff]; xa[1] = xHi0[xOff]; xa[2] = xLo0[xOff + 4u]; xa[3] = xHi0[xOff + 4u];
+    xb[0] = xLo1[xOff]; xb[1] = xHi1[xOff]; xb[2] = xLo1[xOff + 4u]; xb[3] = xHi1[xOff + 4u];
+  };
+  uint2 qCur[4], qNxt[4];
+  uint x0Cur[4], x1Cur[4], x0Nxt[4], x1Nxt[4];
+  loadQ(0u, qCur);
+  loadX(0u, x0Cur, x1Cur);
+  for (uint g = 0u; g < groups; ++g) {
+    const uint gN = g + 1u;
+    if (gN < groups) {
+      loadQ(gN, qNxt);
+      loadX(gN, x0Nxt, x1Nxt);
     }
-    const uint xOff = g * 8u + cx;
-    hc_i8_put(ctA, 0, xLo0[xOff]);
-    hc_i8_put(ctA, 4, xHi0[xOff]);
-    hc_i8_put(ctA, 8, xLo0[xOff + 4u]);
-    hc_i8_put(ctA, 12, xHi0[xOff + 4u]);
-    op.run(ctA, ctB, acc0);
-    hc_i8_put(ctA, 0, xLo1[xOff]);
-    hc_i8_put(ctA, 4, xHi1[xOff]);
-    hc_i8_put(ctA, 8, xLo1[xOff + 4u]);
-    hc_i8_put(ctA, 12, xHi1[xOff + 4u]);
-    op.run(ctA, ctB, acc1);
-
     const float4 sw0 = float4(*(device const half4 *)(mBasePtr + ulong(g) * 64u + nRun));
     const float4 sw1 = float4(*(device const half4 *)(mBasePtr + ulong(g) * 64u + nRun + 16u));
     const float sx00 = sLo0[g], sx01 = sHi0[g], sx10 = sLo1[g], sx11 = sHi1[g];
+#pragma unroll
+    for (ushort c4 = 0u; c4 < 4u; ++c4) {
+      hc_i8_put(ctB, int(4u * c4), qCur[c4].x);
+      hc_i8_put(ctB, int(16u + 4u * c4), qCur[c4].y);
+    }
+    hc_i8_put(ctA, 0, x0Cur[0]);
+    hc_i8_put(ctA, 4, x0Cur[1]);
+    hc_i8_put(ctA, 8, x0Cur[2]);
+    hc_i8_put(ctA, 12, x0Cur[3]);
+    op.run(ctA, ctB, acc0);
+    hc_i8_put(ctA, 0, x1Cur[0]);
+    hc_i8_put(ctA, 4, x1Cur[1]);
+    hc_i8_put(ctA, 8, x1Cur[2]);
+    hc_i8_put(ctA, 12, x1Cur[3]);
+    op.run(ctA, ctB, acc1);
+
 #pragma unroll
     for (ushort i = 0u; i < 4u; ++i) {
       sum0[i]       = fma(float(acc0[i]),       sx00 * sw0[i], sum0[i]);
@@ -1251,6 +1267,12 @@ kernel void prefill_hc_down_low_i8_8(device const uchar *p0 [[buffer(0)]], devic
       sum1[4u + i]  = fma(float(acc1[4u + i]),  sx11 * sw0[i], sum1[4u + i]);
       sum1[8u + i]  = fma(float(acc1[8u + i]),  sx10 * sw1[i], sum1[8u + i]);
       sum1[12u + i] = fma(float(acc1[12u + i]), sx11 * sw1[i], sum1[12u + i]);
+    }
+#pragma unroll
+    for (ushort c4 = 0u; c4 < 4u; ++c4) {
+      qCur[c4] = qNxt[c4];
+      x0Cur[c4] = x0Nxt[c4];
+      x1Cur[c4] = x1Nxt[c4];
     }
   }
   const auto st4 = [&](uint r, uint cOff, float4 v) {
