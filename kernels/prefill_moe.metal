@@ -203,7 +203,7 @@ kernel void prefill_moe_group(device const uint *ids [[buffer(0)]], device uint 
     tileBuf[kPrefillTileCount] = n16 + n32;
     tileBuf[kPrefillTileR16Count] = n16;
     tileBuf[kPrefillTileR32Args + 0u] = 16u; tileBuf[kPrefillTileR32Args + 1u] = n32; tileBuf[kPrefillTileR32Args + 2u] = 1u;
-    tileBuf[kPrefillTileR32Args + 3u] = 32u; tileBuf[kPrefillTileR32Args + 4u] = n32; tileBuf[kPrefillTileR32Args + 5u] = 1u;
+    tileBuf[kPrefillTileR32Args + 3u] = 8u; tileBuf[kPrefillTileR32Args + 4u] = n32; tileBuf[kPrefillTileR32Args + 5u] = 1u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint n16All = gN16[0];
@@ -487,8 +487,8 @@ kernel void prefill_moe_gu_silu_r16(device const uchar *gp0 [[buffer(0)]], devic
 }
 
 // 5. Routed Down on execution_simdgroup matmul2d(16, 32, 16) reading contiguous expActBf directly!
-// Indirect grid: (32, nTiles, 1), Group: (64 = 2 SGs per 64-col tile of 2048 cols).
-template <uint TD, uint SG_PER_TG, bool HAS_M1>
+// Indirect grid: (8, nTiles, 1), Group: (64 = 2 SGs walking 4 consecutive 64-col tiles = 256 cols/TG).
+template <uint TD, uint SG_PER_TG, uint COL_TILES, bool HAS_M1>
 inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *dp1, device const uchar *dm,
                                   device const bfloat *actBf, device const uint *expSlots,
                                   device const uint *tileBuf, device bfloat *expOutBf,
@@ -499,19 +499,13 @@ inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *d
   const uint expert = tileBuf[base + 0u];
   const uint start = tileBuf[base + 1u];
   const uint nRows = tileBuf[base + 2u];
-  const uint col0 = (tg.x * SG_PER_TG + sg) * 32u;
   const ushort2 coord = pm_lane_quad(ushort(lane));
   const ushort l = coord.x >> 2;
   const bool hasM1 = HAS_M1 && (nRows > 16u);
+  const bool gt8 = nRows > 8u, gt24 = HAS_M1 && (nRows > 24u);
 
   constexpr uint G = kPmInter >> 5; // 16
   constexpr uint U = kPmInter >> 8; // 2
-  const ulong tileIdx = ulong(expert) * (kPmHidden >> 6) + (col0 >> 6);
-  const uint rowInTile = (col0 & 63u) + coord.y;
-
-  device const uchar *c0 = dp0 + (tileIdx * G * kPmTileRows + rowInTile) * F::P0;
-  device const uchar *c1 = dp1 + (tileIdx * G * kPmTileRows + rowInTile) * F::P1;
-  device const uchar *cm = dm  + (tileIdx * U * kPmTileRows + rowInTile) * F::MB;
 
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
@@ -519,118 +513,129 @@ inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *d
   auto rA = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto rB = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto left = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
-  auto acc0 = op.template get_destination_cooperative_tensor<decltype(left), decltype(rA), float>();
-  auto acc1 = op.template get_destination_cooperative_tensor<decltype(left), decltype(rA), float>();
-#pragma unroll
-  for (ushort e = 0; e < 16; ++e) {
-    acc0[e] = 0.f;
-    if constexpr (HAS_M1) acc1[e] = 0.f;
-  }
 
   device const bfloat *x0 = actBf + ulong(start) * kPmInter;
-  const bool gt8 = nRows > 8u, gt24 = HAS_M1 && (nRows > 24u);
   device const uint4 *p00 = (device const uint4 *)(x0 + ulong(min(uint(coord.y), nRows - 1u)) * kPmInter + 2u * coord.x);
   device const uint4 *p01 = (device const uint4 *)(x0 + ulong(min(uint(coord.y) + 8u, nRows - 1u)) * kPmInter + 2u * coord.x);
   device const uint4 *p10 = (device const uint4 *)(x0 + ulong(min(uint(coord.y) + 16u, nRows - 1u)) * kPmInter + 2u * coord.x);
   device const uint4 *p11 = (device const uint4 *)(x0 + ulong(min(uint(coord.y) + 24u, nRows - 1u)) * kPmInter + 2u * coord.x);
-  if constexpr (!HAS_M1) {
-    if (!gt8) {
-      for (uint u = 0; u < U; ++u) {
-        typename F::SuperMeta sm[4];
-        device const uchar *um = cm + ulong(u) * kPmTileRows * F::MB;
+
+  for (uint ct = 0u; ct < COL_TILES; ++ct) {
+    const uint col0 = ((tg.x * COL_TILES + ct) * SG_PER_TG + sg) * 32u;
+    const ulong tileIdx = ulong(expert) * (kPmHidden >> 6) + (col0 >> 6);
+    const uint rowInTile = (col0 & 63u) + coord.y;
+
+    device const uchar *c0 = dp0 + (tileIdx * G * kPmTileRows + rowInTile) * F::P0;
+    device const uchar *c1 = dp1 + (tileIdx * G * kPmTileRows + rowInTile) * F::P1;
+    device const uchar *cm = dm  + (tileIdx * U * kPmTileRows + rowInTile) * F::MB;
+
+    auto acc0 = op.template get_destination_cooperative_tensor<decltype(left), decltype(rA), float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<decltype(left), decltype(rA), float>();
 #pragma unroll
-        for (ushort j = 0; j < 4; ++j) sm[j] = F::loadMeta(um + 8u * j * F::MB);
-        for (uint jg = 0; jg < 8u; ++jg) {
-          const uint g = u * 8u + jg;
-          device const uchar *g0 = c0 + ulong(g) * kPmTileRows * F::P0;
-          device const uchar *g1 = c1 + ulong(g) * kPmTileRows * F::P1;
-#pragma unroll
-          for (ushort j = 0; j < 4; ++j) {
-            half4 lo, hi;
-            F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
-#pragma unroll
-            for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
-          }
-          const uint4 v0 = p00[g * 4u];
-          const bfloat4 a0 = as_type<bfloat4>(v0.xy);
-#pragma unroll
-          for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a0[i];
-          op.run(left, rA, acc0);
-          const bfloat4 b0 = as_type<bfloat4>(v0.zw);
-#pragma unroll
-          for (ushort i = 0; i < 4; ++i) left[i] = b0[i], left[4u + i] = b0[i];
-          op.run(left, rB, acc0);
-        }
-      }
-      const uint r0 = coord.y;
-      if (r0 < nRows) {
-        device bfloat *dst = expOutBf + ulong(expSlots[start + r0]) * kPmHidden + col0 + coord.x;
-        *(device bfloat4 *)dst = bfloat4(bfloat(acc0[0]), bfloat(acc0[1]), bfloat(acc0[2]), bfloat(acc0[3]));
-        *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(acc0[8]), bfloat(acc0[9]), bfloat(acc0[10]), bfloat(acc0[11]));
-      }
-      return;
+    for (ushort e = 0; e < 16; ++e) {
+      acc0[e] = 0.f;
+      if constexpr (HAS_M1) acc1[e] = 0.f;
     }
-  }
-  for (uint u = 0; u < U; ++u) {
-    typename F::SuperMeta sm[4];
-    device const uchar *um = cm + ulong(u) * kPmTileRows * F::MB;
+
+    if constexpr (!HAS_M1) {
+      if (!gt8) {
+        for (uint u = 0; u < U; ++u) {
+          typename F::SuperMeta sm[4];
+          device const uchar *um = cm + ulong(u) * kPmTileRows * F::MB;
 #pragma unroll
-    for (ushort j = 0; j < 4; ++j) sm[j] = F::loadMeta(um + 8u * j * F::MB);
-    for (uint jg = 0; jg < 8u; ++jg) {
-      const uint g = u * 8u + jg;
-      device const uchar *g0 = c0 + ulong(g) * kPmTileRows * F::P0;
-      device const uchar *g1 = c1 + ulong(g) * kPmTileRows * F::P1;
+          for (ushort j = 0; j < 4; ++j) sm[j] = F::loadMeta(um + 8u * j * F::MB);
+          for (uint jg = 0; jg < 8u; ++jg) {
+            const uint g = u * 8u + jg;
+            device const uchar *g0 = c0 + ulong(g) * kPmTileRows * F::P0;
+            device const uchar *g1 = c1 + ulong(g) * kPmTileRows * F::P1;
 #pragma unroll
-      for (ushort j = 0; j < 4; ++j) {
-        half4 lo, hi;
-        F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
+            for (ushort j = 0; j < 4; ++j) {
+              half4 lo, hi;
+              F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
 #pragma unroll
-        for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
+              for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
+            }
+            const uint4 v0 = p00[g * 4u];
+            const bfloat4 a0 = as_type<bfloat4>(v0.xy);
+#pragma unroll
+            for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a0[i];
+            op.run(left, rA, acc0);
+            const bfloat4 b0 = as_type<bfloat4>(v0.zw);
+#pragma unroll
+            for (ushort i = 0; i < 4; ++i) left[i] = b0[i], left[4u + i] = b0[i];
+            op.run(left, rB, acc0);
+          }
+        }
+        const uint r0 = coord.y;
+        if (r0 < nRows) {
+          device bfloat *dst = expOutBf + ulong(expSlots[start + r0]) * kPmHidden + col0 + coord.x;
+          *(device bfloat4 *)dst = bfloat4(bfloat(acc0[0]), bfloat(acc0[1]), bfloat(acc0[2]), bfloat(acc0[3]));
+          *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(acc0[8]), bfloat(acc0[9]), bfloat(acc0[10]), bfloat(acc0[11]));
+        }
+        continue;
       }
-      {
-        const uint4 v0 = p00[g * 4u];
-        const uint4 v1 = p01[g * 4u];
-        const bfloat4 a0 = as_type<bfloat4>(v0.xy), a1 = as_type<bfloat4>(v1.xy);
+    }
+    for (uint u = 0; u < U; ++u) {
+      typename F::SuperMeta sm[4];
+      device const uchar *um = cm + ulong(u) * kPmTileRows * F::MB;
 #pragma unroll
-        for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a1[i];
-        op.run(left, rA, acc0);
-        const bfloat4 b0 = as_type<bfloat4>(v0.zw), b1 = as_type<bfloat4>(v1.zw);
+      for (ushort j = 0; j < 4; ++j) sm[j] = F::loadMeta(um + 8u * j * F::MB);
+      for (uint jg = 0; jg < 8u; ++jg) {
+        const uint g = u * 8u + jg;
+        device const uchar *g0 = c0 + ulong(g) * kPmTileRows * F::P0;
+        device const uchar *g1 = c1 + ulong(g) * kPmTileRows * F::P1;
 #pragma unroll
-        for (ushort i = 0; i < 4; ++i) left[i] = b0[i], left[4u + i] = b1[i];
-        op.run(left, rB, acc0);
-      }
-      if constexpr (HAS_M1) {
-        if (hasM1) {
-          const uint4 v0 = p10[g * 4u];
-          const uint4 v1 = gt24 ? p11[g * 4u] : v0;
+        for (ushort j = 0; j < 4; ++j) {
+          half4 lo, hi;
+          F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
+#pragma unroll
+          for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
+        }
+        {
+          const uint4 v0 = p00[g * 4u];
+          const uint4 v1 = p01[g * 4u];
           const bfloat4 a0 = as_type<bfloat4>(v0.xy), a1 = as_type<bfloat4>(v1.xy);
 #pragma unroll
           for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a1[i];
-          op.run(left, rA, acc1);
+          op.run(left, rA, acc0);
           const bfloat4 b0 = as_type<bfloat4>(v0.zw), b1 = as_type<bfloat4>(v1.zw);
 #pragma unroll
           for (ushort i = 0; i < 4; ++i) left[i] = b0[i], left[4u + i] = b1[i];
-          op.run(left, rB, acc1);
+          op.run(left, rB, acc0);
+        }
+        if constexpr (HAS_M1) {
+          if (hasM1) {
+            const uint4 v0 = p10[g * 4u];
+            const uint4 v1 = gt24 ? p11[g * 4u] : v0;
+            const bfloat4 a0 = as_type<bfloat4>(v0.xy), a1 = as_type<bfloat4>(v1.xy);
+#pragma unroll
+            for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a1[i];
+            op.run(left, rA, acc1);
+            const bfloat4 b0 = as_type<bfloat4>(v0.zw), b1 = as_type<bfloat4>(v1.zw);
+#pragma unroll
+            for (ushort i = 0; i < 4; ++i) left[i] = b0[i], left[4u + i] = b1[i];
+            op.run(left, rB, acc1);
+          }
         }
       }
     }
-  }
 
-  const auto writeHalf = [&](uint rOff, thread const decltype(acc0) &ac) {
-    const uint r0 = rOff + coord.y, r1 = r0 + 8u;
-    if (r0 < nRows) {
-      device bfloat *dst = expOutBf + ulong(expSlots[start + r0]) * kPmHidden + col0 + coord.x;
-      *(device bfloat4 *)dst = bfloat4(bfloat(ac[0]), bfloat(ac[1]), bfloat(ac[2]), bfloat(ac[3]));
-      *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(ac[8]), bfloat(ac[9]), bfloat(ac[10]), bfloat(ac[11]));
-    }
-    if (r1 < nRows) {
-      device bfloat *dst = expOutBf + ulong(expSlots[start + r1]) * kPmHidden + col0 + coord.x;
-      *(device bfloat4 *)dst = bfloat4(bfloat(ac[4]), bfloat(ac[5]), bfloat(ac[6]), bfloat(ac[7]));
-      *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(ac[12]), bfloat(ac[13]), bfloat(ac[14]), bfloat(ac[15]));
-    }
-  };
-  writeHalf(0u, acc0);
-  if constexpr (HAS_M1) if (hasM1) writeHalf(16u, acc1);
+    const auto writeHalf = [&](uint rOff, thread const decltype(acc0) &ac) {
+      const uint r0 = rOff + coord.y, r1 = r0 + 8u;
+      if (r0 < nRows) {
+        device bfloat *dst = expOutBf + ulong(expSlots[start + r0]) * kPmHidden + col0 + coord.x;
+        *(device bfloat4 *)dst = bfloat4(bfloat(ac[0]), bfloat(ac[1]), bfloat(ac[2]), bfloat(ac[3]));
+        *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(ac[8]), bfloat(ac[9]), bfloat(ac[10]), bfloat(ac[11]));
+      }
+      if (r1 < nRows) {
+        device bfloat *dst = expOutBf + ulong(expSlots[start + r1]) * kPmHidden + col0 + coord.x;
+        *(device bfloat4 *)dst = bfloat4(bfloat(ac[4]), bfloat(ac[5]), bfloat(ac[6]), bfloat(ac[7]));
+        *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(ac[12]), bfloat(ac[13]), bfloat(ac[14]), bfloat(ac[15]));
+      }
+    };
+    writeHalf(0u, acc0);
+    if constexpr (HAS_M1) if (hasM1) writeHalf(16u, acc1);
+  }
 }
 
 template <uint TD>
@@ -640,7 +645,7 @@ kernel void prefill_moe_down(device const uchar *dp0 [[buffer(0)]], device const
                              device bfloat *expOutBf [[buffer(6)]],
                              uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
-  prefill_moe_down_impl<TD, 2u, true>(dp0, dp1, dm, actBf, expSlots, tileBuf, expOutBf, tg, sg, lane);
+  prefill_moe_down_impl<TD, 2u, 4u, true>(dp0, dp1, dm, actBf, expSlots, tileBuf, expOutBf, tg, sg, lane);
 }
 
 template <uint TD>
@@ -650,7 +655,7 @@ kernel void prefill_moe_down_r16(device const uchar *dp0 [[buffer(0)]], device c
                                  device bfloat *expOutBf [[buffer(6)]],
                                  uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
-  prefill_moe_down_impl<TD, 2u, false>(dp0, dp1, dm, actBf, expSlots, tileBuf, expOutBf, tg, sg, lane);
+  prefill_moe_down_impl<TD, 2u, 1u, false>(dp0, dp1, dm, actBf, expSlots, tileBuf, expOutBf, tg, sg, lane);
 }
 
 // 6. Combine routed expert outputs + shared expert output -> branchBf [rows][2048].
