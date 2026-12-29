@@ -625,18 +625,22 @@ std::optional<uint32_t> Prefill::ingest(const uint32_t *tokens, uint32_t count, 
   const uint32_t rem = count - startPos;
   const uint32_t nChunks = ceilDiv(rem, chunkSize);
   std::memset(hcDone_.host, 0, 256ull);
-  // Balance chunk sizes evenly (e.g. 1045 with maxChunk=1024 -> 523 + 522 instead of 1024 + 21)
-  // so no tiny tail chunk wastes a full model-weight read!
-  const uint32_t baseChunk = rem / nChunks;
-  const uint32_t extra = rem % nChunks;
+  // Balance chunk sizes evenly (e.g. 1045 with maxChunk=1024 -> 576 + 469 instead of 1024 + 21)
+  // and align cuts to multiples of 64 so no tiny tail wastes a weight read, dense 64x64 tiles stay
+  // full, and 4-row sparse groups are never split across chunk boundaries.
+  const uint32_t totalTiles = ceilDiv(rem, 64u);
+  const bool align64 = (nChunks > 1u && (chunkSize % 64u) == 0u && totalTiles >= nChunks);
+  const uint32_t baseChunk = align64 ? (totalTiles / nChunks) * 64u : (rem / nChunks);
+  const uint32_t extra = align64 ? (totalTiles % nChunks) : (rem % nChunks);
+  const uint32_t extraStep = align64 ? 64u : 1u;
   // Valid carried conv/qsaPending state always sits in half (eng_.parity() ^ 1u).
   const uint32_t initHalf = eng_.parity() ^ 1u;
   uint32_t convInHalf = initHalf;
 
   uint32_t pos0 = startPos;
   for (uint32_t c = 0; c < nChunks; ++c) {
-    const uint32_t rows = baseChunk + (c < extra ? 1u : 0u);
     const bool isFinal = (c + 1u == nChunks);
+    const uint32_t rows = isFinal ? (count - pos0) : (baseChunk + (c < extra ? extraStep : 0u));
     if (beforeChunk && !beforeChunk()) return std::nullopt;
     Encoder enc(eng_);
     ingestChunk(enc, pos0, rows, convInHalf, initHalf, isFinal, bool(onCaptures));
