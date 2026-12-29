@@ -330,7 +330,7 @@ kernel void prefill_attn_sparse_list(device const uint *masks [[buffer(0)]],
     rowActive[lr] = (pos >= sparsePos0 && pos < sparseEnd);
     const uint complete = (pos + 1u) >> 2;
     rowWords[lr] = (complete + 31u) >> 5;
-    rowPtr[lr] = masks + ulong(pos - a.pos0) * a.maskWords;
+    rowPtr[lr] = rowActive[lr] ? (masks + ulong(pos - a.pos0) * a.maskWords) : masks;
   }
 
   uint outOffset = 0u;
@@ -480,7 +480,7 @@ kernel void prefill_attn_sparse(device const bfloat *qIn [[buffer(0)]], device c
     const Entry en = resolve(first + tok / BlockTokens);
     const uint gTok = en.tok0 + (tok & 3u);
     threadgroup uint4 *dst = reinterpret_cast<threadgroup uint4 *>(scratch.stage + row * D) + piece * 4u;
-    if (en.held) {
+    if (en.held && gTok < sparseEnd) {
       device const uint4 *src =
           reinterpret_cast<device const uint4 *>(vCodes + (ulong(gTok) * kAttnKvHeads + kh) * D) + piece * 4u;
 #pragma unroll
@@ -500,8 +500,12 @@ kernel void prefill_attn_sparse(device const bfloat *qIn [[buffer(0)]], device c
       const uint eIdx = first + sg * OwnEntries + y / BlockTokens;
       const Entry near = resolve(eIdx), far = resolve(eIdx + 2u);
       const ushort tMod = y & 3u;
-      const ulong nearBase = (ulong(near.tok0 + tMod) * kAttnKvHeads + kh) * D;
-      const ulong farBase = (ulong(far.tok0 + tMod) * kAttnKvHeads + kh) * D;
+      const uint nearTok = near.tok0 + tMod;
+      const uint farTok = far.tok0 + tMod;
+      const bool nearOk = near.held && nearTok < sparseEnd;
+      const bool farOk = far.held && farTok < sparseEnd;
+      const ulong nearBase = (ulong(nearTok) * kAttnKvHeads + kh) * D;
+      const ulong farBase = (ulong(farTok) * kAttnKvHeads + kh) * D;
 #pragma unroll
       for (ushort dim = 0; dim < D; dim += Slice) {
         auto keys = qk.template get_right_input_cooperative_tensor<bfloat, int8_t, float>();
@@ -509,9 +513,9 @@ kernel void prefill_attn_sparse(device const bfloat *qIn [[buffer(0)]], device c
         for (ushort t = 0; t < 2u; ++t) {
           const uint col = dim + 16u * t + x;
           const vec<int8_t, 4> ka =
-              near.held ? *reinterpret_cast<device const vec<int8_t, 4> *>(kCodes + nearBase + col) : vec<int8_t, 4>(0);
+              nearOk ? *reinterpret_cast<device const vec<int8_t, 4> *>(kCodes + nearBase + col) : vec<int8_t, 4>(0);
           const vec<int8_t, 4> kb =
-              far.held ? *reinterpret_cast<device const vec<int8_t, 4> *>(kCodes + farBase + col) : vec<int8_t, 4>(0);
+              farOk ? *reinterpret_cast<device const vec<int8_t, 4> *>(kCodes + farBase + col) : vec<int8_t, 4>(0);
 #pragma unroll
           for (ushort i = 0; i < 4u; ++i) {
             keys[8u * t + i] = ka[i];
@@ -527,8 +531,19 @@ kernel void prefill_attn_sparse(device const bfloat *qIn [[buffer(0)]], device c
     float4 keyScales(0.f), valScales(0.f);
     if (blk.held) {
       const ulong s0 = ulong(blk.tok0) * kAttnKvHeads + kh;
-      keyScales = float4(kScales[s0], kScales[s0 + 2u], kScales[s0 + 4u], kScales[s0 + 6u]);
-      valScales = float4(vScales[s0], vScales[s0 + 2u], vScales[s0 + 4u], vScales[s0 + 6u]);
+      if (blk.tok0 + 3u < sparseEnd) {
+        keyScales = float4(kScales[s0], kScales[s0 + 2u], kScales[s0 + 4u], kScales[s0 + 6u]);
+        valScales = float4(vScales[s0], vScales[s0 + 2u], vScales[s0 + 4u], vScales[s0 + 6u]);
+      } else {
+        keyScales = float4(blk.tok0 + 0u < sparseEnd ? kScales[s0 + 0u] : 0.f,
+                           blk.tok0 + 1u < sparseEnd ? kScales[s0 + 2u] : 0.f,
+                           blk.tok0 + 2u < sparseEnd ? kScales[s0 + 4u] : 0.f,
+                           blk.tok0 + 3u < sparseEnd ? kScales[s0 + 6u] : 0.f);
+        valScales = float4(blk.tok0 + 0u < sparseEnd ? vScales[s0 + 0u] : 0.f,
+                           blk.tok0 + 1u < sparseEnd ? vScales[s0 + 2u] : 0.f,
+                           blk.tok0 + 2u < sparseEnd ? vScales[s0 + 4u] : 0.f,
+                           blk.tok0 + 3u < sparseEnd ? vScales[s0 + 6u] : 0.f);
+      }
     }
     const uint attending = blk.held ? (blk.raw & 0xFu) : 0u;
     const uint4 toks = blk.tok0 + uint4(0u, 1u, 2u, 3u);
