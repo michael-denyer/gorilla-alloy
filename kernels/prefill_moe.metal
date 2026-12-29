@@ -340,6 +340,8 @@ inline void prefill_moe_gu_silu_impl(device const uchar *gp0, device const uchar
       for (ushort j = 0; j < 4; ++j) sm[j] = F::loadMeta(um2 + 8u * j * F::MB);
       for (uint jg = 0; jg < 8u; ++jg) {
         const uint g = u * 8u + jg;
+        const uint4 v0 = x00[g * 4u];
+        const uint4 v1 = x01[g * 4u];
         device const uchar *g0 = c0 + ulong(g) * kPmTileRows * F::P0;
         device const uchar *g1 = c1 + ulong(g) * kPmTileRows * F::P1;
 #pragma unroll
@@ -350,8 +352,6 @@ inline void prefill_moe_gu_silu_impl(device const uchar *gp0, device const uchar
           for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
         }
         {
-          const uint4 v0 = x00[g * 4u];
-          const uint4 v1 = x01[g * 4u];
           const bfloat4 a0 = as_type<bfloat4>(v0.xy), a1 = as_type<bfloat4>(v1.xy);
 #pragma unroll
           for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a1[i];
@@ -589,6 +589,8 @@ inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *d
       for (ushort j = 0; j < 4; ++j) sm[j] = F::loadMeta(um + 8u * j * F::MB);
       for (uint jg = 0; jg < 8u; ++jg) {
         const uint g = u * 8u + jg;
+        const uint4 v0 = p00[g * 4u];
+        const uint4 v1 = p01[g * 4u];
         device const uchar *g0 = c0 + ulong(g) * kPmTileRows * F::P0;
         device const uchar *g1 = c1 + ulong(g) * kPmTileRows * F::P1;
 #pragma unroll
@@ -599,8 +601,6 @@ inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *d
           for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
         }
         {
-          const uint4 v0 = p00[g * 4u];
-          const uint4 v1 = p01[g * 4u];
           const bfloat4 a0 = as_type<bfloat4>(v0.xy), a1 = as_type<bfloat4>(v1.xy);
 #pragma unroll
           for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a1[i];
