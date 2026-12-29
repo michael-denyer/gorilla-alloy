@@ -55,7 +55,7 @@ jobs:
         with:
           persist-credentials: false
       # actionlint runs the shellcheck on PATH over every `run:` block, so its version is pinned too.
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: prek@0.6.0,shellcheck@0.11.0
       # Dependabot bumps the hook but cannot bump the archive in gitleaks.yml.
