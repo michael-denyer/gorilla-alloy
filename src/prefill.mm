@@ -290,14 +290,17 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   uint64_t moeOff = 0;
   const uint64_t offRouterLogits = moeOff; moeOff += align256(R * 256 * 4ull);
   const uint64_t offIds = moeOff; moeOff += align256(R * 8 * 4ull);
-  const uint64_t offRouteW = moeOff; moeOff += align256(R * 8 * 4ull);
-  const uint64_t offSharedGate = moeOff; moeOff += align256(R * 4ull);
   const uint64_t offExpSlots = moeOff; moeOff += align256(R * 8 * 4ull);
   const uint64_t offExpSlotRows = moeOff; moeOff += align256(R * 8 * 4ull);
   const uint64_t offExpActBf = moeOff; moeOff += align256(R * 8 * 512 * 2ull);
+  // Keep expOutBf/sharedOutBf/routeW/sharedGate strictly past nCodes+nScales (0..18 MiB) so
+  // prefill_moe_combine_hc_norm_q8_codes can read them while writing nCodes/nScales race-free.
+  moeOff = std::max(moeOff, offNScales + align256(R * (8192ull / 32ull) * 4ull));
   const uint64_t offExpOutBf = moeOff; moeOff += align256(R * 8 * 2048 * 2ull);
   const uint64_t offSharedActBf = moeOff; moeOff += align256(R * 512 * 2ull);
   const uint64_t offSharedOutBf = moeOff; moeOff += align256(R * 2048 * 2ull);
+  const uint64_t offRouteW = moeOff; moeOff += align256(R * 8 * 4ull);
+  const uint64_t offSharedGate = moeOff; moeOff += align256(R * 4ull);
 
   const uint64_t maxStageBytes = std::max({hcOff, pleOff, gdnOff, attnOff, moeOff});
   stageArena_ = g.allocScratch(maxStageBytes, "pf-stage-arena");
@@ -378,6 +381,13 @@ void Prefill::hcNorm(Encoder &enc, const HyperWeights &h, uint32_t rows, bool co
                                                                            : "prefill_hc_norm_f32";
   enc.dispatch(kern, {streams_, h.norm, h.inject.buffer ? h.inject : streams_, nBf_, wNew, branchBf_, wPrev},
                sz(rows), sz(1024), &a, sizeof a);
+}
+
+void Prefill::moeCombineHcNorm(Encoder &enc, const HyperWeights &h, uint32_t rows, BufView wPrev, BufView wNew) {
+  enc.dispatch("prefill_moe_combine_hc_norm_q8_codes",
+               {streams_, h.norm, h.inject, nCodes_, nScales_, wNew, wPrev,
+                expOutBf_, routeW_, sharedOutBf_, sharedGate_},
+               sz(rows), sz(1024), &rows, sizeof rows);
 }
 
 void Prefill::hcDownUp(Encoder &enc, const HyperWeights &h, uint32_t rows) {
@@ -534,7 +544,7 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
   dispatchDense(enc, fromDense(w.o), gOutBf_, branchBf_, rows, 4096u, 2048u, false, &act);
 }
 
-void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows) {
+void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine) {
   const LayerWeights &w = eng_.layers[L];
   // 1. Exact BF16 -> FP32 router.
   if (rows <= 256u) {
@@ -611,9 +621,10 @@ void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows) {
                          tileBuf_, (kPrefillTileR32Args + kPrefillTileDownX) * sizeof(uint32_t), sz(64));
   }
 
-  // 7. Combine routed + shared -> branchBf_.
-  enc.dispatchThreads("prefill_moe_combine", {expOutBf_, routeW_, sharedOutBf_, sharedGate_, branchBf_},
-                      sz(512u, rows), sz(256, 1));
+  // 7. Combine routed + shared -> branchBf_ (skipped when fused into next layer's hc_norm_q8_codes).
+  if (!skipCombine)
+    enc.dispatchThreads("prefill_moe_combine", {expOutBf_, routeW_, sharedOutBf_, sharedGate_, branchBf_},
+                        sz(512u, rows), sz(256, 1));
 }
 
 void Prefill::ple(Encoder &enc, uint32_t pos0, uint32_t rows) {
@@ -642,10 +653,15 @@ void Prefill::ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t c
   const BufView tokChunk{allTokens_.buffer, allTokens_.offset + uint64_t(pos0) * 4ull, nullptr};
   enc.dispatchThreads("prefill_hc_init", {eng_.embedding.view, tokChunk, streams_}, sz(2048, rows), sz(256, 1),
                       &vocab, sizeof vocab);
+  bool prevCombFused = false;
   for (uint32_t L = 0; L < Engine::kLayers; ++L) {
     if (L == 1) ple(enc, pos0, rows);
     const LayerWeights &w = eng_.layers[L];
-    hcNorm(enc, w.mixerHyper, rows, L >= 2, w1_, w0_);
+    if (prevCombFused)
+      moeCombineHcNorm(enc, w.mixerHyper, rows, w1_, w0_);
+    else
+      hcNorm(enc, w.mixerHyper, rows, L >= 2, w1_, w0_);
+    prevCombFused = false;
     hcDownUp(enc, w.mixerHyper, rows);
     if (wantCaptures && L >= 20 && L <= 36 && (L % 4) == 0) {
       const uint32_t slot = (L - 20) / 4;
@@ -668,7 +684,10 @@ void Prefill::ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t c
     }
     hcNorm(enc, w.ffnHyper, rows, true, w0_, w1_);
     hcDownUp(enc, w.ffnHyper, rows);
-    moe(enc, L, rows);
+    const bool fuseCombHc = (L >= 1u && L + 1u < Engine::kLayers &&
+                             useHcI8(eng_.layers[L + 1u].mixerHyper, rows));
+    moe(enc, L, rows, fuseCombHc);
+    prevCombFused = fuseCombHc;
     if (L == 0) enc.dispatchThreads("prefill_hc_combine", {streams_, branchBf_, w1_}, sz(2048, rows), sz(256, 1));
     if (L == 1 || L == 20) enc.flush();
   }

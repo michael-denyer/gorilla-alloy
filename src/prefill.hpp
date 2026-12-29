@@ -49,10 +49,11 @@ private:
   void ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t convInHalf, uint32_t qsaPendHalf, bool isFinal,
                    bool wantCaptures, bool allRowsHead = false);
   void hcNorm(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combine, BufView wPrev, BufView wNew);
+  void moeCombineHcNorm(Encoder &enc, const HyperWeights &h, uint32_t rows, BufView wPrev, BufView wNew);
   void hcDownUp(Encoder &enc, const HyperWeights &h, uint32_t rows);
   void gdn(Encoder &enc, uint32_t L, uint32_t rows, uint32_t convInHalf);
   void attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, uint32_t qsaPendHalf);
-  void moe(Encoder &enc, uint32_t L, uint32_t rows);
+  void moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine = false);
   void ple(Encoder &enc, uint32_t pos0, uint32_t rows);
 
   Engine &eng_;
