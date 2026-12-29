@@ -1,4 +1,4 @@
-// Splash-style staged INT8 prefill dense kernels for Q5_K (13) and IQ4_XS (23).
+// Splash-style staged INT8 prefill dense kernels for Q8_0 (8), Q5_K (13), and IQ4_XS (23).
 //
 // Each threadgroup (128 threads = 4 SGs) double-buffers one 256-input superblock
 // (8 groups of 32 inputs x 32 output columns = 9 KiB/stage) in threadgroup memory
@@ -85,12 +85,17 @@ struct WeightStage {
 
 template <uint TYPE>
 __attribute__((always_inline)) inline void stage_superblock(
-    threadgroup WeightStage &stage, device const uchar *p0, device const uchar *p1,
+    threadgroup uint2 *codes, threadgroup float *scales,
+    device const uchar *p0, device const uchar *p1,
     device const uchar *meta, uint sg, ushort lane) {
-  threadgroup uint2 *codes = reinterpret_cast<threadgroup uint2 *>(stage.codes);
-  threadgroup float *scales = reinterpret_cast<threadgroup float *>(stage.scales);
   for (uint h = sg; h < kStageGroups; h += kStack) {
-    if constexpr (TYPE == GGML_IQ4_XS) {
+    if constexpr (TYPE == GGML_Q8_0) {
+      device const uint2 *w = reinterpret_cast<device const uint2 *>(p0 + h * 64u * 32u);
+#pragma unroll
+      for (ushort x = 0u; x < 4u; ++x)
+        codes[h * 128u + (lane & 7u) * 16u + x * 4u + (lane >> 3)] = w[x];
+      scales[h * kFragN + lane] = float(*reinterpret_cast<device const half *>(meta + h * 64u * 2u));
+    } else if constexpr (TYPE == GGML_IQ4_XS) {
       const uint4 w = *reinterpret_cast<device const uint4 *>(p0 + h * 64u * 16u);
       constant const ushort *pairs = kIQ4Pairs.entries;
 #pragma unroll
@@ -173,6 +178,10 @@ inline void run_staged_i8(device const uint4 *codes, device const float4 *scales
                           device const uchar *p0, device const uchar *p1, device const uchar *meta,
                           device bfloat *Y, constant PrefillI8DenseArgs &a,
                           uint2 tg, uint sg, ushort lane, threadgroup WeightStage *stages) {
+  constexpr uint kP0 = (TYPE == GGML_Q8_0) ? 32u : 16u;
+  constexpr uint kP1 = (TYPE == GGML_Q5_K) ? 4u : 0u;
+  constexpr uint kMB = (TYPE == GGML_Q5_K) ? 16u : ((TYPE == GGML_IQ4_XS) ? 8u : 2u);
+  constexpr uint kMetaGroups = (TYPE == GGML_Q8_0) ? 1u : 8u;
   constexpr auto desc = matmul2d_descriptor(kFragRows, kFragN, kFragK, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
   constexpr auto descSet = matmul2d_descriptor(kFragRows, kFragN, kFragK, false, true, false,
@@ -203,10 +212,10 @@ inline void run_staged_i8(device const uint4 *codes, device const float4 *scales
 
   const uint ptile = col0 >> 6;
   const uint prBase = col0 & 63u;
-  device const uchar *w0 = p0 + (ulong(ptile) * groups * 64u + prBase + lane) * 16u;
-  device const uchar *w1 = p1 + (ulong(ptile) * groups * 64u + prBase + lane) * 4u;
-  const uint metaBytes = (TYPE == GGML_IQ4_XS) ? 8u : 16u;
-  device const uchar *wm = meta + (ulong(ptile) * steps * 64u + prBase + lane) * metaBytes;
+  device const uchar *w0 = p0 + (ulong(ptile) * groups * 64u + prBase + lane) * kP0;
+  device const uchar *w1 = p1 + (ulong(ptile) * groups * 64u + prBase + lane) * kP1;
+  const uint metaUnits = groups / kMetaGroups;
+  device const uchar *wm = meta + (ulong(ptile) * metaUnits * 64u + prBase + lane) * kMB;
 
   device const uint4 *headers = reinterpret_cast<device const uint4 *>(meta) +
                                 ulong(ptile) * steps * 64u + prBase + y;
@@ -216,10 +225,11 @@ inline void run_staged_i8(device const uint4 *codes, device const float4 *scales
   units += (ulong(tile) * nUnits) * 8u + y;
 
   const auto lookUp = [&](uint step) __attribute__((always_inline)) {
-    stage_superblock<TYPE>(stages[step & 1u],
-                           w0 + ulong(step) * (kStageGroups * 64u * 16u),
-                           w1 + ulong(step) * (kStageGroups * 64u * 4u),
-                           wm + ulong(step) * (64u * metaBytes),
+    stage_superblock<TYPE>(reinterpret_cast<threadgroup uint2 *>(stages[step & 1u].codes),
+                           reinterpret_cast<threadgroup float *>(stages[step & 1u].scales),
+                           w0 + ulong(step) * (kStageGroups * 64u * kP0),
+                           w1 + ulong(step) * (kStageGroups * 64u * kP1),
+                           wm + ulong(step) * ((kStageGroups / kMetaGroups) * 64u * kMB),
                            sg, lane);
   };
   const auto put = [&](uint4 b0, uint4 b1, uint2 av, int t) __attribute__((always_inline)) {
@@ -245,26 +255,29 @@ inline void run_staged_i8(device const uint4 *codes, device const float4 *scales
     threadgroup const WeightStage &stage = stages[step & 1u];
     threadgroup const uint4 *weights = stage.codes + (y * 4u + x) * 2u;
     threadgroup const float4 *runs = stage.scales + x;
+    struct ActRows { uint4 t0, t1; float4 sa; };
+    ActRows nxt = {codes[step * kStageGroups * 64u], codes[step * kStageGroups * 64u + 1u],
+                   scales[step * kStageGroups * 8u]};
 #pragma clang loop unroll(disable)
     for (int pair = 0; pair < int(kStageGroups); pair += 2) {
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
         const int h = pair + i;
         const uint at = step * kStageGroups + uint(h);
-        const uint4 t0 = codes[at * 64u];
-        const uint4 t1 = codes[at * 64u + 1u];
-        const float4 sa = scales[at * 8u];
+        const ActRows own = nxt;
         const uint4 b0 = weights[h * 64];
         const uint4 b1 = weights[h * 64 + 1];
+        const uint atN = min(at + 1u, groups - 1u);
+        nxt = {codes[atN * 64u], codes[atN * 64u + 1u], scales[atN * 8u]};
         const float4 s0 = runs[h * 8];
         const float4 s1 = runs[h * 8 + 4];
-        multiply(b0, b1, t0, 0, true);
-        multiply(b0, b1, t1, 1, false);
+        multiply(b0, b1, own.t0, 0, true);
+        multiply(b0, b1, own.t1, 1, false);
 #pragma unroll
         for (int e = 0; e < kElements; ++e) {
           const float sw = (e >= 8 ? s1 : s0)[e & 3];
-          sums[0][e] = fma(sa[(e >> 2) & 1] * sw, float(acc0[e]), sums[0][e]);
-          sums[1][e] = fma(sa[2 + ((e >> 2) & 1)] * sw, float(acc1[e]), sums[1][e]);
+          sums[0][e] = fma(own.sa[(e >> 2) & 1] * sw, float(acc0[e]), sums[0][e]);
+          sums[1][e] = fma(own.sa[2 + ((e >> 2) & 1)] * sw, float(acc1[e]), sums[1][e]);
         }
       }
     }
@@ -388,4 +401,20 @@ kernel void prefill_dense_i8_23(device const uint4 *codes [[buffer(0)]],
                                 uint lane [[thread_index_in_simdgroup]]) {
   threadgroup pi8::WeightStage stages[2];
   pi8::run_staged_i8<GGML_IQ4_XS>(codes, scales, terms, units, p0, p1, meta, Y, a, tg, sg, ushort(lane), stages);
+}
+
+kernel void prefill_dense_i8_8(device const uint4 *codes [[buffer(0)]],
+                               device const float4 *scales [[buffer(1)]],
+                               device const half4 *terms [[buffer(2)]],
+                               device const float4 *units [[buffer(3)]],
+                               device const uchar *p0 [[buffer(4)]],
+                               device const uchar *p1 [[buffer(5)]],
+                               device const uchar *meta [[buffer(6)]],
+                               device bfloat *Y [[buffer(7)]],
+                               constant PrefillI8DenseArgs &a [[buffer(8)]],
+                               uint2 tg [[threadgroup_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup pi8::WeightStage stages[2];
+  pi8::run_staged_i8<GGML_Q8_0>(codes, scales, terms, units, p0, p1, meta, Y, a, tg, sg, ushort(lane), stages);
 }

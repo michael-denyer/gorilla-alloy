@@ -59,7 +59,7 @@ bool useSg2(uint32_t rows) {
   return rem != 0u && rem <= 32u;
 }
 
-bool isStagedI8Type(uint32_t t) { return t == GGML_Q5_K || t == GGML_IQ4_XS; }
+bool isStagedI8Type(uint32_t t) { return t == GGML_Q5_K || t == GGML_IQ4_XS || t == GGML_Q8_0; }
 
 struct I8ActViews {
   BufView codes, scales, terms, units;
@@ -502,20 +502,14 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
   const uint32_t lastGrp = needSparse ? ((endPos - 1u) >> 2) : 0u;
   const uint32_t nGrps = needSparse ? (lastGrp - firstGrp + 1u) : 0u;
   const PrefillAttnArgs aa{pos0, rows, denseRows, sparse0, firstGrp, nGrps, endPos / kQsaBlock, qsaMaskWords_};
-  if (needSparse) {
-    enc.dispatch("prefill_attn_prepare_q8q",
-                 {Q_, K_, V_, w.qNorm, w.kNorm, eng_.invFreq, qOut_, qCodes_, qScales_,
-                  st.kCodes, st.kScales, st.vCodes, st.vScales},
-                 sz(rows, 18), sz(32), &aa, sizeof aa);
-  } else {
-    enc.dispatch("prefill_attn_prepare",
-                 {Q_, K_, V_, w.qNorm, w.kNorm, eng_.invFreq, qOut_, st.kCodes, st.kScales, st.vCodes, st.vScales},
-                 sz(rows, 18), sz(32), &aa, sizeof aa);
-  }
+  enc.dispatch("prefill_attn_prepare_q8q",
+               {Q_, K_, V_, w.qNorm, w.kNorm, eng_.invFreq, qOut_, qCodes_, qScales_,
+                st.kCodes, st.kScales, st.vCodes, st.vScales},
+               sz(rows, 18), sz(32), &aa, sizeof aa);
   if (denseRows > 0u) {
-    enc.dispatch("prefill_attn_causal",
-                 {qOut_, Q_, st.kCodes, st.kScales, st.vCodes, st.vScales, gOutBf_},
-                 sz(ceilDiv(denseRows, 2u), 2, 2), sz(32), &aa, sizeof aa);
+    enc.dispatch("prefill_attn_causal_q8q",
+                 {qCodes_, qScales_, Q_, st.kCodes, st.kScales, st.vCodes, st.vScales, gOutBf_},
+                 sz(ceilDiv(denseRows, 4u), 2), sz(256), &aa, sizeof aa);
   }
   if (needSparse) {
     enc.dispatch("prefill_attn_sparse_list",

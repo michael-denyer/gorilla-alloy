@@ -297,12 +297,254 @@ kernel void prefill_attn_causal(device const bfloat *qIn [[buffer(0)]], device c
   }
 }
 
-// Build ascending union block lists for 4-row groups aligned to absolute position (g = pos >> 2)
-// directly from per-row QSA bitmaps (zero atomics, zero scattering).
-// Entry encoding: (blk << 4) | rowMask (bit lr in 0..3 means pos = g*4 + lr attends to block blk).
-// Open partial block g is unconditionally included for active rows with lr < 3 (partialLen = lr + 1);
-// for lr == 3 block g is complete and only included if row 3 selected it in masks.
-// Grid: (nGrps), Group: (256).
+template <class T>
+__attribute__((always_inline)) inline void pa_i8_put(thread T &ct, int base, uint word) {
+  const char4 b = as_type<char4>(word);
+  *reinterpret_cast<thread char2 *>(&ct[base]) = b.xy;
+  *reinterpret_cast<thread char2 *>(&ct[base + 2]) = b.zw;
+}
+
+// INT8-query TG-staged causal attention: 4 query rows x 8 GQA heads (M=32), 8 SGs (256 threads).
+// Each outer step processes Tokens=128 contiguous causal keys:
+//   - QK: each SG scores its own 16 keys with int8xint8->int32 matmul2d(32,16,32) (zero cross-SG reduction!)
+// INT8-query TG-staged causal attention: 4 query rows x 8 GQA heads (M=32), 8 SGs (256 threads).
+// Total TG memory: 27.1 KiB (q 8 KiB + V stage 8 KiB + half weights 8 KiB + scalars ~3.1 KiB).
+// Each outer step processes Tokens=128 contiguous causal keys:
+//   - QK: ALL 8 SGs score 16 keys each directly from L2-cached kCodes using int8xint8->int32 matmul2d(32,16,32).
+//   - Online softmax: computed directly in-register with 8-SG max/sum reduction (zero scratch.scores!).
+//   - PV: ALL 8 SGs update 32 output dims each with halfxint8->float matmul2d(32,32,32) over uint4-staged V.
+// Grid: (ceil(maxRows/4), 2 kvHeads), Group: (256).
+kernel void prefill_attn_causal_q8q(device const char *qCodes [[buffer(0)]], device const float *qScales [[buffer(1)]],
+                                    device const bfloat *Qraw [[buffer(2)]], device const char *kCodes [[buffer(3)]],
+                                    device const float *kScales [[buffer(4)]], device const char *vCodes [[buffer(5)]],
+                                    device const float *vScales [[buffer(6)]], device bfloat *gOutBf [[buffer(7)]],
+                                    constant PrefillAttnArgs &a [[buffer(8)]],
+                                    uint2 tg [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr ushort M = 32u, D = 256u, Slice = 32u, Tokens = 128u, StageTokens = 32u;
+  struct Scratch {
+    int8_t q[M * D];               // 8 KiB
+    int8_t stage[StageTokens * D]; // 8 KiB (V stage)
+    bfloat weights[M * Tokens];  // 8 KiB
+    float maxes[M];              // 128 B
+    float sums[M];               // 128 B
+    float scales[M];             // 128 B
+    float reduced[8u * M];       // 1 KiB (max / rescale)
+    float sumRed[8u * M];        // 1 KiB (sum)
+    float kSc[Tokens];           // 512 B
+    float vSc[Tokens];           // 512 B
+  };
+  threadgroup Scratch scratch;
+  const uint rBase = tg.x * 4u;
+  if (rBase >= a.maxRows) return;
+  const uint kh = tg.y;
+  const uint nRows = min(4u, a.maxRows - rBase);
+  const uint endPos = a.pos0 + rBase + nRows;
+  const ulong qKhBase = ulong(kh) * (a.rows + 6u);
+
+  {
+    const uint row = tid >> 3;
+    const uint part = tid & 7u;
+    const uint lr = row >> 3;
+    const uint qg = row & 7u;
+    const uint rLoc = rBase + min(lr, nRows - 1u);
+    const ulong qRow = qKhBase + ulong(rLoc + 3u);
+    threadgroup uint4 *dst = reinterpret_cast<threadgroup uint4 *>(scratch.q + row * D) + part * 2u;
+    if (lr < nRows) {
+      device const uint4 *src =
+          reinterpret_cast<device const uint4 *>(qCodes + qRow * 2048u + qg * D) + part * 2u;
+      dst[0] = src[0];
+      dst[1] = src[1];
+    } else {
+      dst[0] = uint4(0u);
+      dst[1] = uint4(0u);
+    }
+    if (tid < M) {
+      const uint lr2 = tid >> 3;
+      const uint qg2 = tid & 7u;
+      const uint rLoc2 = rBase + min(lr2, nRows - 1u);
+      scratch.scales[tid] = lr2 < nRows ? (qScales[(qKhBase + ulong(rLoc2 + 3u)) * 8u + qg2] * kAttnScale) : 0.f;
+      scratch.maxes[tid] = -INFINITY;
+      scratch.sums[tid] = 0.f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr auto qkDesc = matmul2d_descriptor(M, 16, Slice, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto pvDesc = matmul2d_descriptor(M, 32, StageTokens, false, false, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qkDesc, execution_simdgroup> qk;
+  matmul2d<pvDesc, execution_simdgroup> pv;
+  const auto qSlice = [&](ushort dim) __attribute__((always_inline)) {
+    return tensor(scratch.q + dim, extents<int, Slice, M>(), array<int, 2>{1, D});
+  };
+  const auto wSlice = [&](ushort st) __attribute__((always_inline)) {
+    return tensor(scratch.weights + st * StageTokens, extents<int, StageTokens, M>(), array<int, 2>{1, Tokens});
+  };
+  auto vSlice = tensor(scratch.stage + sg * 32u, extents<int, 32, StageTokens>(), array<int, 2>{1, D});
+  auto running = pv.template get_destination_cooperative_tensor<decltype(wSlice(0)), decltype(vSlice), float>();
+#pragma unroll
+  for (ushort e = 0; e < M; ++e) running[e] = 0.f;
+
+  const auto stageV = [&](uint tokStart) __attribute__((always_inline)) {
+    const uint row = tid >> 3;
+    const uint piece = tid & 7u;
+    const uint gTok = tokStart + row;
+    threadgroup uint4 *dst = reinterpret_cast<threadgroup uint4 *>(scratch.stage + row * D) + piece * 2u;
+    if (gTok < endPos) {
+      device const uint4 *src =
+          reinterpret_cast<device const uint4 *>(vCodes + (ulong(gTok) * kAttnKvHeads + kh) * D) + piece * 2u;
+      dst[0] = src[0];
+      dst[1] = src[1];
+    } else {
+      dst[0] = uint4(0u);
+      dst[1] = uint4(0u);
+    }
+  };
+
+  const ushort2 xy = pa_lane_xy(ushort(lane));
+  const ushort x = xy.x, y = xy.y;
+
+  for (uint base = 0u; base < endPos; base += Tokens) {
+    if (tid < Tokens) {
+      const uint gTok = base + tid;
+      scratch.kSc[tid] = gTok < endPos ? kScales[ulong(gTok) * kAttnKvHeads + kh] : 0.f;
+      scratch.vSc[tid] = gTok < endPos ? vScales[ulong(gTok) * kAttnKvHeads + kh] : 0.f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tok0 = base + sg * 16u;
+    auto kSample = qk.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto scAcc = qk.template get_destination_cooperative_tensor<decltype(qSlice(0)), decltype(kSample), int32_t>();
+#pragma unroll
+    for (ushort e = 0u; e < 16u; ++e) scAcc[e] = 0;
+    if (tok0 < endPos) {
+      const uint gNear = tok0 + y;
+      const uint gFar = gNear + 8u;
+      const bool okNear = gNear < endPos;
+      const bool okFar = gFar < endPos;
+      const ulong bNear = (ulong(gNear) * kAttnKvHeads + kh) * D;
+      const ulong bFar = (ulong(gFar) * kAttnKvHeads + kh) * D;
+#pragma unroll
+      for (ushort dim = 0u; dim < D; dim += Slice) {
+        auto keys = qk.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        const uint c0 = dim + x, c1 = c0 + 16u;
+        pa_i8_put(keys, 0, okNear ? *reinterpret_cast<device const uint *>(kCodes + bNear + c0) : 0u);
+        pa_i8_put(keys, 4, okFar  ? *reinterpret_cast<device const uint *>(kCodes + bFar + c0)  : 0u);
+        pa_i8_put(keys, 8, okNear ? *reinterpret_cast<device const uint *>(kCodes + bNear + c1) : 0u);
+        pa_i8_put(keys, 12, okFar ? *reinterpret_cast<device const uint *>(kCodes + bFar + c1)  : 0u);
+        auto qs = qSlice(dim);
+        qk.run(qs, keys, scAcc);
+      }
+    }
+
+    float fsc[16];
+    float rMax[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+#pragma unroll
+    for (ushort e = 0u; e < 16u; ++e) {
+      const auto idx = scAcc.get_multidimensional_index(e);
+      const uint row = idx[1];
+      const uint tLoc = sg * 16u + idx[0];
+      const uint gTok = base + tLoc;
+      const uint pos = a.pos0 + rBase + (row >> 3);
+      const float v = (gTok < endPos && gTok <= pos)
+                          ? (float(scAcc[e]) * scratch.scales[row] * scratch.kSc[tLoc])
+                          : -INFINITY;
+      fsc[e] = v;
+      rMax[row >> 3] = max(rMax[row >> 3], v);
+    }
+#pragma unroll
+    for (uint s = 0u; s < 4u; ++s) {
+      float mx = max(rMax[s], simd_shuffle_xor(rMax[s], 1));
+      mx = max(mx, simd_shuffle_xor(mx, 8));
+      if ((lane & 9u) == 0u) scratch.reduced[sg * M + y + s * 8u] = mx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < M) {
+      float mx = scratch.reduced[tid];
+#pragma unroll
+      for (uint gIdx = 1u; gIdx < 8u; ++gIdx) mx = max(mx, scratch.reduced[gIdx * M + tid]);
+      const float oldMax = scratch.maxes[tid];
+      const float nm = max(oldMax, mx);
+      const float rs = (oldMax == -INFINITY || nm == oldMax) ? 1.f : fast::exp(oldMax - nm);
+      scratch.maxes[tid] = nm;
+      scratch.sums[tid] *= rs;
+      scratch.reduced[tid] = rs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float newMaxArr[4];
+#pragma unroll
+    for (uint s = 0u; s < 4u; ++s) newMaxArr[s] = scratch.maxes[y + s * 8u];
+    float rSum[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (ushort e = 0u; e < 16u; ++e) {
+      const auto idx = scAcc.get_multidimensional_index(e);
+      const uint row = idx[1];
+      const uint slot = row >> 3;
+      const uint tLoc = sg * 16u + idx[0];
+      const float w = fsc[e] == -INFINITY ? 0.f : fast::exp(fsc[e] - newMaxArr[slot]);
+      rSum[slot] += w;
+      scratch.weights[row * Tokens + tLoc] = bfloat(w * scratch.vSc[tLoc]);
+    }
+#pragma unroll
+    for (uint s = 0u; s < 4u; ++s) {
+      float sm = rSum[s] + simd_shuffle_xor(rSum[s], 1);
+      sm += simd_shuffle_xor(sm, 8);
+      if ((lane & 9u) == 0u) scratch.sumRed[sg * M + y + s * 8u] = sm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma unroll
+    for (ushort e = 0u; e < M; ++e) {
+      const auto idx = running.get_multidimensional_index(e);
+      running[e] *= scratch.reduced[idx[1]];
+    }
+    if (tid < M) {
+      float tot = scratch.sums[tid];
+#pragma unroll
+      for (uint gIdx = 0u; gIdx < 8u; ++gIdx) tot += scratch.sumRed[gIdx * M + tid];
+      scratch.sums[tid] = tot;
+    }
+
+#pragma unroll
+    for (ushort st = 0u; st < 4u; ++st) {
+      if (base + st * StageTokens >= endPos) break;
+      stageV(base + st * StageTokens);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      auto wt = wSlice(st);
+      pv.run(wt, vSlice, running);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+#pragma unroll
+  for (ushort e = 0u; e < M; e += 4u) {
+    const auto idx = running.get_multidimensional_index(e);
+    const uint row = idx[1];
+    const uint lr = row >> 3;
+    if (lr >= nRows) continue;
+    const uint r = rBase + lr;
+    const uint qh = kh * kAttnGqa + (row & 7u);
+    const uint col = sg * 32u + idx[0];
+    const float denom = scratch.sums[row];
+    const bfloat4 gate = *reinterpret_cast<device const bfloat4 *>(
+        Qraw + ulong(r) * 8192u + ulong(qh) * 512u + kAttnHeadDim + col);
+    bfloat4 out;
+#pragma unroll
+    for (ushort i = 0; i < 4u; ++i) {
+      const float val = float(bfloat(denom > 0.f ? running[e + i] / denom : 0.f));
+      out[i] = bfloat(val * pa_sigm(float(gate[i])));
+    }
+    *reinterpret_cast<device bfloat4 *>(gOutBf + ulong(r) * 4096u + ulong(qh) * kAttnHeadDim + col) = out;
+  }
+}
+
+// Build ascending union block lists for 4-row groups aligned to absolute position (g = pos >> 2).
 kernel void prefill_attn_sparse_list(device const uint *masks [[buffer(0)]],
                                      device uint *lists [[buffer(1)]],
                                      device uint *counts [[buffer(2)]],
