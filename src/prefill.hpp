@@ -18,7 +18,7 @@ public:
   using CaptureCallback = std::function<void(Encoder &enc, BufView captures, uint32_t rows)>;
 
   static constexpr uint32_t kMaxChunk = 2048;
-  static constexpr uint32_t kGdnBlock = 32;
+  static constexpr uint32_t kGdnBlock = 16;
   static constexpr uint32_t kMaxBlocks = kMaxChunk / kGdnBlock;
 
   static bool enabled(const Engine &eng);
@@ -62,8 +62,7 @@ private:
 
   // Per-chunk scratch (allocated for kMaxChunk rows, 16-row aligned).
   BufView streams_, nBf_, lowBf_, hcPart_, hcDone_, xBf_, branchBf_, w0_, w1_;
-  BufView P_, BA_, qGdn_, kGdn_, vGdn_, logDecay_, beta_, oGdn_, hOutBf_;
-  BufView gdnW_, gdnU_, gdnM_, gdnG_, gdnGte_, gdnGend_;
+  BufView P_, BA_, gdnKq_, vGdn_, decay_, beta_, oGdn_, hOutBf_, gdnSol_;
   BufView Q_, K_, V_, qOut_, gOutBf_;
   BufView qsaQ_, qsaK_, qsaQBf_, qsaScores_, qsaSel_;
   BufView qsaUnionLists_, qsaUnionCounts_;

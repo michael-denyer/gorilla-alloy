@@ -191,19 +191,13 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   uint64_t gdnOff = 0;
   const uint64_t offP = gdnOff; gdnOff += align256(R * 12288 * 2ull);
   const uint64_t offBA = gdnOff; gdnOff += align256(R * 64 * 2ull);
-  const uint64_t offQGdn = gdnOff; gdnOff += align256(R * 2048 * 2ull);
-  const uint64_t offKGdn = gdnOff; gdnOff += align256(R * 2048 * 2ull);
+  const uint64_t offGdnKq = gdnOff; gdnOff += align256(B * 16ull * 2ull * kGdnBlock * 128ull * 2ull);
   const uint64_t offVGdn = gdnOff; gdnOff += align256(R * 4096 * 2ull);
-  const uint64_t offLogDecay = gdnOff; gdnOff += align256(R * 32 * 4ull);
+  const uint64_t offDecay = gdnOff; gdnOff += align256(R * 32 * 4ull);
   const uint64_t offBeta = gdnOff; gdnOff += align256(R * 32 * 2ull);
   const uint64_t offOGdn = gdnOff; gdnOff += align256(R * 4096 * 2ull);
   const uint64_t offHOutBf = gdnOff; gdnOff += align256(R * 4096 * 2ull);
-  const uint64_t offGdnW = gdnOff; gdnOff += align256(B * 32 * kGdnBlock * 128 * 2ull);
-  const uint64_t offGdnU = gdnOff; gdnOff += align256(B * 32 * kGdnBlock * 128 * 2ull);
-  const uint64_t offGdnM = gdnOff; gdnOff += align256(B * 32 * kGdnBlock * kGdnBlock * 4ull);
-  const uint64_t offGdnG = gdnOff; gdnOff += align256(B * 32 * kGdnBlock * 4ull);
-  const uint64_t offGdnGte = gdnOff; gdnOff += align256(B * 32 * kGdnBlock * 4ull);
-  const uint64_t offGdnGend = gdnOff; gdnOff += align256(B * 32 * 4ull);
+  const uint64_t offGdnSol = gdnOff; gdnOff += align256(B * 32ull * kPrefillGdnSolBytes);
 
   uint64_t attnOff = 0;
   const uint64_t offQ = attnOff; attnOff += align256(R * 8192 * 2ull);
@@ -251,19 +245,13 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
 
   P_ = slice(stageArena_, offP);
   BA_ = slice(stageArena_, offBA);
-  qGdn_ = slice(stageArena_, offQGdn);
-  kGdn_ = slice(stageArena_, offKGdn);
+  gdnKq_ = slice(stageArena_, offGdnKq);
   vGdn_ = slice(stageArena_, offVGdn);
-  logDecay_ = slice(stageArena_, offLogDecay);
+  decay_ = slice(stageArena_, offDecay);
   beta_ = slice(stageArena_, offBeta);
   oGdn_ = slice(stageArena_, offOGdn);
   hOutBf_ = slice(stageArena_, offHOutBf);
-  gdnW_ = slice(stageArena_, offGdnW);
-  gdnU_ = slice(stageArena_, offGdnU);
-  gdnM_ = slice(stageArena_, offGdnM);
-  gdnG_ = slice(stageArena_, offGdnG);
-  gdnGte_ = slice(stageArena_, offGdnGte);
-  gdnGend_ = slice(stageArena_, offGdnGend);
+  gdnSol_ = slice(stageArena_, offGdnSol);
 
   Q_ = slice(stageArena_, offQ);
   K_ = slice(stageArena_, offK);
@@ -352,14 +340,14 @@ void Prefill::gdn(Encoder &enc, uint32_t L, uint32_t rows, uint32_t convInHalf) 
   const PrefillGdnArgs ga{rows, nBlocks, 1u, 0};
 
   enc.dispatch("prefill_gdn_conv_prep",
-               {convIn, convOut, P_, BA_, w.ssmConv, w.ssmA, w.ssmDtBias, qGdn_, kGdn_, vGdn_, logDecay_, beta_},
-               sz(16, ceilDiv(rows, 16u)), sz(128), &ga, sizeof ga);
+               {convIn, convOut, P_, BA_, w.ssmConv, w.ssmA, w.ssmDtBias, gdnKq_, vGdn_, decay_, beta_},
+               sz(16, nBlocks), sz(128), &ga, sizeof ga);
   enc.dispatch("prefill_gdn_solve_blocks",
-               {qGdn_, kGdn_, vGdn_, logDecay_, beta_, gdnW_, gdnU_, gdnM_, gdnG_, gdnGte_, gdnGend_},
-               sz(32, nBlocks), sz(128), &ga, sizeof ga);
+               {gdnKq_, decay_, beta_, gdnSol_},
+               sz(16, nBlocks), sz(64), &ga, sizeof ga);
   enc.dispatch("prefill_gdn_scan_blocks",
-               {st.S, qGdn_, kGdn_, gdnW_, gdnU_, gdnM_, gdnG_, gdnGte_, gdnGend_, oGdn_},
-               sz(32, 2), sz(128), &ga, sizeof ga);
+               {st.S, gdnKq_, vGdn_, gdnSol_, oGdn_},
+               sz(256), sz(32), &ga, sizeof ga);
   enc.dispatch("prefill_gdn_norm_gate", {oGdn_, P_, w.ssmNorm, hOutBf_}, sz(rows, 32), sz(32));
   dispatchDense(enc, fromDense(w.ssmOut), hOutBf_, branchBf_, rows, 4096u, 2048u);
 }

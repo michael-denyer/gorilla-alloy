@@ -12,13 +12,16 @@ typedef uint64_t u64;
 
 // Max rows processed in one prefill chunk (aligned to 64).
 #define kPrefillMaxChunk 2048u
-// Sub-chunk size for chunked WY GDN recurrence (32 fits cleanly in TG memory and registers).
-#define kPrefillGdnBlock 32u
+// Sub-chunk size for barrier-free chunked WY GDN recurrence (matches matmul2d(16, 32, 16)).
+#define kPrefillGdnBlock 16u
 // Max expert tiles emitted for one chunk of up to 2048 rows with TILE_M = 32: 16384/32 + 256 = 768.
 #define kPrefillMaxExpTiles 768u
 #define kPrefillMoeTileM 32u
 // For chunks up to this many rows, keep all routed MoE tiles in r16 to avoid sparse r32 waves.
 #define kPrefillMoeForceR16MaxRows 256u
+
+// Bytes per (block, value_head) GDNBlockSolution struct (aligned to 16 bytes).
+#define kPrefillGdnSolBytes 2256u
 
 struct PrefillDenseArgs {
   u32 K;
