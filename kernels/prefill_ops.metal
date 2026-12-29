@@ -140,6 +140,105 @@ kernel void prefill_hc_norm_q8(device bfloat *streams [[buffer(0)]], device cons
   }
 }
 
+// INT8 HC norm (Q8_0 inject): writes ONLY int8 nCodes (half the bytes of nBf) + float nScales.
+// Both hc_down_low_i8_8 and hc_up_mix_sg2_i8_8 consume nCodes/nScales directly — nBf is eliminated!
+// Grid: (rows), Group: (1024).
+kernel void prefill_hc_norm_q8_codes(device bfloat *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
+                                     device const uchar *inject [[buffer(2)]], device char *nCodes [[buffer(3)]],
+                                     device float *nScales [[buffer(4)]], device float *wNew [[buffer(5)]],
+                                     device const bfloat *branchBf [[buffer(6)]],
+                                     device const float *wPrev [[buffer(7)]], constant PrefillHcArgs &a [[buffer(8)]],
+                                     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float scratch[kPStreams][5][8];
+  if (row >= a.rows) return;
+  const uint s = tid >> 8;
+  const uint lt = tid & 255u;
+  const uint sg = lt >> 5;
+  const uint lane = lt & 31u;
+  const uint d0 = lt * 4u;
+  const uint d1 = d0 + 1024u;
+  const uint c0 = s * kPHidden + d0;
+  const uint c1 = s * kPHidden + d1;
+
+  device bfloat4 *st4 = (device bfloat4 *)(streams + ulong(row) * kPWidth);
+  device const float4 *nm4 = (device const float4 *)norm;
+
+  float4 x0 = float4(st4[c0 >> 2]);
+  float4 x1 = float4(st4[c1 >> 2]);
+  const float4 nm0 = nm4[c0 >> 2];
+  const float4 nm1 = nm4[c1 >> 2];
+  if (a.combine) {
+    device const bfloat4 *br4 = (device const bfloat4 *)(branchBf + ulong(row) * kPHidden);
+    const float wp = wPrev[row * kPStreams + s];
+    x0 = x0 + float4(br4[d0 >> 2]) * wp;
+    x1 = x1 + float4(br4[d1 >> 2]) * wp;
+  }
+  const float4 xn0 = x0 * nm0;
+  const float4 xn1 = x1 * nm1;
+  float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+  if (a.inject) {
+    device const uint4 *iq = (device const uint4 *)inject;
+    device const half4 *isc = (device const half4 *)(inject + 32768);
+    const uint4 u0 = iq[c0 >> 2];
+    const uint4 u1 = iq[c1 >> 2];
+    const float4 sc0 = float4(isc[c0 >> 5]);
+    const float4 sc1 = float4(isc[c1 >> 5]);
+    p0 = dot(xn0, float4(as_type<char4>(u0.x)) * sc0.x) + dot(xn1, float4(as_type<char4>(u1.x)) * sc1.x);
+    p1 = dot(xn0, float4(as_type<char4>(u0.y)) * sc0.y) + dot(xn1, float4(as_type<char4>(u1.y)) * sc1.y);
+    p2 = dot(xn0, float4(as_type<char4>(u0.z)) * sc0.z) + dot(xn1, float4(as_type<char4>(u1.z)) * sc1.z);
+    p3 = dot(xn0, float4(as_type<char4>(u0.w)) * sc0.w) + dot(xn1, float4(as_type<char4>(u1.w)) * sc1.w);
+  }
+  if (a.combine) {
+    st4[c0 >> 2] = bfloat4(x0);
+    st4[c1 >> 2] = bfloat4(x1);
+  }
+  const float ss = simd_sum(dot(x0, x0) + dot(x1, x1));
+  if (a.inject) p0 = simd_sum(p0), p1 = simd_sum(p1), p2 = simd_sum(p2), p3 = simd_sum(p3);
+  if (lane == 0u) {
+    scratch[s][0][sg] = ss;
+    if (a.inject) scratch[s][1][sg] = p0, scratch[s][2][sg] = p1, scratch[s][3][sg] = p2, scratch[s][4][sg] = p3;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float ssTot = scratch[s][0][0] + scratch[s][0][1] + scratch[s][0][2] + scratch[s][0][3] +
+                      scratch[s][0][4] + scratch[s][0][5] + scratch[s][0][6] + scratch[s][0][7];
+  const float scale = rsqrt(ssTot / float(kPHidden) + kPEps);
+  const float4 v0 = float4(bfloat4(bfloat(xn0.x * scale), bfloat(xn0.y * scale), bfloat(xn0.z * scale), bfloat(xn0.w * scale)));
+  const float4 v1 = float4(bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale)));
+  device char4 *nc4 = reinterpret_cast<device char4 *>(nCodes + ulong(row) * kPWidth);
+  device float *ns = nScales + ulong(row) * (kPWidth >> 5);
+  {
+    const float4 ax = fabs(v0);
+    float m = max(max(ax.x, ax.y), max(ax.z, ax.w));
+    m = max(m, simd_shuffle_xor(m, 1));
+    m = max(m, simd_shuffle_xor(m, 2));
+    m = max(m, simd_shuffle_xor(m, 4));
+    nc4[c0 >> 2] = char4(clamp(rint(v0 * (m > 0.f ? 127.f / m : 0.f)), -127.f, 127.f));
+    if ((lane & 7u) == 0u) ns[c0 >> 5] = m > 0.f ? (m / 127.f) : 0.f;
+  }
+  {
+    const float4 ax = fabs(v1);
+    float m = max(max(ax.x, ax.y), max(ax.z, ax.w));
+    m = max(m, simd_shuffle_xor(m, 1));
+    m = max(m, simd_shuffle_xor(m, 2));
+    m = max(m, simd_shuffle_xor(m, 4));
+    nc4[c1 >> 2] = char4(clamp(rint(v1 * (m > 0.f ? 127.f / m : 0.f)), -127.f, 127.f));
+    if ((lane & 7u) == 0u) ns[c1 >> 5] = m > 0.f ? (m / 127.f) : 0.f;
+  }
+
+  if (!a.inject || tid >= 32u) return;
+  const uint st = tid >> 3;
+  const uint k = tid & 7u;
+  float sv = scratch[st][0][k];
+  sv += simd_shuffle_xor(sv, 1);
+  sv += simd_shuffle_xor(sv, 2);
+  sv += simd_shuffle_xor(sv, 4);
+  const float scs = rsqrt(sv / float(kPHidden) + kPEps);
+  for (uint j = 0; j < 4u; ++j) {
+    const float tot = simd_sum(scratch[st][1 + j][k] * scs);
+    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * p_sigm(tot / float(kPStreams));
+  }
+}
+
 // Fallback F32 inject variant (if any layer's down_inject is not Q8_0).
 // Grid: (rows), group: (1024).
 kernel void prefill_hc_norm_f32(device bfloat *streams [[buffer(0)]], device const float *norm [[buffer(1)]],

@@ -178,6 +178,8 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   // Compute max size across 5 mutually-exclusive stage groups: hc, ple, gdn, attn+qsa, moe.
   uint64_t hcOff = 0;
   const uint64_t offNBf = hcOff; hcOff += align256(R * 8192 * 2ull);
+  const uint64_t offNCodes = 0; // aliases offNBf (nCodes 16 MiB + nScales 2 MiB <= nBf 32 MiB!)
+  const uint64_t offNScales = align256(R * 8192ull);
   const uint64_t offLowBf = hcOff; hcOff += align256(R * 256 * 2ull);
   const uint64_t offHcPart = hcOff; hcOff += align256(4ull * 1024 * 256 * 4ull);
 
@@ -239,6 +241,8 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   stageArena_ = g.allocScratch(maxStageBytes, "pf-stage-arena");
 
   nBf_ = slice(stageArena_, offNBf);
+  nCodes_ = slice(stageArena_, offNCodes);
+  nScales_ = slice(stageArena_, offNScales);
   lowBf_ = slice(stageArena_, offLowBf);
   hcPart_ = slice(stageArena_, offHcPart);
 
@@ -295,8 +299,19 @@ void Prefill::ensureTokens(uint32_t count) {
   allTokensCap_ = cap;
 }
 
+static bool useHcI8(const HyperWeights &h, uint32_t rows) {
+  return h.inject.buffer && h.down.t->type == GgmlType::Q8_0 && h.up.t->type == GgmlType::Q8_0 &&
+         rows > 1024u && h.down.N == 256u;
+}
+
 void Prefill::hcNorm(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combine, BufView wPrev, BufView wNew) {
   const PrefillHcArgs a{rows, combine ? 1u : 0u, h.inject.buffer != nil ? 1u : 0u, 0};
+  if (useHcI8(h, rows)) {
+    enc.dispatch("prefill_hc_norm_q8_codes",
+                 {streams_, h.norm, h.inject, nCodes_, nScales_, wNew, branchBf_, wPrev},
+                 sz(rows), sz(1024), &a, sizeof a);
+    return;
+  }
   const char *kern = (h.inject.buffer && h.down.t->type == GgmlType::Q8_0) ? "prefill_hc_norm_q8"
                                                                            : "prefill_hc_norm_f32";
   enc.dispatch(kern, {streams_, h.norm, h.inject.buffer ? h.inject : streams_, nBf_, wNew, branchBf_, wPrev},
@@ -306,6 +321,7 @@ void Prefill::hcNorm(Encoder &enc, const HyperWeights &h, uint32_t rows, bool co
 void Prefill::hcDownUp(Encoder &enc, const HyperWeights &h, uint32_t rows) {
   const PlaneViews dn = fromDense(h.down);
   PrefillDenseArgs da{dn.K, dn.N, rows, 8192u, 256u, 0};
+  const bool hcI8 = useHcI8(h, rows);
   if (rows <= 112u) {
     const std::string dk = "prefill_hc_down_ksplit_" + std::to_string(dn.type);
     enc.dispatch(dk, {dn.p0, dn.p1, dn.meta, nBf_, lowBf_},
@@ -319,6 +335,9 @@ void Prefill::hcDownUp(Encoder &enc, const HyperWeights &h, uint32_t rows) {
     const std::string dk = "prefill_hc_down_n256_ks_" + std::to_string(dn.type);
     enc.dispatch(dk, {dn.p0, dn.p1, dn.meta, nBf_, hcPart_, hcDone_, lowBf_},
                  sz(4u, ceilDiv(rows, 16u)), sz(256), &da, sizeof da);
+  } else if (hcI8) {
+    enc.dispatch("prefill_hc_down_low_i8_8", {dn.p0, dn.p1, dn.meta, nCodes_, nScales_, lowBf_},
+                 sz(ceilDiv(dn.N, 128u), ceilDiv(rows, 32u)), sz(128), &da, sizeof da);
   } else {
     const std::string dk = "prefill_hc_down_low_" + std::to_string(dn.type);
     enc.dispatch(dk, {dn.p0, dn.p1, dn.meta, nBf_, lowBf_},
@@ -330,6 +349,9 @@ void Prefill::hcDownUp(Encoder &enc, const HyperWeights &h, uint32_t rows) {
     const std::string uk = "prefill_hc_up_mix_sg1_" + std::to_string(up.type);
     enc.dispatch(uk, {up.p0, up.p1, up.meta, lowBf_, nBf_, xBf_},
                  sz(2048u / 32u, ceilDiv(rows, 16u)), sz(32), &ua, sizeof ua);
+  } else if (hcI8) {
+    enc.dispatch("prefill_hc_up_mix_sg2_i8_8", {up.p0, up.p1, up.meta, lowBf_, nCodes_, nScales_, xBf_},
+                 sz(2048u / 32u, ceilDiv(rows, 32u)), sz(32), &ua, sizeof ua);
   } else {
     const std::string uk = "prefill_hc_up_mix_sg2_" + std::to_string(up.type);
     enc.dispatch(uk, {up.p0, up.p1, up.meta, lowBf_, nBf_, xBf_},
