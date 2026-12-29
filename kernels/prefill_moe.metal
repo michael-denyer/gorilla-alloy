@@ -101,60 +101,67 @@ kernel void prefill_moe_router_ksplit(device const bfloat *routerBf16 [[buffer(0
   }
 }
 
-// 2. Top-8 routing softmax + shared expert sigmoid gate. Grid: (rows), Group: (256).
+// 2. Top-8 routing softmax + shared expert sigmoid gate: 1 SG per row, 8 rows/TG, zero barriers, zero TG memory!
+//    Grid: (ceil(rows / 8)), Group: (256 = 8 SGs).
 kernel void prefill_moe_route(device const float *logits [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
                               device const float *sharedGateW [[buffer(2)]], device uint *ids [[buffer(3)]],
                               device float *weights [[buffer(4)]], device float *sharedGate [[buffer(5)]],
-                              uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float scratch[8];
-  threadgroup float candV[64];
-  threadgroup uint candI[64];
-  const float my = logits[ulong(row) * kPmExperts + tid];
-  bool taken = false;
-  for (uint r = 0; r < kPmTopK; ++r) {
-    const float cand = taken ? -INFINITY : my;
-    const float m = simd_max(cand);
-    const uint idx = simd_min(cand == m && !taken ? tid : 0xFFFFFFFFu);
-    if (lane == 0u) candV[sg * 8u + r] = m, candI[sg * 8u + r] = idx;
-    if (tid == idx) taken = true;
-  }
+                              constant uint &rows [[buffer(6)]],
+                              uint tg [[threadgroup_position_in_grid]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tg * 8u + sg;
+  if (row >= rows) return;
+  device const bfloat4 *xb4 = reinterpret_cast<device const bfloat4 *>(xBf + ulong(row) * kPmHidden);
+  device const float4 *sw4 = reinterpret_cast<device const float4 *>(sharedGateW);
   float part = 0.f;
-  const ulong rowOff = ulong(row) * kPmHidden;
-  for (uint i = 0; i < 8u; ++i) {
-    const uint d = tid + 256u * i;
-    part += float(xBf[rowOff + d]) * sharedGateW[d];
+#pragma unroll
+  for (uint i = 0u; i < 16u; ++i) {
+    const uint idx = i * 32u + lane;
+    part += dot(float4(xb4[idx]), sw4[idx]);
   }
-  const float pv = simd_sum(part);
-  if (lane == 0u) scratch[sg] = pv;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float gate = simd_sum(part);
+  if (lane == 0u) sharedGate[row] = pm_sigm(gate);
 
-  if (sg == 0u) {
-    const float v0 = candV[lane], v1 = candV[lane + 32u];
-    const uint i0 = candI[lane], i1 = candI[lane + 32u];
-    bool t0 = false, t1 = false;
-    float chosenV[8];
-    uint chosenI[8];
-    for (uint r = 0; r < kPmTopK; ++r) {
-      const float c0 = t0 ? -INFINITY : v0;
-      const float c1 = t1 ? -INFINITY : v1;
-      const float best = c0 >= c1 ? c0 : c1;
-      const uint bestIdx = (c0 > c1 || (c0 == c1 && i0 < i1)) ? i0 : i1;
-      const float m = simd_max(best);
-      const uint idx = simd_min(best == m ? bestIdx : 0xFFFFFFFFu);
-      chosenV[r] = m;
-      chosenI[r] = idx;
-      if (i0 == idx) t0 = true;
-      if (i1 == idx) t1 = true;
+  // Contiguous 8 experts per lane so lowest winning lane strictly means lowest expert id.
+  device const float4 *lr4 = reinterpret_cast<device const float4 *>(logits + ulong(row) * kPmExperts);
+  const float4 lo = lr4[lane * 2u];
+  const float4 hi = lr4[lane * 2u + 1u];
+  float s[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+  float chosenV[kPmTopK];
+  uint chosenI[kPmTopK];
+#pragma unroll
+  for (uint r = 0u; r < kPmTopK; ++r) {
+    float best = s[0];
+    uint bestSlot = 0u;
+#pragma unroll
+    for (uint k = 1u; k < 8u; ++k) {
+      if (s[k] > best) {
+        best = s[k];
+        bestSlot = k;
+      }
     }
-    if (lane == 0u) {
-      float gate = 0.f;
-      for (uint k = 0; k < 8u; ++k) gate += scratch[k];
-      sharedGate[row] = pm_sigm(gate);
-      const float lmax = chosenV[0];
-      float ev[8], sum = 0.f;
-      for (uint r = 0; r < kPmTopK; ++r) ev[r] = fast::exp2((chosenV[r] - lmax) * kPmLog2e), sum += ev[r];
-      for (uint r = 0; r < kPmTopK; ++r) ids[ulong(row) * kPmTopK + r] = chosenI[r], weights[ulong(row) * kPmTopK + r] = ev[r] / sum;
+    const float m = simd_max(best);
+    const uint winLane = ctz(uint(static_cast<simd_vote::vote_t>(simd_ballot(best == m))));
+    const uint winSlot = simd_shuffle(bestSlot, winLane);
+    chosenV[r] = m;
+    chosenI[r] = winLane * 8u + winSlot;
+    if (lane == winLane) {
+#pragma unroll
+      for (uint k = 0u; k < 8u; ++k)
+        if (k == bestSlot) s[k] = -INFINITY;
+    }
+  }
+  if (lane == 0u) {
+    const float lmax = chosenV[0];
+    float ev[kPmTopK], sum = 0.f;
+#pragma unroll
+    for (uint r = 0u; r < kPmTopK; ++r) ev[r] = fast::exp2((chosenV[r] - lmax) * kPmLog2e), sum += ev[r];
+    const float inv = 1.f / sum;
+#pragma unroll
+    for (uint r = 0u; r < kPmTopK; ++r) {
+      ids[ulong(row) * kPmTopK + r] = chosenI[r];
+      weights[ulong(row) * kPmTopK + r] = ev[r] * inv;
     }
   }
 }

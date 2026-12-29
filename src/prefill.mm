@@ -544,9 +544,9 @@ void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows) {
     enc.dispatch("prefill_moe_router", {w.routerBf16, xBf_, routerLogits_},
                  sz(256u / 64u, ceilDiv(rows, 64u)), sz(128), &rows, sizeof rows);
   }
-  // 2. Top-8 softmax + shared sigmoid gate.
+  // 2. Top-8 softmax + shared sigmoid gate (1 SG/row, 8 rows/TG, zero barriers).
   enc.dispatch("prefill_moe_route", {routerLogits_, xBf_, w.sharedGate, ids_, routeW_, sharedGate_},
-               sz(rows), sz(256));
+               sz(ceilDiv(rows, 8u)), sz(256), &rows, sizeof rows);
   // 3. Group slots by expert + build indirect dispatch tile table.
   enc.dispatch("prefill_moe_group", {ids_, expSlots_, expSlotRows_, tileBuf_}, sz(1), sz(256), &rows, sizeof rows);
 
