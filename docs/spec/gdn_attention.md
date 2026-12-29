@@ -53,7 +53,8 @@ this file come from parsing their headers and the small F32 tensors (`/tmp/q4e-t
 - Layer `l` is full attention iff `(l+1) % 4 == 0`: layers 3, 7, ..., 39 (`QwenHybridLayout.hpp:236-238`).
   The other 30 layers are GDN.
 - Each mixer reads its input row `x[2048]` (bf16) from the hyper-connection mix before it, and its output
-  projection writes a bf16 branch row `y[2048]`, which the combine adds into the fp32 streams
+  projection writes a bf16 branch row `y[2048]`, which the combine adds into the fp32 streams in the Splash
+  reference (and decode; gorilla-alloy chunked prefill uses BF16 residual streams, matching Splash `auto`)
   (`model/Qwen4ExpTarget.cpp:273-289,367`; branch is 2 bytes per element, `model/Qwen4Steps.cpp:113`).
   The HC mix, PLE and MoE are out of scope here.
 - Projections (`attn_qkv_gate`, `ssm_beta_alpha`, `ssm_out`, `attn_q/k/v`, `attn_output`) take bf16

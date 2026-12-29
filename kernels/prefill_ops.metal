@@ -1,4 +1,4 @@
-// Chunked prefill elementwise, HyperConnection, PLE, and handoff kernels (all bfloat activations, fp32 streams).
+// Chunked prefill elementwise, HyperConnection, PLE, and handoff kernels (bfloat16 activations and residual streams).
 #pragma clang fp reassociate(off)
 #include <metal_stdlib>
 #include "prefill_args.h"

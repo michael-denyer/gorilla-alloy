@@ -94,8 +94,9 @@ streams[S][H] (F32) : streams[s][d] = f32(e[d])       # for every s; no scaling
 - Image rows: `hidden[0]` holds the vision tower's embeddings at image positions
   (`runtime/model/QwenTarget.hpp:279`). Not covered here.
 
-The streams are the residual. They stay F32 `[rows][S][H]` for the whole step
-(`runtime/model/Qwen4Steps.cpp:106`).
+The streams are the residual. They stay F32 `[rows][S][H]` for the whole step in the Splash reference
+(`runtime/model/Qwen4Steps.cpp:106`). *(Note: gorilla-alloy's decode path keeps F32 streams; its chunked
+prefill uses BF16 residual streams, matching Splash's `auto` mode.)*
 
 ---
 
@@ -384,7 +385,7 @@ branch[d] = bf16( 0 + Σ_{slot=0..8 in route order: ranks 0..7, then shared} w_s
 
 | value | format | where |
 |---|---|---|
-| streams | F32, never rounded | `Qwen4Steps.cpp:106`; `hyper_connection.metal:15` |
+| streams | F32, never rounded *(gorilla-alloy prefill uses BF16)* | `Qwen4Steps.cpp:106`; `hyper_connection.metal:15` |
 | HC normalized `n` | bf16 | `hyper_connection.metal:170` |
 | HC injection weights `w` | F32, from unrounded `v` and F32 inject rows | `:171-172`, `:195` |
 | HC low | bf16(silu(bf16(acc)/4)) | `gguf_tile.h:17`; `hyper_connection.metal:251` |

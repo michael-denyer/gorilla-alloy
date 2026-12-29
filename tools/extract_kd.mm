@@ -1,5 +1,5 @@
 // Offline KD dataset exporter for gorilla-alloy DFlash2 adaptation.
-// Extracts exact Ora-3.5bpw mixer-mix captures [N, 5, 2048] BF16 and top-K target
+// Extracts Ora-3.5bpw prefill mixer-mix captures [N, 5, 2048] (BF16 residual streams) and top-K target
 // logits (uint32 ids, fp16 values) across documents using Prefill::extract.
 //
 // Usage:
