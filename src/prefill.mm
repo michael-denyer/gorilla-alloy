@@ -194,8 +194,6 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   const uint64_t offBA = gdnOff; gdnOff += align256(R * 64 * 2ull);
   const uint64_t offGdnKq = gdnOff; gdnOff += align256(B * 16ull * 2ull * kGdnBlock * 128ull * 2ull);
   const uint64_t offVGdn = gdnOff; gdnOff += align256(R * 4096 * 2ull);
-  const uint64_t offDecay = gdnOff; gdnOff += align256(R * 32 * 4ull);
-  const uint64_t offBeta = gdnOff; gdnOff += align256(R * 32 * 2ull);
   const uint64_t offOGdn = gdnOff; gdnOff += align256(R * 4096 * 2ull);
   const uint64_t offHOutBf = gdnOff; gdnOff += align256(R * 4096 * 2ull);
   const uint64_t offGdnSol = gdnOff; gdnOff += align256(B * 32ull * kPrefillGdnSolBytes);
@@ -248,8 +246,6 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   BA_ = slice(stageArena_, offBA);
   gdnKq_ = slice(stageArena_, offGdnKq);
   vGdn_ = slice(stageArena_, offVGdn);
-  decay_ = slice(stageArena_, offDecay);
-  beta_ = slice(stageArena_, offBeta);
   oGdn_ = slice(stageArena_, offOGdn);
   hOutBf_ = slice(stageArena_, offHOutBf);
   gdnSol_ = slice(stageArena_, offGdnSol);
@@ -340,12 +336,9 @@ void Prefill::gdn(Encoder &enc, uint32_t L, uint32_t rows, uint32_t convInHalf) 
   const uint32_t nBlocks = ceilDiv(rows, kGdnBlock);
   const PrefillGdnArgs ga{rows, nBlocks, 1u, 0};
 
-  enc.dispatch("prefill_gdn_conv_prep",
-               {convIn, convOut, P_, BA_, w.ssmConv, w.ssmA, w.ssmDtBias, gdnKq_, vGdn_, decay_, beta_},
+  enc.dispatch("prefill_gdn_conv_prep_solve",
+               {convIn, convOut, P_, BA_, w.ssmConv, w.ssmA, w.ssmDtBias, gdnKq_, vGdn_, gdnSol_},
                sz(16, nBlocks), sz(128), &ga, sizeof ga);
-  enc.dispatch("prefill_gdn_solve_blocks",
-               {gdnKq_, decay_, beta_, gdnSol_},
-               sz(16, nBlocks), sz(64), &ga, sizeof ga);
   enc.dispatch("prefill_gdn_scan_blocks",
                {st.S, gdnKq_, vGdn_, gdnSol_, oGdn_},
                sz(256), sz(32), &ga, sizeof ga);

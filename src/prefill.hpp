@@ -62,7 +62,7 @@ private:
 
   // Per-chunk scratch (allocated for kMaxChunk rows, 16-row aligned).
   BufView streams_, nBf_, lowBf_, hcPart_, hcDone_, xBf_, branchBf_, w0_, w1_;
-  BufView P_, BA_, gdnKq_, vGdn_, decay_, beta_, oGdn_, hOutBf_, gdnSol_;
+  BufView P_, BA_, gdnKq_, vGdn_, oGdn_, hOutBf_, gdnSol_;
   BufView Q_, K_, V_, qOut_, gOutBf_;
   BufView qsaQ_, qsaK_, qsaQBf_, qsaScores_, qsaMasks_;
   BufView qsaUnionLists_, qsaUnionCounts_;

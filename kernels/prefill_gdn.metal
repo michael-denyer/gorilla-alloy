@@ -173,6 +173,173 @@ kernel void prefill_gdn_conv_prep(device const bfloat *convIn [[buffer(0)]], dev
   }
 }
 
+// 1b. Fused conv_prep + solve_blocks: computes 4-tap conv+SiLU, q/k RMSNorm, beta/decay gates,
+//     packed kqBlocks, vOut, AND solves the 16-row delta-rule block directly from TG memory
+//     (zero kqBlocks/decay/beta DRAM round-trip, saves 1 dispatch per GDN layer per chunk).
+//     Grid: (16 key heads, nBlocks), Group: (128 = 4 SGs).
+kernel void prefill_gdn_conv_prep_solve(device const bfloat *convIn [[buffer(0)]], device bfloat *convOut [[buffer(1)]],
+                                        device const bfloat *P [[buffer(2)]], device const bfloat *BA [[buffer(3)]],
+                                        device const float *ssmConv [[buffer(4)]], device const float *ssmA [[buffer(5)]],
+                                        device const float *dtBias [[buffer(6)]], device bfloat *kqBlocks [[buffer(7)]],
+                                        device bfloat *vOut [[buffer(8)]], device GdnBlockSolution *solutions [[buffer(9)]],
+                                        constant PrefillGdnArgs &a [[buffer(10)]],
+                                        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+  alignas(16) threadgroup bfloat kqLocal[2u * kGdnB * kGdnD]; // 8 KiB
+  threadgroup float4 products[2][kGdnB][kGdnB / 4];           // 2 KiB
+  threadgroup float decayLocal[2][kGdnB];                     // 128 B
+  threadgroup float betaLocal[2][kGdnB];                      // 128 B
+
+  const uint h = tg.x;
+  const uint b = tg.y;
+  const uint r0 = b * kGdnB;
+  const uint rEnd = min(r0 + kGdnB, a.rows);
+  const uint chanOff = (sg == 0u ? h * kGdnD :
+                        sg == 1u ? 2048u + h * kGdnD :
+                        sg == 2u ? 4096u + h * kGdnD :
+                                   4096u + (h + 16u) * kGdnD) + lane * 4u;
+  float4 w0, w1, w2, w3;
+  {
+    const float4 wt0 = ((device const float4 *)(ssmConv + (chanOff + 0u) * 4u))[0];
+    const float4 wt1 = ((device const float4 *)(ssmConv + (chanOff + 1u) * 4u))[0];
+    const float4 wt2 = ((device const float4 *)(ssmConv + (chanOff + 2u) * 4u))[0];
+    const float4 wt3 = ((device const float4 *)(ssmConv + (chanOff + 3u) * 4u))[0];
+    w0 = float4(wt0.x, wt1.x, wt2.x, wt3.x);
+    w1 = float4(wt0.y, wt1.y, wt2.y, wt3.y);
+    w2 = float4(wt0.z, wt1.z, wt2.z, wt3.z);
+    w3 = float4(wt0.w, wt1.w, wt2.w, wt3.w);
+  }
+  const auto loadTap = [&](int r) -> bfloat4 {
+    if (r >= 0) return ((device const bfloat4 *)(P + ulong(r) * 12288u + chanOff))[0];
+    return ((device const bfloat4 *)(convIn + ulong(3 + r) * kGdnC + chanOff))[0];
+  };
+  device bfloat *kqBase = kqBlocks + (ulong(b) * kGdnHk + h) * kGdnKqStride;
+
+  for (uint tr = 0u; tr < kGdnB; ++tr) {
+    const uint r = r0 + tr;
+    if (r >= a.rows) {
+      if (sg == 0u) {
+        ((device bfloat4 *)(kqBase + (kGdnB + tr) * kGdnD + lane * 4u))[0] = bfloat4(0.0bf);
+        ((threadgroup bfloat4 *)(kqLocal + (kGdnB + tr) * kGdnD + lane * 4u))[0] = bfloat4(0.0bf);
+      } else if (sg == 1u) {
+        ((device bfloat4 *)(kqBase + tr * kGdnD + lane * 4u))[0] = bfloat4(0.0bf);
+        ((threadgroup bfloat4 *)(kqLocal + tr * kGdnD + lane * 4u))[0] = bfloat4(0.0bf);
+      } else if (lane == 0u) {
+        decayLocal[sg - 2u][tr] = 1.f;
+        betaLocal[sg - 2u][tr] = 0.f;
+      }
+      continue;
+    }
+    const bfloat4 x0 = loadTap(int(r) - 3);
+    const bfloat4 x1 = loadTap(int(r) - 2);
+    const bfloat4 x2 = loadTap(int(r) - 1);
+    const bfloat4 cur = loadTap(int(r));
+    const float4 acc = ((float4(x0) * w0 + float4(x1) * w1) + float4(x2) * w2) + float4(cur) * w3;
+    const bfloat4 convBf = bfloat4(bfloat(pg_silu(float(bfloat(acc.x)))),
+                                   bfloat(pg_silu(float(bfloat(acc.y)))),
+                                   bfloat(pg_silu(float(bfloat(acc.z)))),
+                                   bfloat(pg_silu(float(bfloat(acc.w)))));
+    if (sg == 0u) {
+      const float4 qf = float4(convBf);
+      const float qInv = rsqrt(simd_sum(dot(qf, qf)) / 128.f + kGdnEps);
+      const bfloat4 qOut = bfloat4(bfloat(float(bfloat(qf.x * qInv)) * 0.0078125f),
+                                   bfloat(float(bfloat(qf.y * qInv)) * 0.0078125f),
+                                   bfloat(float(bfloat(qf.z * qInv)) * 0.0078125f),
+                                   bfloat(float(bfloat(qf.w * qInv)) * 0.0078125f));
+      ((device bfloat4 *)(kqBase + (kGdnB + tr) * kGdnD + lane * 4u))[0] = qOut;
+      ((threadgroup bfloat4 *)(kqLocal + (kGdnB + tr) * kGdnD + lane * 4u))[0] = qOut;
+    } else if (sg == 1u) {
+      const float4 kf = float4(convBf);
+      const float kInv = rsqrt(simd_sum(dot(kf, kf)) / 128.f + kGdnEps);
+      const bfloat4 kOut = bfloat4(bfloat(float(bfloat(kf.x * kInv)) * 0.08838834765f),
+                                   bfloat(float(bfloat(kf.y * kInv)) * 0.08838834765f),
+                                   bfloat(float(bfloat(kf.z * kInv)) * 0.08838834765f),
+                                   bfloat(float(bfloat(kf.w * kInv)) * 0.08838834765f));
+      ((device bfloat4 *)(kqBase + tr * kGdnD + lane * 4u))[0] = kOut;
+      ((threadgroup bfloat4 *)(kqLocal + tr * kGdnD + lane * 4u))[0] = kOut;
+    } else {
+      const uint tv = h + (sg == 2u ? 0u : 16u);
+      ((device bfloat4 *)(vOut + ulong(r) * 4096u + tv * kGdnD + lane * 4u))[0] = convBf;
+      if (lane == 0u) {
+        const float bv = float(BA[ulong(r) * 64u + tv]);
+        const float al = float(BA[ulong(r) * 64u + 32u + tv]);
+        const bfloat bet = bfloat(pg_sigm(bv));
+        const float xa = float(bfloat(al + dtBias[tv]));
+        const float sp = float(bfloat(max(xa, 0.f) + fast::log2(1.f + fast::exp2(-kGdnLog2e * fabs(xa))) * 0.69314718056f));
+        betaLocal[sg - 2u][tr] = float(bet);
+        decayLocal[sg - 2u][tr] = pg_exp_clamped(ssmA[tv] * sp);
+      }
+    }
+  }
+  if (a.copyConv && rEnd == a.rows) {
+    for (uint j = 0u; j < 3u; ++j)
+      ((device bfloat4 *)(convOut + ulong(j) * kGdnC + chanOff))[0] = loadTap(int(a.rows) - 3 + int(j));
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < 2u) {
+    constexpr auto kGdnOuter16 =
+        matmul2d_descriptor(16, 16, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    const ushort2 at = pg_lane_xy(ushort(lane));
+    matmul2d<kGdnOuter16, execution_simdgroup> op;
+    const array<int, 2> stKq{1, int(kGdnD)};
+    const uint leftBase = sg * kGdnB;
+    auto sA = tensor(kqLocal + leftBase * kGdnD, extents<int, 16, 16>(), stKq);
+    auto sB = tensor(kqLocal, extents<int, 16, 16>(), stKq);
+    auto sums = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
+#pragma clang loop unroll(full)
+    for (ushort e = 0u; e < 8u; ++e) sums[e] = 0.f;
+#pragma clang loop unroll(full)
+    for (uint dim = 0u; dim < kGdnD; dim += 16u) {
+      auto tL = tensor(kqLocal + leftBase * kGdnD + dim, extents<int, 16, 16>(), stKq);
+      auto tR = tensor(kqLocal + dim, extents<int, 16, 16>(), stKq);
+      op.run(tL, tR, sums);
+    }
+#pragma clang loop unroll(full)
+    for (ushort r = 0u; r < 2u; ++r)
+      products[sg][at.y + 8u * r][at.x / 4u] = pg_four(sums, 4u * r);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg >= 2u || lane >= kGdnB) return;
+
+  const uint tv = h + sg * kGdnHk;
+  device GdnBlockSolution &sol = solutions[ulong(b) * kGdnHv + tv];
+
+  float updates[kGdnB], outputs[kGdnB];
+  float reached = 1.f, rest = 0.f;
+#pragma clang loop unroll(full)
+  for (uint t = 0u; t < kGdnB; ++t) {
+    const float d = decayLocal[sg][t];
+    const float bv = betaLocal[sg][t];
+    const float prod = reached * d;
+    const float err = fma(rest, d, fma(reached, d, -prod));
+    reached = prod + err;
+    rest = err - (reached - prod);
+    if (lane == t) sol.decay[t] = reached;
+    float mem = 0.f, rd = 0.f;
+#pragma clang loop unroll(full)
+    for (uint s = 0u; s < t; ++s) {
+      updates[s] *= d;
+      mem = fma(products[0][t][s / 4u][s & 3u], updates[s], mem);
+      rd = fma(products[1][t][s / 4u][s & 3u], updates[s], rd);
+    }
+    updates[t] = bv * ((lane == t ? 1.f : 0.f) - mem);
+    outputs[t] = fma(products[1][t][t / 4u][t & 3u], updates[t], rd);
+  }
+  if (lane == 0u) sol.decay_rest = rest;
+
+#pragma clang loop unroll(full)
+  for (uint row = 0u; row < 2u * kGdnB; ++row) {
+    const float val = row < kGdnB ? updates[row] : outputs[row - kGdnB];
+    float2 inv;
+    const float scaled = val * pg_half_scale(float2(simd_max(abs(val))), inv).x;
+    if (lane == 0u) sol.inverse[row] = inv.x;
+    const half hi = half(scaled);
+    sol.parts[0][row][lane] = hi;
+    sol.parts[1][row][lane] = half(scaled - float(hi));
+  }
+}
+
 // 2. Solve 16-row blocks: 1 TG per (key_head, block), 2 SGs (tv = h and tv = h + 16).
 //    Grid: (16, nBlocks), Group: (64).
 kernel void prefill_gdn_solve_blocks(device const bfloat *kqBlocks [[buffer(0)]],
