@@ -780,9 +780,10 @@ std::optional<uint32_t> Prefill::ingest(const uint32_t *tokens, uint32_t count, 
   for (uint32_t c = 0; c < nChunks; ++c) {
     const bool isFinal = (c + 1u == nChunks);
     const uint32_t rows = isFinal ? (count - pos0) : (baseChunk + (c < extra ? extraStep : 0u));
+    const bool needCaptures = bool(onCaptures) && (pos0 + rows + 2048u > count);
     if (beforeChunk && !beforeChunk()) return std::nullopt;
     Encoder enc(eng_);
-    ingestChunk(enc, pos0, rows, convInHalf, initHalf, isFinal, bool(onCaptures));
+    ingestChunk(enc, pos0, rows, convInHalf, initHalf, isFinal, needCaptures);
     if (onCaptures) onCaptures(enc, captures_, rows);
     enc.finish();
     pos0 += rows;
