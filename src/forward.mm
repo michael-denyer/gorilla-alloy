@@ -283,11 +283,15 @@ void Engine::begin(const uint32_t *tokens, uint32_t rows, const int32_t *parents
 void Engine::encode(Encoder &enc, const uint32_t *tokens, uint32_t rows, const int32_t *parents) {
   begin(tokens, rows, parents);
   embed(enc, rows);
+  auto canFuseHcQ8 = [](const HyperWeights &h) { return h.inject.buffer != nil && h.down.t->type == GgmlType::Q8_0; };
+  bool prevFused = false;
   for (uint32_t L = 0; L < kLayers; ++L) {
-    layer(enc, L, rows);
+    const bool skipComb = (L >= 1u) && canFuseHcQ8(L + 1u < kLayers ? layers[L + 1u].mixerHyper : finalHyper);
+    layer(enc, L, rows, prevFused, skipComb);
+    prevFused = skipComb;
     if (L == 1) enc.flush(); // the GPU runs two layers (about 1.4 ms) while the CPU encodes the other 38 (about 0.35 ms)
   }
-  head(enc, rows);
+  head(enc, rows, prevFused);
 }
 
 std::vector<uint32_t> Engine::forward(const uint32_t *tokens, uint32_t rows, const int32_t *parents) {
@@ -328,18 +332,18 @@ void Engine::embed(Encoder &enc, uint32_t rows) {
                       sizeof vocab);
 }
 
-void Engine::layer(Encoder &enc, uint32_t L, uint32_t rows) {
+void Engine::layer(Encoder &enc, uint32_t L, uint32_t rows, bool fusePrevMoe, bool skipMoeCombine) {
   if (L == 1) {
     pleHash(enc, rows);
     pleFromIdx(enc, rows);
   }
-  blocks(enc, L, rows);
+  blocks(enc, L, rows, fusePrevMoe, skipMoeCombine);
 }
 
-void Engine::blocks(Encoder &enc, uint32_t L, uint32_t rows) {
+void Engine::blocks(Encoder &enc, uint32_t L, uint32_t rows, bool fusePrevMoe, bool skipMoeCombine) {
   const LayerWeights &w = layers[L];
   // Mixer mix: combines the previous FFN's branch (layer 0's was combined on its own).
-  mix(enc, w.mixerHyper, rows, L >= 2, s.w1, s.w0);
+  mix(enc, w.mixerHyper, rows, L >= 2, s.w1, s.w0, fusePrevMoe);
   if (L >= 20 && L <= 36 && L % 4 == 0) {
     const uint32_t slot = (L - 20) / 4;
     enc.dispatchThreads("capture_rows", {s.xBf16, s.captures}, size(2048, rows), size(256), &slot, sizeof slot);
@@ -349,16 +353,23 @@ void Engine::blocks(Encoder &enc, uint32_t L, uint32_t rows) {
   else
     gdn(enc, L, rows);
   mix(enc, w.ffnHyper, rows, true, s.w0, s.w1);
-  moe(enc, L, rows);
+  moe(enc, L, rows, skipMoeCombine);
   if (L == 0) enc.dispatchThreads("hc_combine", {s.streams, s.branch, s.w1}, size(2048, rows), size(256));
 }
 
 // Mix into s.xBf16; with combine, s.branch * wPrev is added into the streams first.
-void Engine::mix(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combine, BufView wPrev, BufView wNew) {
-  const HcNormArgs a{combine, h.inject.buffer != nil};
-  const char *hcKern = (h.inject.buffer && h.down.t->type == GgmlType::Q8_0) ? "hc_norm_q8_1bwl" : "hc_norm_f32_1bwl";
-  enc.dispatch(hcKern, {s.streams, h.norm, h.inject.buffer ? h.inject : s.n, s.n, wNew, s.branch, wPrev, s.hcWPart, s.hcDone},
-               size(rows, 4), size(256), &a, sizeof a);
+void Engine::mix(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combine, BufView wPrev, BufView wNew,
+                 bool fuseMoeCombine) {
+  if (fuseMoeCombine && h.inject.buffer && h.down.t->type == GgmlType::Q8_0) {
+    enc.dispatch("moe_combine_hc_norm_q8_1bwl",
+                 {s.streams, h.norm, h.inject, s.n, wNew, s.expOutBf16, s.routeWeights, wPrev, s.hcWPart, s.hcDone},
+                 size(rows, 4), size(256));
+  } else {
+    const HcNormArgs a{combine, h.inject.buffer != nil};
+    const char *hcKern = (h.inject.buffer && h.down.t->type == GgmlType::Q8_0) ? "hc_norm_q8_1bwl" : "hc_norm_f32_1bwl";
+    enc.dispatch(hcKern, {s.streams, h.norm, h.inject.buffer ? h.inject : s.n, s.n, wNew, s.branch, wPrev, s.hcWPart, s.hcDone},
+                 size(rows, 4), size(256), &a, sizeof a);
+  }
 
   DenseM2dArgs da{};
   da.K = h.down.K;
@@ -498,7 +509,7 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
 }
 
 // Slots row*9 + r: ranks 0..7 are routed experts, slot 8 the shared expert.
-void Engine::moe(Encoder &enc, uint32_t L, uint32_t rows) {
+void Engine::moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine) {
   const LayerWeights &w = layers[L];
   const BufView ids = at(s.ids, uint64_t(L) * kMaxRows * 9);
   const BufView routerLogits = at(s.routerLogits, uint64_t(L) * kMaxRows * 256);
@@ -507,7 +518,8 @@ void Engine::moe(Encoder &enc, uint32_t L, uint32_t rows) {
                size(32), size(256), &rows, sizeof rows);
   enc.moeM2dChained(w.gateM2d, w.upM2d, w.downM2d, w.gateSharedM2d, w.upSharedM2d, w.downSharedM2d,
                     s.xBf16, s.expActBf16, s.expOutBf16, s.groups);
-  enc.dispatchThreads("moe_combine_bf16", {s.expOutBf16, s.routeWeights, s.branch}, size(512, rows), size(256));
+  if (!skipCombine)
+    enc.dispatchThreads("moe_combine_bf16", {s.expOutBf16, s.routeWeights, s.branch}, size(512, rows), size(256));
 }
 
 // Commits the previous step's accepted rows into the conv history, then hashes this step's rows.
@@ -528,9 +540,9 @@ void Engine::pleFromIdx(Encoder &enc, uint32_t rows) {
                       size(256), &step_, sizeof step_);
 }
 
-void Engine::head(Encoder &enc, uint32_t rows) {
+void Engine::head(Encoder &enc, uint32_t rows, bool fuseMoeCombine) {
   const uint32_t vocab = kVocab;
-  mix(enc, finalHyper, rows, true, s.w1, s.w0);
+  mix(enc, finalHyper, rows, true, s.w1, s.w0, fuseMoeCombine);
   denseMatmul(*this, enc, output, s.xBf16, XType::BF16, s.logits, rows, 2048, kVocab, false);
   enc.dispatch("argmax_rows_v4", {s.logits, s.argmax}, size(rows), size(1024), &vocab, sizeof vocab);
 }
