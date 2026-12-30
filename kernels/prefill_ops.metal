@@ -260,13 +260,19 @@ kernel void prefill_moe_combine_hc_norm_q8_codes(device bfloat *streams [[buffer
   threadgroup bfloat tgBr[kPHidden];
   if (row >= rows) return;
   {
-    device const bfloat2 *eSrc = reinterpret_cast<device const bfloat2 *>(expOutBf + ulong(row) * 8u * kPHidden);
+    device const char *eI8 = reinterpret_cast<device const char *>(expOutBf);
+    device const float *eSc = reinterpret_cast<device const float *>(eI8 + ulong(2048u) * 8u * kPHidden);
+    device const char2 *eSrc = reinterpret_cast<device const char2 *>(eI8 + ulong(row) * 8u * kPHidden);
+    device const float *sRow = eSc + ulong(row) * 8u * (kPHidden >> 5);
+    const uint scIdx = tid >> 4; // 2 elements per tid -> 16 tids per 32-element Q8_0 group
     device const float *rw = routeW + ulong(row) * 8u;
     float2 brAcc = float2(reinterpret_cast<device const bfloat2 *>(sharedOutBf + ulong(row) * kPHidden)[tid]) *
                    sharedGate[row];
 #pragma unroll
-    for (uint k = 0u; k < 8u; ++k)
-      brAcc = fma(float2(eSrc[k * (kPHidden >> 1) + tid]), float2(rw[k]), brAcc);
+    for (uint k = 0u; k < 8u; ++k) {
+      const float ws = rw[k] * sRow[k * (kPHidden >> 5) + scIdx];
+      brAcc = fma(float2(eSrc[k * (kPHidden >> 1) + tid]), float2(ws), brAcc);
+    }
     reinterpret_cast<threadgroup bfloat2 *>(tgBr)[tid] = bfloat2(brAcc);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);

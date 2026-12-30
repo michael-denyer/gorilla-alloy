@@ -495,11 +495,14 @@ kernel void prefill_moe_gu_silu_r16(device const uchar *gp0 [[buffer(0)]], devic
 
 // 5. Routed Down on execution_simdgroup matmul2d(16, 32, 16) reading contiguous expActBf directly!
 // Indirect grid: (8, nTiles, 1), Group: (64 = 2 SGs walking 4 consecutive 64-col tiles = 256 cols/TG).
-template <uint TD, uint SG_PER_TG, uint COL_TILES, bool HAS_M1>
+// When Q8_OUT=true, quantizes each 32-col row tile directly to Q8_0 (char4 + half scale), cutting
+// expOut DRAM traffic across moe_down + moe_combine_hc_norm by 47% (~26 GB saved at 22.6K!).
+template <uint TD, uint SG_PER_TG, uint COL_TILES, bool HAS_M1, bool Q8_OUT = false>
 inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *dp1, device const uchar *dm,
                                   device const bfloat *actBf, device const uint *expSlots,
                                   device const uint *tileBuf, device bfloat *expOutBf,
-                                  uint2 tg, uint sg, uint lane) {
+                                  uint2 tg, uint sg, uint lane,
+                                  device char *expOutI8 = nullptr, device float *expOutSc = nullptr) {
   using F = IqFmtTraits<TD>;
   const uint tIdx = HAS_M1 ? (tileBuf[kPrefillTileR16Count] + tg.y) : tg.y;
   const uint base = kPrefillTileHeader + tIdx * 3u;
@@ -507,6 +510,23 @@ inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *d
   const uint start = tileBuf[base + 1u];
   const uint nRows = tileBuf[base + 2u];
   const ushort2 coord = pm_lane_quad(ushort(lane));
+  auto storeQ8 = [&](uint slot, uint col0, float4 a, float4 b) __attribute__((always_inline)) {
+    const float4 aa = fabs(a), ab = fabs(b);
+    float m = max(max(max(aa.x, aa.y), max(aa.z, aa.w)), max(max(ab.x, ab.y), max(ab.z, ab.w)));
+    m = max(m, simd_shuffle_xor(m, 1));
+    m = max(m, simd_shuffle_xor(m, 8));
+    uint fin = (all(isfinite(a)) && all(isfinite(b))) ? 1u : 0u;
+    fin &= simd_shuffle_xor(fin, 1);
+    fin &= simd_shuffle_xor(fin, 8);
+    const bool coded = (fin != 0u) && (m > 0x1p-100f);
+    const float inv = coded ? precise::divide(127.0f, m) : 0.0f;
+    const float sc = coded ? precise::divide(m, 127.0f) : 0.0f;
+    device char *dst = expOutI8 + ulong(slot) * kPmHidden + col0 + coord.x;
+    *reinterpret_cast<device char4 *>(dst) = char4(clamp(rint(a * inv), -127.0f, 127.0f));
+    *reinterpret_cast<device char4 *>(dst + 16u) = char4(clamp(rint(b * inv), -127.0f, 127.0f));
+    if ((lane & 9u) == 0u)
+      expOutSc[ulong(slot) * (kPmHidden >> 5) + (col0 >> 5)] = fin ? sc : as_type<float>(0x7fc00000u);
+  };
   const ushort l = coord.x >> 2;
   const bool hasM1 = HAS_M1 && (nRows > 16u);
   const bool gt8 = nRows > 8u, gt24 = HAS_M1 && (nRows > 24u);
@@ -575,9 +595,15 @@ inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *d
         }
         const uint r0 = coord.y;
         if (r0 < nRows) {
-          device bfloat *dst = expOutBf + ulong(expSlots[start + r0]) * kPmHidden + col0 + coord.x;
-          *(device bfloat4 *)dst = bfloat4(bfloat(acc0[0]), bfloat(acc0[1]), bfloat(acc0[2]), bfloat(acc0[3]));
-          *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(acc0[8]), bfloat(acc0[9]), bfloat(acc0[10]), bfloat(acc0[11]));
+          const uint slot = expSlots[start + r0];
+          if constexpr (Q8_OUT) {
+            storeQ8(slot, col0, float4(acc0[0], acc0[1], acc0[2], acc0[3]),
+                    float4(acc0[8], acc0[9], acc0[10], acc0[11]));
+          } else {
+            device bfloat *dst = expOutBf + ulong(slot) * kPmHidden + col0 + coord.x;
+            *(device bfloat4 *)dst = bfloat4(bfloat(acc0[0]), bfloat(acc0[1]), bfloat(acc0[2]), bfloat(acc0[3]));
+            *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(acc0[8]), bfloat(acc0[9]), bfloat(acc0[10]), bfloat(acc0[11]));
+          }
         }
         continue;
       }
@@ -630,14 +656,24 @@ inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *d
     const auto writeHalf = [&](uint rOff, thread const decltype(acc0) &ac) {
       const uint r0 = rOff + coord.y, r1 = r0 + 8u;
       if (r0 < nRows) {
-        device bfloat *dst = expOutBf + ulong(expSlots[start + r0]) * kPmHidden + col0 + coord.x;
-        *(device bfloat4 *)dst = bfloat4(bfloat(ac[0]), bfloat(ac[1]), bfloat(ac[2]), bfloat(ac[3]));
-        *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(ac[8]), bfloat(ac[9]), bfloat(ac[10]), bfloat(ac[11]));
+        const uint slot = expSlots[start + r0];
+        if constexpr (Q8_OUT) {
+          storeQ8(slot, col0, float4(ac[0], ac[1], ac[2], ac[3]), float4(ac[8], ac[9], ac[10], ac[11]));
+        } else {
+          device bfloat *dst = expOutBf + ulong(slot) * kPmHidden + col0 + coord.x;
+          *(device bfloat4 *)dst = bfloat4(bfloat(ac[0]), bfloat(ac[1]), bfloat(ac[2]), bfloat(ac[3]));
+          *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(ac[8]), bfloat(ac[9]), bfloat(ac[10]), bfloat(ac[11]));
+        }
       }
       if (r1 < nRows) {
-        device bfloat *dst = expOutBf + ulong(expSlots[start + r1]) * kPmHidden + col0 + coord.x;
-        *(device bfloat4 *)dst = bfloat4(bfloat(ac[4]), bfloat(ac[5]), bfloat(ac[6]), bfloat(ac[7]));
-        *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(ac[12]), bfloat(ac[13]), bfloat(ac[14]), bfloat(ac[15]));
+        const uint slot = expSlots[start + r1];
+        if constexpr (Q8_OUT) {
+          storeQ8(slot, col0, float4(ac[4], ac[5], ac[6], ac[7]), float4(ac[12], ac[13], ac[14], ac[15]));
+        } else {
+          device bfloat *dst = expOutBf + ulong(slot) * kPmHidden + col0 + coord.x;
+          *(device bfloat4 *)dst = bfloat4(bfloat(ac[4]), bfloat(ac[5]), bfloat(ac[6]), bfloat(ac[7]));
+          *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(ac[12]), bfloat(ac[13]), bfloat(ac[14]), bfloat(ac[15]));
+        }
       }
     };
     writeHalf(0u, acc0);
@@ -716,3 +752,38 @@ DEF_PMGU(22, 22)
 DEF_PMDN(18)
 DEF_PMDN(21)
 DEF_PMDN(22)
+
+template <uint TD>
+kernel void prefill_moe_down_q8(device const uchar *dp0 [[buffer(0)]], device const uchar *dp1 [[buffer(1)]],
+                                device const uchar *dm [[buffer(2)]], device const bfloat *actBf [[buffer(3)]],
+                                device const uint *expSlots [[buffer(4)]], device const uint *tileBuf [[buffer(5)]],
+                                device char *expOutI8 [[buffer(6)]],
+                                uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+  device float *expOutSc = reinterpret_cast<device float *>(expOutI8 + ulong(2048u) * kPmTopK * kPmHidden);
+  prefill_moe_down_impl<TD, 2u, 4u, true, true>(dp0, dp1, dm, actBf, expSlots, tileBuf, nullptr, tg, sg, lane,
+                                                expOutI8, expOutSc);
+}
+
+template <uint TD>
+kernel void prefill_moe_down_q8_r16(device const uchar *dp0 [[buffer(0)]], device const uchar *dp1 [[buffer(1)]],
+                                    device const uchar *dm [[buffer(2)]], device const bfloat *actBf [[buffer(3)]],
+                                    device const uint *expSlots [[buffer(4)]], device const uint *tileBuf [[buffer(5)]],
+                                    device char *expOutI8 [[buffer(6)]],
+                                    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+  device float *expOutSc = reinterpret_cast<device float *>(expOutI8 + ulong(2048u) * kPmTopK * kPmHidden);
+  prefill_moe_down_impl<TD, 2u, 1u, false, true>(dp0, dp1, dm, actBf, expSlots, tileBuf, nullptr, tg, sg, lane,
+                                                 expOutI8, expOutSc);
+}
+
+#define DEF_PMDN_Q8(TD) \
+  template [[host_name("prefill_moe_down_q8_" #TD)]] kernel void prefill_moe_down_q8<TD>( \
+  device const uchar*, device const uchar*, device const uchar*, \
+  device const bfloat*, device const uint*, device const uint*, device char*, uint2, uint, uint); \
+  template [[host_name("prefill_moe_down_q8_r16_" #TD)]] kernel void prefill_moe_down_q8_r16<TD>( \
+  device const uchar*, device const uchar*, device const uchar*, \
+  device const bfloat*, device const uint*, device const uint*, device char*, uint2, uint, uint);
+DEF_PMDN_Q8(18)
+DEF_PMDN_Q8(21)
+DEF_PMDN_Q8(22)

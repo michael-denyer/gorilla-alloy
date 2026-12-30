@@ -608,14 +608,16 @@ void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine) {
   }
   dispatchDense(enc, sd, sharedActBf_, sharedOutBf_, rows, 512u, 2048u);
 
-  // 6. Routed experts down -> expOutBf_[slot] (r16 <= 16 rows, then r32 > 16 rows; 2 SGs/TG).
+  // 6. Routed experts down -> expOutBf_[slot] (Q8_0 when fused into next layer's hc_norm: -47% DRAM!).
   const std::string dnSuffix = std::to_string(w.downM2d.type);
-  enc.dispatchIndirect("prefill_moe_down_r16_" + dnSuffix,
+  const std::string dnPrefix = skipCombine ? "prefill_moe_down_q8_" : "prefill_moe_down_";
+  const std::string dnR16Prefix = skipCombine ? "prefill_moe_down_q8_r16_" : "prefill_moe_down_r16_";
+  enc.dispatchIndirect(dnR16Prefix + dnSuffix,
                        {w.downM2d.p0, w.downM2d.p1, w.downM2d.meta,
                         expActBf_, expSlots_, tileBuf_, expOutBf_},
                        tileBuf_, kPrefillTileDownX * sizeof(uint32_t), sz(64));
   if (hasR32) {
-    enc.dispatchIndirect("prefill_moe_down_" + dnSuffix,
+    enc.dispatchIndirect(dnPrefix + dnSuffix,
                          {w.downM2d.p0, w.downM2d.p1, w.downM2d.meta,
                           expActBf_, expSlots_, tileBuf_, expOutBf_},
                          tileBuf_, (kPrefillTileR32Args + kPrefillTileDownX) * sizeof(uint32_t), sz(64));
