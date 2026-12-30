@@ -59,7 +59,7 @@ bool useSg2(uint32_t rows) {
   return rem != 0u && rem <= 32u;
 }
 
-bool isStagedI8Type(uint32_t t) { return t == GGML_Q5_K || t == GGML_IQ4_XS || t == GGML_Q8_0; }
+bool isStagedI8Type(uint32_t t) { return t == GGML_Q5_K || t == GGML_Q6_K || t == GGML_IQ4_XS || t == GGML_Q8_0; }
 
 struct I8ActViews {
   BufView codes, scales, terms;
