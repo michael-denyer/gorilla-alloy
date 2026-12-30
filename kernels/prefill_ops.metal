@@ -212,8 +212,13 @@ kernel void prefill_hc_norm_q8_codes(device bfloat *streams [[buffer(0)]], devic
     m = max(m, simd_shuffle_xor(m, 1));
     m = max(m, simd_shuffle_xor(m, 2));
     m = max(m, simd_shuffle_xor(m, 4));
-    nc4[c0 >> 2] = char4(clamp(rint(v0 * (m > 0.f ? 127.f / m : 0.f)), -127.f, 127.f));
-    if ((lane & 7u) == 0u) ns[c0 >> 5] = m > 0.f ? (m / 127.f) : 0.f;
+    uint fin = (isfinite(ssTot) && all(isfinite(v0))) ? 1u : 0u;
+    fin &= simd_shuffle_xor(fin, 1);
+    fin &= simd_shuffle_xor(fin, 2);
+    fin &= simd_shuffle_xor(fin, 4);
+    const bool coded = (fin != 0u) && (m > 0.f);
+    nc4[c0 >> 2] = char4(clamp(rint(v0 * (coded ? 127.f / m : 0.f)), -127.f, 127.f));
+    if ((lane & 7u) == 0u) ns[c0 >> 5] = fin ? (m / 127.f) : as_type<float>(0x7fc00000u);
   }
   {
     const float4 ax = fabs(v1);
@@ -221,8 +226,13 @@ kernel void prefill_hc_norm_q8_codes(device bfloat *streams [[buffer(0)]], devic
     m = max(m, simd_shuffle_xor(m, 1));
     m = max(m, simd_shuffle_xor(m, 2));
     m = max(m, simd_shuffle_xor(m, 4));
-    nc4[c1 >> 2] = char4(clamp(rint(v1 * (m > 0.f ? 127.f / m : 0.f)), -127.f, 127.f));
-    if ((lane & 7u) == 0u) ns[c1 >> 5] = m > 0.f ? (m / 127.f) : 0.f;
+    uint fin = (isfinite(ssTot) && all(isfinite(v1))) ? 1u : 0u;
+    fin &= simd_shuffle_xor(fin, 1);
+    fin &= simd_shuffle_xor(fin, 2);
+    fin &= simd_shuffle_xor(fin, 4);
+    const bool coded = (fin != 0u) && (m > 0.f);
+    nc4[c1 >> 2] = char4(clamp(rint(v1 * (coded ? 127.f / m : 0.f)), -127.f, 127.f));
+    if ((lane & 7u) == 0u) ns[c1 >> 5] = fin ? (m / 127.f) : as_type<float>(0x7fc00000u);
   }
 
   if (!a.inject || tid >= 32u) return;
@@ -328,8 +338,13 @@ kernel void prefill_moe_combine_hc_norm_q8_codes(device bfloat *streams [[buffer
     m = max(m, simd_shuffle_xor(m, 1));
     m = max(m, simd_shuffle_xor(m, 2));
     m = max(m, simd_shuffle_xor(m, 4));
-    nc4[c0 >> 2] = char4(clamp(rint(v0 * (m > 0.f ? 127.f / m : 0.f)), -127.f, 127.f));
-    if ((lane & 7u) == 0u) ns[c0 >> 5] = m > 0.f ? (m / 127.f) : 0.f;
+    uint fin = (isfinite(ssTot) && all(isfinite(v0))) ? 1u : 0u;
+    fin &= simd_shuffle_xor(fin, 1);
+    fin &= simd_shuffle_xor(fin, 2);
+    fin &= simd_shuffle_xor(fin, 4);
+    const bool coded = (fin != 0u) && (m > 0.f);
+    nc4[c0 >> 2] = char4(clamp(rint(v0 * (coded ? 127.f / m : 0.f)), -127.f, 127.f));
+    if ((lane & 7u) == 0u) ns[c0 >> 5] = fin ? (m / 127.f) : as_type<float>(0x7fc00000u);
   }
   {
     const float4 ax = fabs(v1);
@@ -337,8 +352,13 @@ kernel void prefill_moe_combine_hc_norm_q8_codes(device bfloat *streams [[buffer
     m = max(m, simd_shuffle_xor(m, 1));
     m = max(m, simd_shuffle_xor(m, 2));
     m = max(m, simd_shuffle_xor(m, 4));
-    nc4[c1 >> 2] = char4(clamp(rint(v1 * (m > 0.f ? 127.f / m : 0.f)), -127.f, 127.f));
-    if ((lane & 7u) == 0u) ns[c1 >> 5] = m > 0.f ? (m / 127.f) : 0.f;
+    uint fin = (isfinite(ssTot) && all(isfinite(v1))) ? 1u : 0u;
+    fin &= simd_shuffle_xor(fin, 1);
+    fin &= simd_shuffle_xor(fin, 2);
+    fin &= simd_shuffle_xor(fin, 4);
+    const bool coded = (fin != 0u) && (m > 0.f);
+    nc4[c1 >> 2] = char4(clamp(rint(v1 * (coded ? 127.f / m : 0.f)), -127.f, 127.f));
+    if ((lane & 7u) == 0u) ns[c1 >> 5] = fin ? (m / 127.f) : as_type<float>(0x7fc00000u);
   }
 
   if (tid >= 32u) return;

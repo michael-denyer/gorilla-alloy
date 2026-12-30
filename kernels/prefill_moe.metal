@@ -495,8 +495,8 @@ kernel void prefill_moe_gu_silu_r16(device const uchar *gp0 [[buffer(0)]], devic
 
 // 5. Routed Down on execution_simdgroup matmul2d(16, 32, 16) reading contiguous expActBf directly!
 // Indirect grid: (8, nTiles, 1), Group: (64 = 2 SGs walking 4 consecutive 64-col tiles = 256 cols/TG).
-// When Q8_OUT=true, quantizes each 32-col row tile directly to Q8_0 (char4 + half scale), cutting
-// expOut DRAM traffic across moe_down + moe_combine_hc_norm by 47% (~26 GB saved at 22.6K!).
+// When Q8_OUT=true, quantizes each 32-col row tile directly to Q8_0 (char4 + float scale), cutting
+// expOut DRAM traffic across moe_down + moe_combine_hc_norm by 44% (64 -> 36 MiB/chunk).
 template <uint TD, uint SG_PER_TG, uint COL_TILES, bool HAS_M1, bool Q8_OUT = false>
 inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *dp1, device const uchar *dm,
                                   device const bfloat *actBf, device const uint *expSlots,

@@ -756,10 +756,12 @@ kernel void prefill_qsa_select_codes(device const half *scores [[buffer(0)]], de
     wanted = x.threshold.wanted;
     all = x.threshold.all != 0u;
   }
+  const uint tieRun = (complete + kSgs - 1u) / kSgs;
+  const uint tieFirst = min(sg * tieRun, complete), tieEnd = min(tieFirst + tieRun, complete);
   uint before = 0u;
   if (!all) {
     uint equal = 0u;
-    for (uint b = sg; b < complete; b += kSgs) {
+    for (uint b = tieFirst; b < tieEnd; ++b) {
       const uint v = boundedScore(b) & prefixMask;
       if (lane == 0u && v == prefix) ++equal;
     }
@@ -780,7 +782,7 @@ kernel void prefill_qsa_select_codes(device const half *scores [[buffer(0)]], de
     if (tid == 0u) outBits[w] = 0u;
   threadgroup_barrier(mem_flags::mem_device);
   device atomic_uint *atomicBits = reinterpret_cast<device atomic_uint *>(outBits);
-  for (uint b = sg; b < complete; b += kSgs) {
+  for (uint b = tieFirst; b < tieEnd; ++b) {
     const uint v = boundedScore(b) & prefixMask;
     if (lane == 0u && (v > prefix || (v == prefix && (all || before++ < wanted))))
       atomic_fetch_or_explicit(&atomicBits[b >> 5], 1u << (b & 31u), memory_order_relaxed);

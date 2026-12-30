@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -778,6 +779,168 @@ static int testGdnEdge(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> 
   return fails;
 }
 
+static int testQsaSelectCodesTieBreak(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib) {
+  auto pso = loadPipe(dev, lib, "prefill_qsa_select_codes");
+  constexpr uint32_t complete = 5000u, pos0 = complete * 4u - 1u;
+  constexpr uint32_t stride = ((complete + 63u) / 64u) * 64u;
+  constexpr uint32_t maskWords = (complete + 31u) / 32u;
+  std::vector<uint16_t> scores(stride, 0x3C00u); // fp16 1.0 everywhere -> triggers fallback (>1920 tied blocks)
+  std::vector<uint32_t> initMask(maskWords, 0xDEADBEEFu);
+  std::vector<uint16_t> qBf(4u * 128u, 0u);
+  std::vector<uint16_t> qsaIdx(size_t(complete) * 128u, 0u);
+  std::vector<float> scales(stride + 4u, 1.0f);
+  std::vector<float> limits(128u * 2u, 1.0f);
+
+  id<MTLBuffer> bScores = mkBuf(dev, scores.size() * 2, scores.data());
+  id<MTLBuffer> bMask = mkBuf(dev, initMask.size() * 4, initMask.data());
+  id<MTLBuffer> bQBf = mkBuf(dev, qBf.size() * 2, qBf.data());
+  id<MTLBuffer> bIdx = mkBuf(dev, qsaIdx.size() * 2, qsaIdx.data());
+  id<MTLBuffer> bScales = mkBuf(dev, scales.size() * 4, scales.data());
+  id<MTLBuffer> bLimits = mkBuf(dev, limits.size() * 4, limits.data());
+  PrefillQsaArgs args{pos0, 1u, 0u, 0u, complete, stride, 1u, maskWords};
+
+  id<MTLCommandBuffer> cb = [q commandBuffer];
+  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  [enc setComputePipelineState:pso];
+  [enc setBuffer:bScores offset:0 atIndex:0];
+  [enc setBuffer:bMask offset:0 atIndex:1];
+  [enc setBuffer:bQBf offset:0 atIndex:2];
+  [enc setBuffer:bIdx offset:0 atIndex:3];
+  [enc setBuffer:bScales offset:0 atIndex:4];
+  [enc setBuffer:bLimits offset:0 atIndex:5];
+  [enc setBytes:&args length:sizeof args atIndex:6];
+  [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [enc endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+
+  const uint32_t *got = reinterpret_cast<const uint32_t *>(bMask.contents);
+  int pop = 0, mismatch = 0, firstW = -1;
+  for (uint32_t w = 0; w < maskWords; ++w) {
+    pop += __builtin_popcount(got[w]);
+    const uint32_t exp = (w < 16u) ? 0xFFFFFFFFu : 0u;
+    if (got[w] != exp) {
+      if (firstW < 0) firstW = int(w);
+      ++mismatch;
+    }
+  }
+  if (mismatch || pop != 512) {
+    std::printf("[FAIL] qsa_select_codes tie_break_5000: pop=%d mismatches=%d firstW=%d got=0x%08x\n",
+                pop, mismatch, firstW, firstW >= 0 ? got[firstW] : 0u);
+    return 1;
+  }
+  std::printf("[PASS] qsa_select_codes tie_break_5000 (blocks 0..511 exact)\n");
+  return 0;
+}
+
+static int testHcNormQ8CodesNan(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib) {
+  constexpr uint32_t R = 2u, W = 8192u, H = 2048u, SC = W >> 5;
+  int fails = 0;
+  std::vector<float> norm(W, 1.0f), wNew(R * 4u, 0.0f), wPrev(R * 4u, 1.0f);
+  std::vector<uint8_t> inject(32768u + 2048u, 0u);
+  std::vector<uint16_t> br(R * H, f2bf16(0.25f));
+  std::vector<int8_t> nCodes(R * W, 0);
+  std::vector<float> nScales(R * SC, 0.0f);
+
+  // Test 1: prefill_hc_norm_q8_codes with row 0 valid, row 1 containing a single NaN in streams.
+  {
+    auto pso = loadPipe(dev, lib, "prefill_hc_norm_q8_codes");
+    std::vector<uint16_t> streams(R * W, f2bf16(0.5f));
+    streams[W + 17] = 0x7FC0u; // qNaN in row 1
+    id<MTLBuffer> bSt = mkBuf(dev, streams.size() * 2, streams.data());
+    id<MTLBuffer> bNm = mkBuf(dev, norm.size() * 4, norm.data());
+    id<MTLBuffer> bIn = mkBuf(dev, inject.size(), inject.data());
+    id<MTLBuffer> bNc = mkBuf(dev, nCodes.size(), nCodes.data());
+    id<MTLBuffer> bNs = mkBuf(dev, nScales.size() * 4, nScales.data());
+    id<MTLBuffer> bWn = mkBuf(dev, wNew.size() * 4, wNew.data());
+    id<MTLBuffer> bBr = mkBuf(dev, br.size() * 2, br.data());
+    id<MTLBuffer> bWp = mkBuf(dev, wPrev.size() * 4, wPrev.data());
+    PrefillHcArgs ha{R, 0u, 0u, 0u};
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:bSt offset:0 atIndex:0];
+    [enc setBuffer:bNm offset:0 atIndex:1];
+    [enc setBuffer:bIn offset:0 atIndex:2];
+    [enc setBuffer:bNc offset:0 atIndex:3];
+    [enc setBuffer:bNs offset:0 atIndex:4];
+    [enc setBuffer:bWn offset:0 atIndex:5];
+    [enc setBuffer:bBr offset:0 atIndex:6];
+    [enc setBuffer:bWp offset:0 atIndex:7];
+    [enc setBytes:&ha length:sizeof ha atIndex:8];
+    [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    const float *ns = reinterpret_cast<const float *>(bNs.contents);
+    bool r0ok = true, r1s0nan = true, r1other = true;
+    for (uint32_t i = 0; i < SC; ++i) r0ok &= std::isfinite(ns[i]) && ns[i] > 0.f;
+    for (uint32_t i = 0; i < SC / 4u; ++i) r1s0nan &= std::isnan(ns[SC + i]);
+    for (uint32_t i = SC / 4u; i < SC; ++i) r1other &= std::isfinite(ns[SC + i]) && ns[SC + i] > 0.f;
+    if (!r0ok || !r1s0nan || !r1other) {
+      std::printf("[FAIL] hc_norm_q8_codes nan_prop: r0ok=%d r1s0nan=%d r1other=%d\n", r0ok, r1s0nan, r1other);
+      ++fails;
+    } else {
+      std::printf("[PASS] hc_norm_q8_codes nan_prop (stream 0 NaN, streams 1-3 finite)\n");
+    }
+  }
+
+  // Test 2: prefill_moe_combine_hc_norm_q8_codes with row 0 valid, row 1 having NaN scale in Q8_0 expOut.
+  {
+    auto pso = loadPipe(dev, lib, "prefill_moe_combine_hc_norm_q8_codes");
+    std::vector<uint16_t> streams(R * W, f2bf16(0.5f));
+    const size_t eCodesBytes = size_t(2048u) * 8u * H;
+    const size_t eScalesBytes = size_t(2048u) * 8u * (H >> 5) * 4u;
+    std::vector<uint8_t> expOut(eCodesBytes + eScalesBytes, 0u);
+    float *eSc = reinterpret_cast<float *>(expOut.data() + eCodesBytes);
+    for (uint32_t i = 0; i < R * 8u * (H >> 5); ++i) eSc[i] = 0.01f;
+    eSc[1u * 8u * (H >> 5) + 0u] = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> routeW(R * 8u, 0.125f), shGate(R, 0.5f);
+    id<MTLBuffer> bSt = mkBuf(dev, streams.size() * 2, streams.data());
+    id<MTLBuffer> bNm = mkBuf(dev, norm.size() * 4, norm.data());
+    id<MTLBuffer> bIn = mkBuf(dev, inject.size(), inject.data());
+    id<MTLBuffer> bNc = mkBuf(dev, nCodes.size(), nCodes.data());
+    id<MTLBuffer> bNs = mkBuf(dev, nScales.size() * 4, nScales.data());
+    id<MTLBuffer> bWn = mkBuf(dev, wNew.size() * 4, wNew.data());
+    id<MTLBuffer> bWp = mkBuf(dev, wPrev.size() * 4, wPrev.data());
+    id<MTLBuffer> bEo = mkBuf(dev, expOut.size(), expOut.data());
+    id<MTLBuffer> bRw = mkBuf(dev, routeW.size() * 4, routeW.data());
+    id<MTLBuffer> bSh = mkBuf(dev, br.size() * 2, br.data());
+    id<MTLBuffer> bSg = mkBuf(dev, shGate.size() * 4, shGate.data());
+    uint32_t rowsArg = R;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:bSt offset:0 atIndex:0];
+    [enc setBuffer:bNm offset:0 atIndex:1];
+    [enc setBuffer:bIn offset:0 atIndex:2];
+    [enc setBuffer:bNc offset:0 atIndex:3];
+    [enc setBuffer:bNs offset:0 atIndex:4];
+    [enc setBuffer:bWn offset:0 atIndex:5];
+    [enc setBuffer:bWp offset:0 atIndex:6];
+    [enc setBuffer:bEo offset:0 atIndex:7];
+    [enc setBuffer:bRw offset:0 atIndex:8];
+    [enc setBuffer:bSh offset:0 atIndex:9];
+    [enc setBuffer:bSg offset:0 atIndex:10];
+    [enc setBytes:&rowsArg length:sizeof rowsArg atIndex:11];
+    [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    const float *ns = reinterpret_cast<const float *>(bNs.contents);
+    bool r0ok = true, r1nan = true;
+    for (uint32_t i = 0; i < SC; ++i) r0ok &= std::isfinite(ns[i]) && ns[i] > 0.f;
+    for (uint32_t i = 0; i < SC; ++i) r1nan &= std::isnan(ns[SC + i]);
+    if (!r0ok || !r1nan) {
+      std::printf("[FAIL] moe_combine_hc_norm_q8_codes nan_prop: r0ok=%d r1nan=%d\n", r0ok, r1nan);
+      ++fails;
+    } else {
+      std::printf("[PASS] moe_combine_hc_norm_q8_codes nan_prop\n");
+    }
+  }
+  return fails;
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -792,6 +955,8 @@ int main(int argc, char **argv) {
     }
     int fails = 0;
     fails += testQsaSelect(dev, q, lib);
+    fails += testQsaSelectCodesTieBreak(dev, q, lib);
+    fails += testHcNormQ8CodesNan(dev, q, lib);
     fails += testSparseList(dev, q, lib);
     fails += testSparseAttn(dev, q, lib);
     fails += testGdnEdge(dev, q, lib);

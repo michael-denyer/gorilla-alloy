@@ -30,7 +30,8 @@ public:
   // runs Engine::head(enc, 1) on the final token, sets eng.position()=count with fold_=0,
   // and returns the predicted first generated token (also left in eng.s.logits[0]).
   // If `onCaptures` is set, invokes it on each chunk's F32 captures [rows][5][2048]
-  // inside the chunk's Encoder before finishing the chunk.
+  // inside the chunk's Encoder before finishing the chunk (capture writes are skipped for chunks
+  // strictly outside DFlash2's 2048-token window).
   // `beforeChunk` runs before each chunk and returns whether to go on. After a false, ingest returns
   // nothing and `eng` needs reset().
   std::optional<uint32_t> ingest(const uint32_t *tokens, uint32_t count, uint32_t chunkSize = 0,
