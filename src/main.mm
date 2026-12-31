@@ -324,7 +324,10 @@ int refTreeRoutes(const char *targetPath, const char *treesPath) {
       throw std::runtime_error("short Q4TR file");
     while (stepped < anchor) base.step(tokens[stepped++]);
     std::vector<int> children(rows, 0);
-    for (uint32_t r = 1; r < rows; ++r) ++children[parents[r]];
+    for (uint32_t r = 1; r < rows; ++r) {
+      if (parents[r] < 0 || uint32_t(parents[r]) >= r) throw std::runtime_error("a row of the Q4TR file has no parent before it");
+      ++children[parents[r]];
+    }
     std::vector<std::unique_ptr<ref::Model>> state(rows);
     std::vector<std::array<bool, 256>> used(40, std::array<bool, 256>{});
     for (uint32_t r = 0; r < rows; ++r) {
