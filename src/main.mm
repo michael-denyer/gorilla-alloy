@@ -322,6 +322,7 @@ int refTreeRoutes(const char *targetPath, const char *treesPath) {
     std::vector<int32_t> parents(rows);
     if (std::fread(toks.data(), 4, rows, rf) != rows || std::fread(parents.data(), 4, rows, rf) != rows)
       throw std::runtime_error("short Q4TR file");
+    if (anchor > tokens.size()) throw std::runtime_error("a tree of the Q4TR file is past the end of the target dump");
     while (stepped < anchor) base.step(tokens[stepped++]);
     std::vector<int> children(rows, 0);
     for (uint32_t r = 1; r < rows; ++r) {

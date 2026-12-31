@@ -27,8 +27,10 @@ std::string extractContent(const JsonValue &v) {
     std::string out;
     for (const JsonValue &part : v.arr) {
       if (!part.isObject()) throw std::runtime_error("message content array elements must be objects");
-      const JsonValue *type = part.get("type"), *text = part.get("text");
-      if ((type && type->str != "text") || !text || !text->isString())
+      const JsonValue *type = part.get("type");
+      const std::string kind = type ? type->str : "text"; // a part has its text under the name of its type
+      const JsonValue *text = part.get(kind);
+      if ((kind != "text" && kind != "refusal") || !text || !text->isString())
         throw std::runtime_error("message content parts must be text");
       out += text->str;
     }
