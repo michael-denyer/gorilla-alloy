@@ -454,21 +454,18 @@ void testMiscHelpers() {
             req.headers.at("content-type") == "application/json" && req.headers.at("x-a") == "1",
         "header parse");
 
-  // The body that a request with these headers has, or why it is refused.
-  const auto body = [](const std::string &headers) {
+  // `want` is the body that a request with these headers has, or why it is refused.
+  const auto expectBody = [](const std::string &headers, const std::string &want) {
     int fds[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) return std::string("no socket pair");
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) return fail("readHttpRequest", "no socket pair");
     q4e::HttpRequest got;
     q4e::HttpError refused{};
     const bool sent = q4e::sendAll(fds[0], "POST / HTTP/1.1\r\n" + headers + "\r\n\r\nhello");
     close(fds[0]);
     const bool ok = sent && q4e::readHttpRequest(fds[1], got, refused);
     close(fds[1]);
-    return ok ? got.body : refused.message;
-  };
-  const auto expectBody = [&](const std::string &headers, const std::string &want) {
-    const std::string got = body(headers);
-    check("readHttpRequest", got == want, headers + ": " + got);
+    const std::string &outcome = ok ? got.body : refused.message;
+    check("readHttpRequest", outcome == want, headers + ": " + outcome);
   };
   expectBody("Content-Length: 5", "hello");
   expectBody("Content-Length: 5\r\nContent-Length: 5", "hello");

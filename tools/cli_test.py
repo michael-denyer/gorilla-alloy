@@ -123,8 +123,9 @@ def main() -> int:
         print(f"{'PASS' if ok else 'FAIL'} {' '.join(f'{k}={v}' for k, v in env.items())} {arguments}: {outcome}")
     # Pages that use OpenAI's library send headers of its own. * lets them in, but does not cover Authorization.
     headers = re.findall(r"Access-Control-Allow-Headers: (.*)\r", preflight())
-    failed += headers != ["*, Authorization"]
-    print(f"{'PASS' if headers == ['*, Authorization'] else 'FAIL'} headers a web page may send: {headers}")
+    ok = headers == ["*, Authorization"]
+    failed += not ok
+    print(f"{'PASS' if ok else 'FAIL'} headers a web page may send: {headers}")
     missing = unlisted()
     print(f"{'FAIL' if missing else 'PASS'} --help leaves out: {', '.join(missing) or 'nothing'}")
     return 1 if failed or missing else 0
