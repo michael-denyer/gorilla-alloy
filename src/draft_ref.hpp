@@ -21,7 +21,6 @@ public:
   // The draft's most likely chain of up to 7 tokens after `anchor`, the next
   // token at position contextLength(). Stops before a stop token.
   std::vector<uint32_t> propose(uint32_t anchor);
-  // Drops context past `positions`.
 
   // The last propose()'s per-position draft logits' top 16 (best first) and
   // the selector's edge score for predecessor a and candidate b at position p.

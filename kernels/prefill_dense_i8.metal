@@ -343,7 +343,7 @@ inline void run_staged_i8(device const uint4 *codes, device const float4 *scales
       const ulong o = ulong(m) * a.yStride + col0 + coord.x + off.x;
       if constexpr (SILU_MUL) {
         const float gv = float(gateIn[o]);
-        Y[o] = bfloat((gv / (1.0f + fast::exp2(-kLog2e * gv))) * sums[f][e]);
+        Y[o] = bfloat(silu(gv) * sums[f][e]);
       } else {
         Y[o] = bfloat(sums[f][e]);
       }

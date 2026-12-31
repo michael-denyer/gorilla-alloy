@@ -330,7 +330,7 @@ kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device co
       partials[(ulong(tg.y) * a.rows + row) * a.N + col0 + col] = sum;
     } else {
       const float x = float(bfloat(sum)) * 0.25f;
-      Ybf[ulong(row) * a.yStride + col0 + col] = bfloat(x / (1.f + fast::exp2(-kLog2e * x)));
+      Ybf[ulong(row) * a.yStride + col0 + col] = bfloat(silu(x));
     }
   }
   if (a.splits <= 1) return;
@@ -354,7 +354,7 @@ kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device co
       total += (s == tg.y) ? own[o] : partials[(ulong(s) * a.rows + row) * a.N + col0 + col];
     }
     const float x = float(bfloat(total)) * 0.25f;
-    Ybf[ulong(row) * a.yStride + col0 + col] = bfloat(x / (1.f + fast::exp2(-kLog2e * x)));
+    Ybf[ulong(row) * a.yStride + col0 + col] = bfloat(silu(x));
   }
   if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 }
@@ -436,7 +436,7 @@ kernel void dense_m2d_hc_up_mix(device const uchar *W [[buffer(0)]], device cons
       float total = 0.0f;
       for (uint s = 0; s < m2d::kSimds; ++s) total += parts[s][row][col];
       const float g = float(bfloat(total));
-      mixSum[o] += float(N_in[ulong(row) * 8192 + scol0 + col]) * (1.f / (1.f + fast::exp2(-kLog2e * g)));
+      mixSum[o] += float(N_in[ulong(row) * 8192 + scol0 + col]) * sigm(g);
     }
   }
 

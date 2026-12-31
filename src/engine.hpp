@@ -6,10 +6,9 @@
 #include "kernel_args.h"
 
 #include <array>
-#include <atomic>
-#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace q4e {
@@ -209,8 +208,7 @@ private:
   std::unique_ptr<Gpu> gpu_;
   // Brings the PLE table into the file cache, as each entry read from disk takes 0.1 ms. Declared after model_, so that it
   // ends before the file is unmapped.
-  std::future<void> readAhead_;
-  std::atomic<bool> closing_{false};
+  std::jthread readAhead_;
   EngineOptions options_;
   // The buffers, beside the keys and values, that hold what the committed tokens left behind.
   std::vector<BufView> recurrentState() const;

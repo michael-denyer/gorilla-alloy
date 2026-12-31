@@ -36,10 +36,6 @@ PlaneViews fromMoe(const MoeNativePlanes &m) {
   return {m.p0, m.p1, m.meta, m.type, m.K, m.N};
 }
 
-bool hasDenseType(uint32_t t) {
-  return t == GGML_Q8_0 || t == GGML_Q5_K || t == GGML_Q6_K || t == GGML_IQ4_XS || t == GGML_BF16;
-}
-
 bool hasPairCombo(uint32_t t0, uint32_t t1) {
   return (t0 == 13 && t1 == 8) || (t0 == 23 && t1 == 8);
 }
@@ -85,8 +81,8 @@ void dispatchI8Dense(Encoder &enc, const PlaneViews &w, const I8ActViews &act, B
 void dispatchDense(Encoder &enc, const PlaneViews &w, BufView xBf, BufView yBf, uint32_t rows,
                    uint32_t xStride, uint32_t yStride, const I8ActViews *act = nullptr,
                    bool preQuantized = false) {
-  if (!w || !hasDenseType(w.type) || (w.K % 256u) != 0 || (w.N % 64u) != 0)
-    throw std::runtime_error("prefill: unsupported dense weight format " + std::to_string(w.type));
+  if (!w || (w.K % 256u) != 0 || (w.N % 64u) != 0)
+    throw std::runtime_error("prefill: no dense weight of " + std::to_string(w.K) + " by " + std::to_string(w.N));
   if (act && rows > 256u && isStagedI8Type(w.type) && w.K <= 4096u) {
     if (!preQuantized) dispatchI8Quant(enc, xBf, *act, rows, w.K, xStride);
     dispatchI8Dense(enc, w, *act, yBf, rows, yStride);
@@ -250,7 +246,7 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
     qsaMasks_ = g.alloc(R * uint64_t(qsaMaskWords_) * 4ull, "pf-qsa-masks");
   }
 
-  // Not in the arena: the CPU fills it while the GPU may run layer 0.
+  // Not in the arena: the CPU fills it before layer 0 runs, and layer 1 reads it.
   pleEntries_ = g.allocScratch(R * kPleBlocks * kPleBlockBytes, "pf-ple-entries");
 
   // The hyper-connection, n-gram table, GDN, attention and expert stages never run at the same time.

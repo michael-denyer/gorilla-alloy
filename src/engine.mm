@@ -65,7 +65,7 @@ void packRouterBf16(const Weight &router, uint8_t *to) {
 
 } // namespace
 
-Engine::~Engine() { closing_ = true; }
+Engine::~Engine() = default;
 
 Engine::Engine(const std::string &gguf, const std::string &metallib, const EngineOptions &options)
     : model_(std::make_unique<GgufModel>(gguf)), repackCache_(std::make_unique<RepackCache>()),
@@ -74,10 +74,10 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   checkDecodeKernels(*gpu_);
   if (options_.globals) {
     embedding = view(model_->tensor("token_embd.weight"));
-    readAhead_ = std::async(std::launch::async, [this, &table = model_->tensor("per_layer_token_embd.weight")] {
+    readAhead_ = std::jthread([&table = model_->tensor("per_layer_token_embd.weight")](std::stop_token stop) {
       constexpr uint64_t kChunk = 64ull << 20;
       const uint64_t pad = reinterpret_cast<uintptr_t>(table.data) % Gpu::kPage, end = pad + table.bytes;
-      for (uint64_t at = 0; at < end && !closing_; at += kChunk) {
+      for (uint64_t at = 0; at < end && !stop.stop_requested(); at += kChunk) {
         const uint8_t *chunk = table.data - pad + at;
         const uint64_t bytes = std::min(kChunk, end - at);
         madvise(const_cast<uint8_t *>(chunk), bytes, MADV_WILLNEED);
@@ -176,7 +176,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
     addMoeM2d(w.downShared, w.downSharedM2d, true);
   }
 
-  // Persistent repack cache applies to full-model non-copy runs.
+  // Only an engine with the whole model uses the repack cache.
   const std::string cacheDir =
       (options_.allLayers && options_.globals)
           ? RepackCache::resolveCacheDir(options_.useCache, options_.cacheDir)
