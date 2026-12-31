@@ -444,14 +444,12 @@ def check_context_variables(program, model_flags):
         assert f"max-context {used} exceeds" in res.stderr, f"with {given}: {res.stderr}"
 
 
-def run_spec(program, prompt_text, max_tokens, rows, lookup_rows, model_flags):
+def run_spec(program, prompt_text, max_tokens, model_flags):
     cmd = [
         program,
         "spec",
         prompt_text,
         str(max_tokens),
-        str(rows),
-        str(lookup_rows),
         *model_flags,
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -472,8 +470,6 @@ def main():
     ap.add_argument("--model", default=None, help="optional --model PATH")
     ap.add_argument("--draft", default=None, help="optional --draft PATH")
     ap.add_argument("--max-context", type=int, default=16384)
-    ap.add_argument("--rows", type=int, default=7)
-    ap.add_argument("--lookup-rows", type=int, default=15)
     ap.add_argument("--ready-timeout", type=float, default=180.0)
     args = ap.parse_args()
 
@@ -487,7 +483,7 @@ def main():
 
     print("[1/12] Testing the context variables, then running gorilla-alloy spec for the T=0 match...", flush=True)
     check_context_variables(program, model_flags)
-    spec_text, spec_ids = run_spec(program, prompt_text, max_toks_match, args.rows, args.lookup_rows, model_flags)
+    spec_text, spec_ids = run_spec(program, prompt_text, max_toks_match, model_flags)
     print(f"      gorilla-alloy spec produced {len(spec_ids)} tokens ({len(spec_text)} chars)", flush=True)
 
     port = args.port or pick_free_port(args.host)
@@ -501,10 +497,6 @@ def main():
         str(port),
         "--max-context",
         str(args.max_context),
-        "--rows",
-        str(args.rows),
-        "--lookup-rows",
-        str(args.lookup_rows),
         *model_flags,
     ]
     page = "http://localhost:3000"

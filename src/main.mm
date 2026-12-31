@@ -131,7 +131,7 @@ int usage() {
                "  gorilla-alloy ref-spec TEXT [N]      CPU reference with the DFlash2 draft's chains, reporting acceptance\n"
                "  gorilla-alloy spec TEXT [N] [ROWS] [LOOKUP_ROWS] [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
                "                             speculative decode on the GPU, a tree of at most ROWS draft rows\n"
-               "                             (default 7; 0: the selector's chain of 7), up to LOOKUP_ROWS of them the\n"
+               "                             (default 15; 0: the selector's chain of 7), up to LOOKUP_ROWS of them the\n"
                "                             lookup chain's (default 15)\n"
                "  gorilla-alloy bench [--rounds N] [--rows R] [--max-tokens M] [--prompts PATH] [--out JSONL]\n"
                "            [--lookup-rows N] [--nonce-seed N]\n"

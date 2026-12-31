@@ -135,7 +135,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     // decoding changes from dense to sparse attention would round its first rows in another way than plain decoding.
     const uint32_t position = target_.position();
     const uint32_t deepest = position < kQsaThreshold ? kQsaThreshold - 1 - position : kMaxVerifyRows - 1;
-    const VerifyTree tree = buildVerify(lat, next, match, lookupAcceptance_, policy, deepest);
+    const VerifyTree tree = buildVerify(lat, next, match, lookupAcceptance_, policy, deepest, sampleMode);
     const auto c2 = Clock::now();
     const uint32_t rows = uint32_t(tree.tokens.size());
     const uint32_t maxAccept = 1 + std::min(rows - 1, maxTokens - st.generated);

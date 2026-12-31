@@ -258,7 +258,6 @@ bool runSyntheticTests(Gpu &gpu, double bonferroniAlpha) {
 int main(int argc, char **argv) {
   uint32_t N = 4; // seeds for each prompt and sampling setting
   TreePolicy policy;
-  policy.rows = 7;
   SamplingParams sp;
   sp.temperature = 0.7f;
   sp.topK = 40;
@@ -384,11 +383,11 @@ int main(int argc, char **argv) {
                     ssp.temperature, ssp.minP, pass ? "PASS" : "FAIL", same, runs, tokens);
       }
     }
-    // Also exercise full 16-row verify trees (rows=15) on pure/min-p and top-k/top-p.
-    if (policy.rows != Engine::kMaxRows - 1) {
+    // Also exercise verify trees that always have 16 rows, on pure/min-p and top-k/top-p.
+    {
       TreePolicy fullTree = policy;
       fullTree.rows = Engine::kMaxRows - 1;
-      fullTree.leastEstimate = 0;
+      fullTree.leastEstimate = fullTree.leastWideGain = 0;
       const auto prompt = chatTokens(tok, prompts[1].second);
       uint32_t same16 = 0;
       for (SamplingParams ssp : {sp, minPOnly}) {
