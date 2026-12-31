@@ -49,8 +49,8 @@ template <> struct SharedFmtTraits<GGML_Q5_K> {
   static inline SuperMeta loadMeta(device const uchar *meta) {
     return {*(device const uint4 *)meta};
   }
-  static inline void decodeChunk(device const uchar *p0, device const uchar *p1, SuperMeta m,
-                                 uint jg, ushort c, thread half4 &lo, thread half4 &hi) {
+  template <class Grids>
+  static inline void decodeEntry(Grids, device const uchar *p0, device const uchar *p1, SuperMeta m, uint jg, ushort c, thread half4 &lo, thread half4 &hi) {
     uint sc, mn;
     if (jg < 4u) {
       const uint sh = 8u * jg;
@@ -81,8 +81,8 @@ template <> struct SharedFmtTraits<GGML_Q6_K> {
     const float d = float(*(device const half *)(meta + 16u));
     return {sc, d};
   }
-  static inline void decodeChunk(device const uchar *p0, device const uchar *p1, SuperMeta m,
-                                 uint jg, ushort c, thread half4 &lo, thread half4 &hi) {
+  template <class Grids>
+  static inline void decodeEntry(Grids, device const uchar *p0, device const uchar *p1, SuperMeta m, uint jg, ushort c, thread half4 &lo, thread half4 &hi) {
     const uint w = (jg < 2u) ? m.sc.x : (jg < 4u) ? m.sc.y : (jg < 6u) ? m.sc.z : m.sc.w;
     const uint pair = w >> (16u * (jg & 1u));
     const float s0 = m.d * float(as_type<char>(uchar(pair & 0xFFu)));
@@ -102,8 +102,8 @@ template <> struct SharedFmtTraits<GGML_IQ4_XS> {
     const uint2 u = *(device const uint2 *)meta;
     return {float(as_type<half>(ushort(u.x & 0xFFFFu))), u.x >> 16, u.y};
   }
-  static inline void decodeChunk(device const uchar *p0, device const uchar * /*p1*/, SuperMeta m,
-                                 uint jg, ushort c, thread half4 &lo, thread half4 &hi) {
+  template <class Grids>
+  static inline void decodeEntry(Grids, device const uchar *p0, device const uchar * /*p1*/, SuperMeta m, uint jg, ushort c, thread half4 &lo, thread half4 &hi) {
     const int ls = int((m.sl >> (4u * jg)) & 0xFu) | int(((m.sh >> (2u * jg)) & 3u) << 4);
     const float s = m.d * float(ls - 32);
     const uchar4 b = as_type<uchar4>(*(device const uint *)(p0 + 4u * c));
@@ -114,13 +114,19 @@ template <> struct SharedFmtTraits<GGML_IQ4_XS> {
   }
 };
 
-// Core routed matmul2d(16, 32, 16) walk (entry-order uint4 bfloat X loads, hoisted meta).
-template <uint TYPE, bool GT8, class XPtr>
+// The 8 inputs of group `g` that a lane multiplies, the first 4 for the first 16 columns. A routed expert's planes are in
+// entry order, so its lanes read 16 neighbouring bytes. The shared expert's are in chunk order, two runs of 8 bytes.
+template <class XPtr> inline uint4 m2d_x_group(XPtr x, uint g) {
+  if constexpr (sizeof(x[0]) == 16) return x[g * 4u];
+  else return uint4(x[g * 8u], x[g * 8u + 4u]);
+}
+
+// Core matmul2d(16, 32, 16) walk over one expert's 32 columns (hoisted meta). F: the format's traits.
+template <class F, bool GT8, class XPtr>
 inline void moe_m2d_walk(IqGridTexture grids, device const uchar *p0, device const uchar *p1, device const uchar *meta,
                          XPtr x0, XPtr x1,
                          uint expert, uint col0, uint N, uint K, ushort lane,
                          thread float (&out)[16]) {
-  using F = IqFmtTraits<TYPE>;
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
@@ -162,8 +168,8 @@ inline void moe_m2d_walk(IqGridTexture grids, device const uchar *p0, device con
           second[4u * j + i] = hi[i];
         }
       }
-      const uint4 v0 = x0[g * 4u];
-      const uint4 v1 = GT8 ? x1[g * 4u] : v0;
+      const uint4 v0 = m2d_x_group(x0, g);
+      const uint4 v1 = GT8 ? m2d_x_group(x1, g) : v0;
       {
         const bfloat4 a0 = as_type<bfloat4>(v0.xy), a1 = as_type<bfloat4>(v1.xy);
 #pragma unroll
@@ -175,81 +181,6 @@ inline void moe_m2d_walk(IqGridTexture grids, device const uchar *p0, device con
       }
       {
         const bfloat4 b0 = as_type<bfloat4>(v0.zw), b1 = as_type<bfloat4>(v1.zw);
-#pragma unroll
-        for (ushort i = 0; i < 4; ++i) {
-          left[i] = b0[i];
-          left[4u + i] = b1[i];
-        }
-        op.run(left, second, acc);
-      }
-    }
-  }
-#pragma unroll
-  for (ushort e = 0; e < 16; ++e) out[e] = acc[e];
-}
-
-// Core shared-expert matmul2d(16, 32, 16) walk (chunk-order uint2 bfloat X loads, hoisted meta).
-template <uint TYPE, bool GT8, class XPtr2>
-inline void moe_m2d_walk_shared(device const uchar *p0, device const uchar *p1, device const uchar *meta,
-                                XPtr2 x0, XPtr2 x1,
-                                uint col0, uint K, ushort lane,
-                                thread float (&out)[16]) {
-  using F = SharedFmtTraits<TYPE>;
-  constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
-                                            matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroup> op;
-  auto left = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
-  auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-  auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-  auto acc = op.template get_destination_cooperative_tensor<decltype(left), decltype(first), float>();
-#pragma unroll
-  for (ushort e = 0; e < 16; ++e) acc[e] = 0.0f;
-
-  const ushort2 coord = lane_quad(lane);
-  const ushort c = coord.x >> 2;
-  const uint G = K >> 5, U = K >> 8;
-  const ulong tileIdx = ulong(col0 >> 6);
-  const uint rowInTile = (col0 & 63u) + coord.y;
-
-  device const uchar *c0 = p0 + (tileIdx * G * kM2dTileRows + rowInTile) * F::P0;
-  device const uchar *c1 = p1 + (tileIdx * G * kM2dTileRows + rowInTile) * F::P1;
-  device const uchar *cm = meta + (tileIdx * U * kM2dTileRows + rowInTile) * F::MB;
-
-  for (uint u = 0; u < U; ++u) {
-    device const uchar *um = cm + ulong(u) * kM2dTileRows * F::MB;
-    typename F::SuperMeta sm[4];
-#pragma unroll
-    for (ushort j = 0; j < 4; ++j) sm[j] = F::loadMeta(um + 8u * j * F::MB);
-
-    for (uint jg = 0; jg < 8u; ++jg) {
-      const uint g = u * 8u + jg;
-      device const uchar *g0 = c0 + ulong(g) * kM2dTileRows * F::P0;
-      device const uchar *g1 = c1 + ulong(g) * kM2dTileRows * F::P1;
-#pragma unroll
-      for (ushort j = 0; j < 4; ++j) {
-        half4 lo, hi;
-        F::decodeChunk(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, c, lo, hi);
-#pragma unroll
-        for (ushort i = 0; i < 4; ++i) {
-          first[4u * j + i] = lo[i];
-          second[4u * j + i] = hi[i];
-        }
-      }
-      {
-        const uint2 v0 = x0[g * 8u];
-        const uint2 v1 = GT8 ? x1[g * 8u] : v0;
-        const bfloat4 a0 = as_type<bfloat4>(v0), a1 = as_type<bfloat4>(v1);
-#pragma unroll
-        for (ushort i = 0; i < 4; ++i) {
-          left[i] = a0[i];
-          left[4u + i] = a1[i];
-        }
-        op.run(left, first, acc);
-      }
-      {
-        const uint2 v0 = x0[g * 8u + 4u];
-        const uint2 v1 = GT8 ? x1[g * 8u + 4u] : v0;
-        const bfloat4 b0 = as_type<bfloat4>(v0), b1 = as_type<bfloat4>(v1);
 #pragma unroll
         for (ushort i = 0; i < 4; ++i) {
           left[i] = b0[i];
@@ -284,27 +215,27 @@ inline void moe_m2d_gu_tile(IqGridTexture grids, device const uchar *gp0, device
     const uint r0 = min(uint(coord.y), nRows - 1u);
     device const uint2 *x0 = (device const uint2 *)(xBf16 + ulong(r0) * 2048u + coord.x);
     if (nRows <= 8u) {
-      if (simd == 0u) moe_m2d_walk_shared<SH_G, false>(sgp0, sgp1, sgmeta, x0, x0, col0, 2048u, ushort(lane), sums);
-      else            moe_m2d_walk_shared<SH_U, false>(sup0, sup1, sumeta, x0, x0, col0, 2048u, ushort(lane), sums);
+      if (simd == 0u) moe_m2d_walk<SharedFmtTraits<SH_G>, false>(grids, sgp0, sgp1, sgmeta, x0, x0, 0u, col0, 512u, 2048u, ushort(lane), sums);
+      else            moe_m2d_walk<SharedFmtTraits<SH_U>, false>(grids, sup0, sup1, sumeta, x0, x0, 0u, col0, 512u, 2048u, ushort(lane), sums);
     } else {
       const uint r1 = min(uint(coord.y) + 8u, nRows - 1u);
       device const uint2 *x1 = (device const uint2 *)(xBf16 + ulong(r1) * 2048u + coord.x);
-      if (simd == 0u) moe_m2d_walk_shared<SH_G, true>(sgp0, sgp1, sgmeta, x0, x1, col0, 2048u, ushort(lane), sums);
-      else            moe_m2d_walk_shared<SH_U, true>(sup0, sup1, sumeta, x0, x1, col0, 2048u, ushort(lane), sums);
+      if (simd == 0u) moe_m2d_walk<SharedFmtTraits<SH_G>, true>(grids, sgp0, sgp1, sgmeta, x0, x1, 0u, col0, 512u, 2048u, ushort(lane), sums);
+      else            moe_m2d_walk<SharedFmtTraits<SH_U>, true>(grids, sup0, sup1, sumeta, x0, x1, 0u, col0, 512u, 2048u, ushort(lane), sums);
     }
   } else {
     const uint r0 = min(uint(coord.y), nRows - 1u);
     const uint row0 = groups[kM2dSlotsOff + firstSlot + r0] / 9u;
     device const uint4 *x0 = (device const uint4 *)(xBf16 + ulong(row0) * 2048u + 2u * coord.x);
     if (nRows <= 8u) {
-      if (simd == 0u) moe_m2d_walk<TYPE_G, false>(grids, gp0, gp1, gmeta, x0, x0, expert, col0, 512u, 2048u, ushort(lane), sums);
-      else            moe_m2d_walk<TYPE_U, false>(grids, up0, up1, umeta, x0, x0, expert, col0, 512u, 2048u, ushort(lane), sums);
+      if (simd == 0u) moe_m2d_walk<IqFmtTraits<TYPE_G>, false>(grids, gp0, gp1, gmeta, x0, x0, expert, col0, 512u, 2048u, ushort(lane), sums);
+      else            moe_m2d_walk<IqFmtTraits<TYPE_U>, false>(grids, up0, up1, umeta, x0, x0, expert, col0, 512u, 2048u, ushort(lane), sums);
     } else {
       const uint r1 = min(uint(coord.y) + 8u, nRows - 1u);
       const uint row1 = groups[kM2dSlotsOff + firstSlot + r1] / 9u;
       device const uint4 *x1 = (device const uint4 *)(xBf16 + ulong(row1) * 2048u + 2u * coord.x);
-      if (simd == 0u) moe_m2d_walk<TYPE_G, true>(grids, gp0, gp1, gmeta, x0, x1, expert, col0, 512u, 2048u, ushort(lane), sums);
-      else            moe_m2d_walk<TYPE_U, true>(grids, up0, up1, umeta, x0, x1, expert, col0, 512u, 2048u, ushort(lane), sums);
+      if (simd == 0u) moe_m2d_walk<IqFmtTraits<TYPE_G>, true>(grids, gp0, gp1, gmeta, x0, x1, expert, col0, 512u, 2048u, ushort(lane), sums);
+      else            moe_m2d_walk<IqFmtTraits<TYPE_U>, true>(grids, up0, up1, umeta, x0, x1, expert, col0, 512u, 2048u, ushort(lane), sums);
     }
   }
 
@@ -377,21 +308,21 @@ inline void moe_m2d_down_tile(IqGridTexture grids, device const uchar *dp0, devi
     const uint r0 = min(uint(coord.y), nRows - 1u);
     auto x0 = (device coherent(device) const uint2 *)(actBf16 + ulong(firstSlot + r0) * 512u + coord.x);
     if (nRows <= 8u) {
-      moe_m2d_walk_shared<SH_D, false>(sdp0, sdp1, sdmeta, x0, x0, col0, 512u, ushort(lane), sums);
+      moe_m2d_walk<SharedFmtTraits<SH_D>, false>(grids, sdp0, sdp1, sdmeta, x0, x0, 0u, col0, 2048u, 512u, ushort(lane), sums);
     } else {
       const uint r1 = min(uint(coord.y) + 8u, nRows - 1u);
       auto x1 = (device coherent(device) const uint2 *)(actBf16 + ulong(firstSlot + r1) * 512u + coord.x);
-      moe_m2d_walk_shared<SH_D, true>(sdp0, sdp1, sdmeta, x0, x1, col0, 512u, ushort(lane), sums);
+      moe_m2d_walk<SharedFmtTraits<SH_D>, true>(grids, sdp0, sdp1, sdmeta, x0, x1, 0u, col0, 2048u, 512u, ushort(lane), sums);
     }
   } else {
     const uint r0 = min(uint(coord.y), nRows - 1u);
     auto x0 = (device coherent(device) const uint4 *)(actBf16 + ulong(firstSlot + r0) * 512u + 2u * coord.x);
     if (nRows <= 8u) {
-      moe_m2d_walk<TYPE_D, false>(grids, dp0, dp1, dmeta, x0, x0, expert, col0, 2048u, 512u, ushort(lane), sums);
+      moe_m2d_walk<IqFmtTraits<TYPE_D>, false>(grids, dp0, dp1, dmeta, x0, x0, expert, col0, 2048u, 512u, ushort(lane), sums);
     } else {
       const uint r1 = min(uint(coord.y) + 8u, nRows - 1u);
       auto x1 = (device coherent(device) const uint4 *)(actBf16 + ulong(firstSlot + r1) * 512u + 2u * coord.x);
-      moe_m2d_walk<TYPE_D, true>(grids, dp0, dp1, dmeta, x0, x1, expert, col0, 2048u, 512u, ushort(lane), sums);
+      moe_m2d_walk<IqFmtTraits<TYPE_D>, true>(grids, dp0, dp1, dmeta, x0, x1, expert, col0, 2048u, 512u, ushort(lane), sums);
     }
   }
 

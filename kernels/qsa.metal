@@ -143,7 +143,7 @@ kernel void qsa_proj_k_commit_s8(device bfloat *Wk [[buffer(0)]], device bfloat 
                                  uint sg [[simdgroup_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float outTile[M * 32];
-  threadgroup uint arrival;
+  threadgroup uint arrival[1];
   threadgroup float sgSums[4];
   threadgroup float rot[kQsaDim];
   if (tg == 32u) {
@@ -185,9 +185,9 @@ kernel void qsa_proj_k_commit_s8(device bfloat *Wk [[buffer(0)]], device bfloat 
   device atomic_uint *counter = counters + nTile;
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+  if (tid == 0) arrival[0] = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (arrival != 7u) return;
+  if (arrival[0] != 7u) return;
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
 
   for (uint i = tid; i < uint(M) * uint(kN); i += 128u) {
