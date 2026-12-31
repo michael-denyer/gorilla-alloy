@@ -110,7 +110,9 @@ void packAf4TileRow(const uint16_t *src, uint32_t K, uint32_t col, uint8_t *base
   packAf4TileRowF32(tmp, K, col, base, colTile);
 }
 
-inline BufView atBf16(BufView v, uint64_t elems, uint64_t count = 0) { return v.slice(elems * 2, count * 2); }
+inline BufView atBf16(BufView v, uint64_t elems, uint64_t count = 0) {
+  return count ? v.slice(elems * 2, count * 2) : v.slice(elems * 2);
+}
 
 void rmsBf16(Encoder &enc, BufView x, BufView w, BufView out, uint32_t rows, uint32_t width) {
   const RmsArgs a{width, kEps};

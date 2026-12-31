@@ -789,14 +789,16 @@ int greedyHeadQ6k(Gpu &gpu) {
   int fails = 0;
 
   // 1. Subnormal FP16 Q6_K scale (d = 2^-24 = 0x0001) + cross-tile exact logit tie + NaN row isolation:
-  //    - Row 0 (Repro 1A): token 64 (tile 2) has d=0x0001, sc=1, q=35 (u16 rounds to 0, w16 = +2^-22); all other
-  //      tokens have q=32 (w16 = 0). Must return argmax = 64 (not 0xFFFFFFFF and not 0).
-  //    - Row 1 (Repro 1B): token 0 (tile 0) has d=0x0001, sc=1, q=36 (u16 > 0, seed logit > 0) on first 96 dims;
-  //      token 96 (tile 3) has d=0x0001, sc=1, q=35 on all 256 dims (u16 = 0, higher full logit). Must return 96.
+  //    - Row 0: token 64 (tile 2) has d=0x0001, sc=1, q=35 (w16 = 3*2^-24, u16 = 2*2^-24) on dims 0..127;
+  //      all other tokens have q=32 (w16 = 0, u16 = 2*2^-24). Must return argmax = 64.
+  //    - Row 1: token 0 (tile 0) has d=0x0001, sc=1, q=36 (w16 = u16 = 4*2^-24) on dims 128..175;
+  //      token 96 (tile 3) has d=0x0001, sc=1, q=35 (w16 = 3*2^-24, u16 = 2*2^-24) on dims 128..255. Must return 96.
   //    - Row 2 (Cross-tile tie): token 37 (tile 1) and token 293 (tile 9) have identical full weights, while token 294
   //      in tile 9 has higher upper-4-bit score (so tile 9 is seed) but lower full logit. Must tie-break to 37.
   //    - Row 3: NaN state (must return 0xFFFFFFFF without corrupting rows 0..2 or row 4).
   //    - Row 4: all-zero state.
+  //    - Separate all -1.0f check: on q=32 subnormal rows, w16 = 0 and u16 = 2*2^-24, so the old unrounded /512
+  //      bound falls below the true logit on all 32 tiles while the binary16 bound stays sound.
   {
     std::vector<uint8_t> subRaw(size_t(N) * kRowBytes, 0);
     uint8_t qZero[K];
@@ -817,8 +819,8 @@ int greedyHeadQ6k(Gpu &gpu) {
       uint8_t qSeed[K], qWin[K];
       std::fill_n(qSeed, K, 32);
       std::fill_n(qWin, K, 32);
-      std::fill_n(qSeed + 128, 48, 36); // w16 = 4 * 2^-24 = 2^-22 over 48 dims -> 48 * 2^-22
-      std::fill_n(qWin + 128, 128, 35); // u16 = 0, w16 = 4 * 2^-24 = 2^-22 over 128 dims -> 128 * 2^-22
+      std::fill_n(qSeed + 128, 48, 36); // w16 = u16 = 4*2^-24 over 48 dims -> 192*2^-24
+      std::fill_n(qWin + 128, 128, 35); // w16 = 3*2^-24, u16 = 2*2^-24 over 128 dims -> 384*2^-24
       writeQ6kBlock(&subRaw[0 * kRowBytes], qSeed, scOne, 0x0001u);
       writeQ6kBlock(&subRaw[96 * kRowBytes], qWin, scOne, 0x0001u);
     }
@@ -844,9 +846,12 @@ int greedyHeadQ6k(Gpu &gpu) {
     states[3][17] = kNan;                            // NaN row
     fails += report("greedy head Q6_K: subnormal scales, cross-tile ties, NaN & zero rows",
                     runMatrix(subRaw, states, 5));
+    fails += report("greedy head Q6_K: subnormal all -1 state",
+                    runMatrix(subRaw, {std::vector<float>(K, -1.f)}, 1));
   }
 
-  // 2. Adversarial states parallel to (w - u) and tiny norms across _r8 and _r16 partial row counts.
+  // 2. Adversarial states parallel to (w - u) across _r8 and _r16 partial row counts, with tiny states in their own
+  //    batch so norm=1e30 rows do not force all 32 tiles open for normal-length rows.
   const auto leftOutRow = [&](uint32_t token, float length) {
     std::vector<float> d(K);
     double sum = 0;
@@ -864,12 +869,21 @@ int greedyHeadQ6k(Gpu &gpu) {
     return d;
   };
 
-  const float lengths[] = {100.f, 1.f, 1e-6f, 1e-18f, 1e-30f, 1e-36f, 0.f};
+  const float normalLengths[] = {100.f, 1.f, 1e-3f, 1e-6f};
   bool allRowsOk = true;
   for (const uint32_t rows : {1u, 2u, 7u, 8u, 9u, 15u, 16u}) {
     std::vector<std::vector<float>> states(rows);
     for (uint32_t r = 0; r < rows; ++r) {
-      const float len = lengths[(rows + r) % 7];
+      const float len = normalLengths[(rows + r) % 4];
+      states[r] = leftOutRow(uint32_t(rng() % N), (r & 1u) ? -len : len);
+    }
+    allRowsOk = allRowsOk && runMatrix(raw, states, rows);
+  }
+  const float tinyLengths[] = {1e-18f, 1e-30f, 1e-36f, 0.f};
+  for (const uint32_t rows : {4u, 9u}) {
+    std::vector<std::vector<float>> states(rows);
+    for (uint32_t r = 0; r < rows; ++r) {
+      const float len = tinyLengths[r % 4];
       states[r] = leftOutRow(uint32_t(rng() % N), (r & 1u) ? -len : len);
     }
     allRowsOk = allRowsOk && runMatrix(raw, states, rows);

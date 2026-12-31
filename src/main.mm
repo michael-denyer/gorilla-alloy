@@ -3,6 +3,7 @@
 #include "engine.hpp"
 #include "gguf.hpp"
 #include "gpu.hpp"
+#include "kernel_args.h"
 #include "prefill.hpp"
 #include "ref_commands.hpp"
 #include "safetensors.hpp"
@@ -169,8 +170,6 @@ int usage() {
   return 2;
 }
 
-constexpr uint32_t kStopA = 248044, kStopB = 248046;
-
 using Clock = std::chrono::steady_clock;
 double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
 
@@ -263,7 +262,7 @@ int greedy(const GlobalFlags &g, const char *argv0, const std::string &text, uin
   const auto t1 = Clock::now();
   std::vector<uint32_t> ids; // a stop token ends the output and is not part of it
   std::vector<float> margins{lead(engine, uint32_t(out.size() - 1))}; // the prompt's last row predicts the first token
-  while (ids.size() < size_t(count) && next != kStopA && next != kStopB) {
+  while (ids.size() < size_t(count) && !isStopToken(next)) {
     std::printf("%s", tok.decode(next).c_str());
     std::fflush(stdout);
     ids.push_back(next);

@@ -2,6 +2,7 @@
 
 #include "draft_ref.hpp"
 #include "gguf.hpp"
+#include "kernel_args.h"
 #include "reference.hpp"
 #include "safetensors.hpp"
 #include "tokenizer.hpp"
@@ -20,7 +21,6 @@ namespace q4e {
 
 namespace {
 
-constexpr uint32_t kStopA = 248044, kStopB = 248046;
 constexpr uint32_t kTargetMagicA = 0x44543451, kTargetMagicB = 0x45543451;
 constexpr uint32_t kRoutesMagic = 0x52543451, kLatticeMagic = 0x4C443451;
 
@@ -79,7 +79,7 @@ int refGreedy(const std::string &modelPath, const std::string &text, int count) 
     const uint32_t next = uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
     std::printf("%s", tok.decode(next).c_str());
     std::fflush(stdout);
-    if (next == kStopA || next == kStopB) break;
+    if (isStopToken(next)) break;
     logits = ref.step(next);
   }
   std::fprintf(stderr, "\ndecode: %.1f s for %d tokens\n", since(t1), count);
@@ -106,7 +106,7 @@ int refSpec(const std::string &modelPath, const std::string &draftPath, const st
     std::printf("%s", tok.decode(t).c_str());
     std::fflush(stdout);
     ++made;
-    return t == kStopA || t == kStopB;
+    return isStopToken(t);
   };
   while (made < count) {
     if (emit(anchor)) break;
@@ -151,7 +151,7 @@ int refTargetDump(const std::string &modelPath, const std::string &text, int cou
     seq.push_back(next);
     std::printf("%s", tok.decode(next).c_str());
     std::fflush(stdout);
-    if (next == kStopA || next == kStopB) break;
+    if (isStopToken(next)) break;
   }
   std::printf("\n");
   FilePtr f = openFile(path, "wb", "write");
