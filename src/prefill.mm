@@ -83,21 +83,16 @@ void dispatchI8Dense(Encoder &enc, const PlaneViews &w, const I8ActViews &act, B
 }
 
 void dispatchDense(Encoder &enc, const PlaneViews &w, BufView xBf, BufView yBf, uint32_t rows,
-                   uint32_t xStride, uint32_t yStride, bool hcLow = false, const I8ActViews *act = nullptr,
+                   uint32_t xStride, uint32_t yStride, const I8ActViews *act = nullptr,
                    bool preQuantized = false) {
   if (!w || !hasDenseType(w.type) || (w.K % 256u) != 0 || (w.N % 64u) != 0)
     throw std::runtime_error("prefill: unsupported dense weight format " + std::to_string(w.type));
-  if (!hcLow && act && rows > 256u && isStagedI8Type(w.type) && w.K <= 4096u) {
+  if (act && rows > 256u && isStagedI8Type(w.type) && w.K <= 4096u) {
     if (!preQuantized) dispatchI8Quant(enc, xBf, *act, rows, w.K, xStride);
     dispatchI8Dense(enc, w, *act, yBf, rows, yStride);
     return;
   }
   PrefillDenseArgs a{w.K, w.N, rows, xStride, yStride, 0};
-  if (hcLow) {
-    const std::string k = "prefill_hc_down_low_" + std::to_string(w.type);
-    enc.dispatch(k, {w.p0, w.p1, w.meta, xBf, yBf}, sz(w.N / 64u, ceilDiv(rows, 64u)), sz(128), &a, sizeof a);
-    return;
-  }
   if (useSg2(rows)) {
     const std::string k = "prefill_dense_sg2_" + std::to_string(w.type);
     enc.dispatch(k, {w.p0, w.p1, w.meta, xBf, yBf}, sz(w.N / 32u, ceilDiv(rows, 32u)), sz(32), &a, sizeof a);
@@ -456,10 +451,10 @@ void Prefill::gdn(Encoder &enc, uint32_t L, uint32_t rows, uint32_t convInHalf) 
   if (rows > 256u && isStagedI8Type(ssmOutW.type) && ssmOutW.K <= 4096u) {
     enc.dispatch("prefill_gdn_norm_gate_i8", {oGdn_, P_, w.ssmNorm, i8Codes_, i8Scales_, i8Terms_},
                  sz(ceilDiv(rows, 32u), 32), sz(256), &rows, sizeof rows);
-    dispatchDense(enc, ssmOutW, hOutBf_, branchBf_, rows, 4096u, 2048u, false, &act, true);
+    dispatchDense(enc, ssmOutW, hOutBf_, branchBf_, rows, 4096u, 2048u, &act, true);
   } else {
     enc.dispatch("prefill_gdn_norm_gate", {oGdn_, P_, w.ssmNorm, hOutBf_}, sz(rows, 32), sz(32));
-    dispatchDense(enc, ssmOutW, hOutBf_, branchBf_, rows, 4096u, 2048u, false, &act);
+    dispatchDense(enc, ssmOutW, hOutBf_, branchBf_, rows, 4096u, 2048u, &act);
   }
 }
 
@@ -542,7 +537,7 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
                   qsaUnionLists_, qsaUnionCounts_, gOutBf_},
                  sz(nGrps, 2), sz(256), &aa, sizeof aa);
   }
-  dispatchDense(enc, fromDense(w.o), gOutBf_, branchBf_, rows, 4096u, 2048u, false, &act);
+  dispatchDense(enc, fromDense(w.o), gOutBf_, branchBf_, rows, 4096u, 2048u, &act);
 }
 
 void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine) {
@@ -737,7 +732,7 @@ void Prefill::extract(const uint32_t *tokens, uint32_t count, uint32_t chunkSize
         const uint32_t b = std::min(kHeadBatch, rows - r0);
         const BufView xSub{xBf_.buffer, xBf_.offset + uint64_t(r0) * 2048ull * 2ull, nullptr};
         Encoder enc(eng_);
-        dispatchDense(enc, outW, xSub, kdHeadBuf_, b, 2048u, Engine::kVocab, false);
+        dispatchDense(enc, outW, xSub, kdHeadBuf_, b, 2048u, Engine::kVocab);
         enc.finish();
         onLogits(pos0 + r0, b, reinterpret_cast<const uint16_t *>(kdHeadBuf_.host));
       }

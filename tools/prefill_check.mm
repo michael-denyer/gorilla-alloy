@@ -199,7 +199,7 @@ int main(int argc, char **argv) {
   Tokenizer tok(eng.model());
   auto tokens = chatTokens(tok, readFile(promptPath));
   if (maxTok > 0 && tokens.size() > maxTok) tokens.resize(maxTok);
-  if (tokens.size() > Engine::kMaxContext) tokens.resize(Engine::kMaxContext);
+  if (tokens.size() > Engine::kDefaultMaxContext) tokens.resize(Engine::kDefaultMaxContext);
   const uint32_t N = uint32_t(tokens.size());
   std::printf("prompt: %u tokens (chunk=%u)\n", N, chunkSize);
 

@@ -116,7 +116,6 @@ public:
   static constexpr uint32_t kHidden = 2048;
   static constexpr uint32_t kVocab = 248320;
   static constexpr uint32_t kDefaultMaxContext = 32768;
-  static constexpr uint32_t kMaxContext = kDefaultMaxContext; // legacy alias; use maxContext() for runtime capacity
 
   Engine(const std::string &gguf, const std::string &metallib, const EngineOptions &options = {});
   ~Engine();
@@ -139,7 +138,6 @@ public:
   uint32_t position() const { return position_; }
   uint32_t maxContext() const { return maxContext_; }
   uint32_t maxQsaBlocks() const { return maxQsaBlocks_; }
-  uint32_t maxQsaMaskWords() const { return maxQsaMaskWords_; }
   uint32_t parity() const { return parity_; }
   uint32_t fold() const { return fold_; }
   const std::vector<uint32_t> &history() const { return history_; }
@@ -164,7 +162,6 @@ public:
   double lastEncodeSeconds() const { return encodeSeconds_; } // CPU, before the step's commit
   bool repackCacheHit() const { return repackCacheHit_; }
   const std::string &repackCachePath() const { return repackCachePath_; }
-  uint64_t repackCacheBytes() const { return repackCacheBytes_; }
 
   // Blocks of a step, for tests. Inputs and outputs are in the scratch.
   // begin() writes a step's inputs; accept() ends it.
@@ -227,7 +224,6 @@ private:
   double gpuSeconds_ = 0, encodeSeconds_ = 0;
   bool repackCacheHit_ = false;
   std::string repackCachePath_;
-  uint64_t repackCacheBytes_ = 0;
 };
 
 // The view `floats` floats past v.

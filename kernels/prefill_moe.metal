@@ -726,20 +726,11 @@ kernel void prefill_moe_combine(device const bfloat *expOutBf [[buffer(0)]], dev
   device const uchar*, device const uchar*, device const uchar*, \
   device const bfloat*, device const uint*, device const uint*, device bfloat*, uint2, uint, uint);
 DEF_PMGU(17, 17)
-DEF_PMGU(17, 18)
-DEF_PMGU(17, 21)
 DEF_PMGU(17, 22)
-DEF_PMGU(18, 17)
-DEF_PMGU(18, 18)
 DEF_PMGU(18, 21)
 DEF_PMGU(18, 22)
-DEF_PMGU(21, 17)
-DEF_PMGU(21, 18)
 DEF_PMGU(21, 21)
-DEF_PMGU(21, 22)
-DEF_PMGU(22, 17)
 DEF_PMGU(22, 18)
-DEF_PMGU(22, 21)
 DEF_PMGU(22, 22)
 
 #define DEF_PMDN(TD) \

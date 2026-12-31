@@ -1092,16 +1092,13 @@ kernel void prefill_hc_up_mix_sg(device const uchar *p0 [[buffer(0)]], device co
   template [[host_name("prefill_dense_sg2_" #T)]] kernel void prefill_dense_sg2<T>( \
   device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device bfloat*, \
   constant PrefillDenseArgs&, uint2, uint);
-DEF_PDENSE(8)
 DEF_PDENSE(13)
 DEF_PDENSE(14)
-DEF_PDENSE(23)
 DEF_PDENSE(30)
 
 #define DEF_PHC_DOWN(T) template [[host_name("prefill_hc_down_low_" #T)]] kernel void prefill_dense<T, true>( \
   device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device bfloat*, \
   constant PrefillDenseArgs&, uint2, uint);
-DEF_PHC_DOWN(8)
 DEF_PHC_DOWN(30)
 
 #define DEF_PHC_DOWN_KSPLIT(T) template [[host_name("prefill_hc_down_ksplit_" #T)]] kernel void prefill_hc_down_ksplit<T>( \

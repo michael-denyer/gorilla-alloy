@@ -10,8 +10,6 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #endif
 
-// Max rows processed in one prefill chunk (aligned to 64).
-#define kPrefillMaxChunk 2048u
 // Sub-chunk size for barrier-free chunked WY GDN recurrence (matches matmul2d(16, 32, 16)).
 #define kPrefillGdnBlock 16u
 // Max expert tiles emitted for one chunk of up to 2048 rows with TILE_M = 32: 16384/32 + 256 = 768.

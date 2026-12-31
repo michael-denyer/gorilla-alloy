@@ -1,7 +1,6 @@
 // ggml type ids shared by host and kernels.
 #pragma once
 #define GGML_F32 0
-#define GGML_F16 1
 #define GGML_Q8_0 8
 #define GGML_Q4_K 12
 #define GGML_Q5_K 13

@@ -276,33 +276,4 @@ TreeSampleResult Sampler::sampleTree(BufView logits, uint32_t vocab, const uint3
   return walkTree(tokens, parents, rows, [&](uint32_t cur) { return sampleRow(logits, cur, vocab, params, rng); });
 }
 
-template <class DrawRow>
-TreeSampleResult walkTree(const uint32_t *tokens, const int32_t *parents, uint32_t rows, DrawRow &&drawRow) {
-  TreeSampleResult res;
-  res.path.push_back(0);
-  while (true) {
-    const uint32_t cur = res.path.back();
-    uint32_t childRows[16];
-    uint32_t childToks[16];
-    uint32_t childCount = 0;
-    for (uint32_t r = cur + 1; r < rows && childCount < 16u; ++r) {
-      if (parents[r] == int32_t(cur)) {
-        childRows[childCount] = r;
-        childToks[childCount] = tokens[r];
-        ++childCount;
-      }
-    }
-    const uint32_t picked = drawRow(cur);
-    const uint32_t *begin = childToks, *end = childToks + childCount;
-    const uint32_t *it = std::find(begin, end, picked);
-    if (it != end) {
-      res.path.push_back(childRows[it - begin]);
-      continue;
-    }
-    res.bonusToken = picked;
-    break;
-  }
-  return res;
-}
-
 } // namespace q4e

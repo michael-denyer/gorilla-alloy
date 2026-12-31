@@ -132,11 +132,6 @@ Surface makeSurface(uint32_t rows, uint32_t width) {
   return s;
 }
 
-void freeSurface(Surface &s) {
-  if (s.surface) CFRelease(s.surface);
-  s.surface = nullptr;
-}
-
 WeightBlob::WeightBlob() : bytes_(64, 0) {}
 
 uint64_t WeightBlob::add(const uint16_t *values, uint64_t count) {

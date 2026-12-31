@@ -594,10 +594,8 @@ INST_M2D_HC(30)
       device coherent(device) float *, device atomic_uint *, constant DenseM2dArgs &, uint2, uint, uint);
 #define INST_M2D_F32(T) INST_M2D_F32_(T, true, "r8") INST_M2D_F32_(T, false, "r16")
 
-INST_M2D_BF(8)
 INST_M2D_BF(13)
 INST_M2D_BF(14)
-INST_M2D_BF(23)
 INST_M2D_F32(30)
 
 #define INST_M2D_PAIR_(A, B, R8, RSUF)                                                                        \
