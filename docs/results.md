@@ -53,34 +53,35 @@ At `0ec09df` the engine had not reached 300 tok/s, though it **beat splash 1.9.0
 
 ## What limits it
 
-| Floor | 8 rows | 11 rows | Basis |
-| --- | ---: | ---: | --- |
-| Bytes | 12.1 ms | 13.2 ms | 1,848 MB dense plus 1,473 or 1,764 MB of routed experts, at 273.5 GB/s (`q4e bandwidth`, median of 10) |
-| Multiplies the step needs | 6.7 ms | 9.2 ms | 26.5 or 36.5 GMAC at 3.95 TMAC/s, the plain-FMA peak (`matmul_bench peak`) |
-| Matrix-unit work as the kernels pad it | 15.7 ms | 23.6 ms | each routed expert at 8 columns, dense at 8 or 16, at 3.16 TMAC/s, the simdgroup-matrix peak |
+A check of 8 rows spends most of its time reading weights. These are its parts on an M5 Pro (`step_profile`, 24 steps of 490 dispatches, before the head's shortcut, which takes another 0.35 ms off the dense products):
 
-An 8-row step takes 28.2 ms of GPU time (28.20–28.23, `step_profile` at `d099bcf`), so it reads its bytes at 43% of the measured bandwidth; 11 rows took 37.1–37.7 ms at `ebd8383`. Its parts at 8 rows, each dispatch timed in its own command buffer (30.7–30.8 ms in all):
+| Part | GPU time | Weights read | Time to read them at 273.5 GB/s |
+| --- | ---: | ---: | ---: |
+| Dense products, with the head | 7.42 ms | 1,654 MB | 6.05 ms |
+| Routed experts (33.1 a layer) and the shared expert | 6.84 ms | 1,652 MB | 6.04 ms |
+| GDN | 0.94 ms | 8 MB | 0.03 ms |
+| Attention | 0.63 ms | 6 MB | 0.02 ms |
+| Router | 0.54 ms | 43 MB | 0.16 ms |
+| Hyper-connection norms | 0.47 ms | 3 MB | 0.01 ms |
+| Other | 0.08 ms | | |
+| Sum, each dispatch timed alone | 16.92 ms | 3,366 MB | 12.31 ms |
+| Whole check | 15.92 ms | | |
 
-- Routed experts, 13.7 ms, against 5.4 ms for their 1,473 MB. A layer routes its 64 slots to 31.2 experts, 2.05 slots each, so the 8-column matrix tiles are 74% padding. At 11 rows, copies of `mma_grouped` run after the real one on the same routing (`Q4E_SHADOW`, branch `perf-interrogate-opus`) split the 17.6 ms: decode alone 7.4 ms, X loads and matrix steps without decode 14.0 ms, decode with X loads and scalar FMAs in place of the matrix steps 11.6 ms, the whole kernel 16.3 ms when run warm. So decode and matrix work overlap by about 5 ms, and the X loads and FMAs add about 4.2 ms that neither the bytes nor the matrix floor counts. A plain-FMA kernel without padding passes the slot bit checks but ties at 8 rows (13.4 ms against 13.9) and loses at 11 (16.9 against 16.4); five more FMA kernels on branch `perf-interrogate-fable` found none faster.
-- Dense matmuls, 10.3 ms for 1,848 MB, 65% of bandwidth: `attn_qkv_gate` 2.6 ms, the head 1.57 ms, the hyper-connection matrices about 0.55 ms each. The shared expert's small matrices run at 77–92 GB/s. Above 8 rows the dense kernel pads to 16 columns: 15.6 ms at 11 rows.
-- `mma_reduce` for the K-split matmuls, 1.37 ms; `hc_norm`, 1.37 ms (81 reductions, 1,024 threads a row); `gdn_delta`, 1.32 ms; `moe_group`, 0.65 ms; attention, 0.39 ms (`attn_decode` 0.33, `attn_combine` 0.06); the remaining kernels about 1.7 ms.
-- Dispatch: 1,463 dispatches a step at 0.8–1.3 µs each when the GPU is warm (`matmul_bench dispatch`), about 1.5 ms. A concurrent encoder that skips the barrier between four pairs of independent dispatches saves 0.6–0.7 ms of 8-row GPU time but leaves the tree-7 score unchanged (144.0 against 144.4 tok/s, branch `perf-interrogate-fable`, measured there).
-- Encoding: 0.35–0.49 ms of CPU a step. The step commits its first two layers before encoding the rest, so forward() takes 0.21 ms longer than its GPU time at 8 rows (0.58 ms with one commit).
+273.5 GB/s is the most that the GPU reads in a plain loop (`gorilla-alloy bandwidth`, median of 10). The CPU adds 0.22 ms a check for encoding, before the GPU starts.
+
+The time by rows shows the same limit. One row takes 11.3 ms and eight take 15.9 ms, because all rows share one read of the dense weights. Only the experts' bytes grow with the rows.
 
 ## 300 tok/s
 
-The bench's score is each round's mean of the six prompts' decode rates, so it weights the prompts equally, not by cycles: the mean over prompts of tokens a cycle is 4.98 at tree-7 with the IQ4_NL draft, against 4.51 pooled over all cycles (`tools/score_vs_pooled.py` over the bench's JSON lines, `d099bcf`). Splash's 259.2 and the 300 target are on the same score. A cycle is about the same length on every prompt (30.1-32.7 ms), so 300 needs a cycle of 4.98 / 300 = 16.6 ms at tree-7, or 18.3 ms at tree-10's 5.50, if the prompts' acceptance stays as measured.
+With the head's shortcut a cycle takes about 17.3 ms: 1.36 ms for the draft, 15.6 ms for the check and 0.3 ms between them. That gives about 280 tok/s on a cool GPU. 300 tok/s needs a check of about 14.5 ms.
 
-| Policy and draft | Bytes floor of the step | Score at the bytes floor | Bandwidth the step needs for 300 |
-| --- | ---: | ---: | ---: |
-| Tree-7, BF16 draft (3.79 ms, `291109b`) | 12.12 ms | 4.96 / 15.91 ms = 312 tok/s | 95% of 273.5 GB/s |
-| Tree-7, IQ4_NL draft (2.76 ms, `d099bcf`) | 12.12 ms | 4.98 / 14.88 ms = 335 tok/s | 88% |
-| Tree-7, a 2 ms draft | 12.12 ms | 4.98 / 14.12 ms = 353 tok/s | 83% |
-| Tree-10, IQ4_NL draft (2.75 ms, `291109b`) | 13.21 ms | 5.50 / 15.96 ms = 345 tok/s | 85% |
+With the shortcut, the experts and the dense products read 3,179 MB in about 13.1 ms, which is 89% of the measured bandwidth. The other kernels take 2.5 ms. For a check of 14.5 ms the same bytes would have to arrive in 12.0 ms, at 97% of the bandwidth. Timed alone, the experts reach 88% and the dense products 82%.
 
-The floors count the routed experts of `step_profile`'s steps (31.2 a layer), at short contexts. The bench's verify takes 28.4 ms a cycle at tree-7, 0.2 ms more than `step_profile`'s 8-row step; before the attention split the gap was 1.0-1.3 ms. It is GPU time, not the host: the bench's verify wall time is 0.24-0.25 ms above its GPU time, and a per-cycle log of 354 bench cycles before the split fits GPU time to 17.7 ms + 0.333 ms for each distinct expert a layer + 4.0 µs for each context token (R² 0.952, residual 0.35 ms); fold size, fold shape and lookup rows add nothing. The four prompts logged (prose, json, edit, math) route 27.5-33.3 distinct experts a layer.
+These would lower the bytes or raise the tokens of a cycle. Each changes a model or the output:
 
-So 300 is reachable losslessly only if a step reads its 3.3-3.6 GB at 83-95% of the measured bandwidth, depending on the draft and tree; an 8-row step ran at 43% at `d099bcf` (28.2 ms). The simdgroup-matrix design as built cannot get there: its padded work floor is 15.7 ms at 8 rows, which caps tree-7 at 4.98 / (15.73 + 2.76) ms = 269 tok/s with the IQ4_NL draft. The step's own costs above the floors (the experts' X loads and FMAs, the reductions, `hc_norm`, dispatch) put it further off. Metal 4's tensor operations have a higher matrix ceiling, 15.5-16.4 TMAC/s with 16 columns on random operands, but an IQ3_S expert kernel built on them is slower than `mma_grouped` at the step's routing, because its decode does not overlap the multiply (see What was tried). Even with every routed expert at its bytes floor (13.7 to 5.4 ms), the step would take 19.9 ms and tree-7 would score 4.98 / (19.9 + 0.2 + 2.76) ms = 218 tok/s. With the dense matmuls at their floor too (10.3 to 6.8 ms), it would score 258 tok/s. Reaching 300 would also need the step's other 4.2 ms (reductions, `hc_norm`, GDN, attention, routing, dispatch) cut to about 1.5 ms.
+- Fewer bits for the dense weights, which are half of the bytes.
+- A draft model whose tokens the target accepts more often. A cycle yields 4.6 to 4.7 tokens.
+- Fewer experts for each token.
 
 ## What was tried
 
