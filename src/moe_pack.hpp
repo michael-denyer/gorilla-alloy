@@ -85,7 +85,7 @@ inline void repackMoeNativeRange(const Tensor &t, uint8_t *p0Base, uint8_t *p1Ba
     for (uint32_t pt = 0; pt < tilesPerExp; ++pt) {
       const uint64_t tileIdx = uint64_t(e) * tilesPerExp + pt;
       uint8_t *p0Tile = p0Base + tileIdx * G * 64ull * sp.p0Bytes;
-      uint8_t *p1Tile = sp.p1Bytes ? (p1Base + tileIdx * G * 64ull * sp.p1Bytes) : nullptr;
+      uint8_t *p1Tile = p1Base + tileIdx * G * 64ull * sp.p1Bytes;
       uint8_t *metaTile = metaBase + tileIdx * U * 64ull * sp.metaBytes;
       for (uint32_t lr = 0; lr < 64; ++lr) {
         const uint8_t *row = expSrc + uint64_t(pt * 64 + lr) * rowBytes;
