@@ -29,8 +29,10 @@ public:
   const std::map<std::string, Entry> &tensors() const { return tensors_; }
   uint8_t *base() const { return base_; }
   uint64_t size() const { return size_; }
+  const std::string &path() const { return path_; }
 
 private:
+  std::string path_;
   std::map<std::string, Entry> tensors_;
   int fd_ = -1;
   uint8_t *base_ = nullptr;

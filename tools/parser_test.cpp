@@ -2,6 +2,7 @@
 // vocabularies to the tokenizer. Each has to be refused with a reason or to do
 // no harm. A case runs in a process of its own with 1 s of CPU time, so that a
 // crash or an endless loop fails only that case.
+#include "../src/draft_config.hpp"
 #include "../src/gguf.hpp"
 #include "../src/safetensors.hpp"
 #include "../src/tokenizer.hpp"
@@ -221,6 +222,73 @@ void tokenizerCases() {
         "loaded");
 }
 
+void draftConfigCases() {
+  const char *tmp = std::getenv("TMPDIR");
+  std::string dir = std::string(tmp ? tmp : "/tmp") + "/draft_cfg_test.XXXXXX";
+  if (!::mkdtemp(dir.data())) std::abort();
+  const std::string weights = dir + "/model.safetensors";
+  const std::string cfgPath = dir + "/config.json";
+  const auto writeCfg = [&](const std::string &body) {
+    FILE *f = std::fopen(cfgPath.c_str(), "wb");
+    if (!f || std::fwrite(body.data(), 1, body.size(), f) != body.size() || std::fclose(f)) std::abort();
+  };
+
+  // Missing config.json falls back to incoai defaults.
+  ::unlink(cfgPath.c_str());
+  check("draft config: missing defaults", outcome([&] {
+          const DraftConfig c = loadDraftConfig(weights);
+          const std::array<uint32_t, 5> want{20, 24, 28, 32, 36};
+          if (c.headDim != 128 || c.maskTokenId != 248077 || c.nonCausalBlock || c.captureLayers != want)
+            throw std::runtime_error("unexpected defaults");
+        }),
+        "loaded");
+
+  // specforge schema (+1 target_layer_ids shift).
+  writeCfg(R"({"head_dim":128,"dflash_config":{"mask_token_id":248077,"target_layer_ids":[19,23,27,31,35]}})");
+  check("draft config: specforge incoai", outcome([&] {
+          const DraftConfig c = loadDraftConfig(weights);
+          const std::array<uint32_t, 5> want{20, 24, 28, 32, 36};
+          if (c.headDim != 128 || c.maskTokenId != 248077 || c.nonCausalBlock || c.captureLayers != want)
+            throw std::runtime_error("unexpected specforge config");
+        }),
+        "loaded");
+
+  // speculators schema (nested head_dim, direct aux_hidden_state_layer_ids, non-causal block).
+  writeCfg(
+      R"({"mask_token_id":248044,"sliding_window_non_causal":true,"aux_hidden_state_layer_ids":[0,3,28,35,39],"transformer_layer_config":{"head_dim":256}})");
+  check("draft config: speculators redhat", outcome([&] {
+          const DraftConfig c = loadDraftConfig(weights);
+          const std::array<uint32_t, 5> want{0, 3, 28, 35, 39};
+          if (c.headDim != 256 || c.maskTokenId != 248044 || !c.nonCausalBlock || c.captureLayers != want)
+            throw std::runtime_error("unexpected speculators config");
+        }),
+        "loaded");
+
+  writeCfg("[]");
+  check("draft config: non-object root", outcome([&] { (void)loadDraftConfig(weights); }), "must be an object");
+  writeCfg(R"({"head_dim":64})");
+  check("draft config: bad head_dim", outcome([&] { (void)loadDraftConfig(weights); }), "unsupported draft head_dim");
+  writeCfg(R"({"transformer_layer_config":{"head_dim":"256"}})");
+  check("draft config: non-int head_dim", outcome([&] { (void)loadDraftConfig(weights); }), "invalid draft head_dim");
+  writeCfg(R"({"mask_token_id":248320})");
+  check("draft config: mask out of range", outcome([&] { (void)loadDraftConfig(weights); }), "out of range");
+  writeCfg(R"({"sliding_window_non_causal":1})");
+  check("draft config: non-bool non_causal", outcome([&] { (void)loadDraftConfig(weights); }),
+        "invalid sliding_window_non_causal");
+  writeCfg(R"({"aux_hidden_state_layer_ids":[0,3,28,35]})");
+  check("draft config: short layer array", outcome([&] { (void)loadDraftConfig(weights); }),
+        "invalid aux_hidden_state_layer_ids");
+  writeCfg(R"({"aux_hidden_state_layer_ids":[0,3,28,35,40]})");
+  check("draft config: aux layer out of range", outcome([&] { (void)loadDraftConfig(weights); }), "out of range");
+  writeCfg(R"({"dflash_config":{"target_layer_ids":[19,23,27,31,39]}})");
+  check("draft config: shifted layer out of range", outcome([&] { (void)loadDraftConfig(weights); }), "out of range");
+  writeCfg(R"({"dflash_config":{"target_layer_ids":[19,23,27,31,4294967295]}})");
+  check("draft config: layer overflow", outcome([&] { (void)loadDraftConfig(weights); }), "out of range");
+
+  ::unlink(cfgPath.c_str());
+  ::rmdir(dir.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -233,6 +301,7 @@ int main() {
   ggufCases();
   safetensorsCases();
   tokenizerCases();
+  draftConfigCases();
   ::unlink(path.c_str());
   std::printf("%d failed\n", failures);
   return failures != 0;

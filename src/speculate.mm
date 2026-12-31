@@ -38,7 +38,9 @@ TreeSampleResult samplePath(const VerifyTree &tree, uint32_t most, TreeSampleRes
 
 } // namespace
 
-Speculator::Speculator(Engine &target, DraftModel &draft) : target_(target), draft_(draft) {}
+Speculator::Speculator(Engine &target, DraftModel &draft) : target_(target), draft_(draft) {
+  target_.setCaptureLayers(draft_.captureLayers());
+}
 
 GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32_t maxTokens, const TreePolicy &policy,
                                      const std::function<bool(uint32_t)> &emit, const SamplingParams &sampling,

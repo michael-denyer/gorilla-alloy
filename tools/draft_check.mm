@@ -188,6 +188,7 @@ double gap(double a, double b) {
 int againstReference(const char *gguf, const char *metallib, const Safetensors &weights, const char *textPath) {
   Engine engine(gguf, metallib);
   DraftModel draft(engine.gpu(), weights, engine.model(), engine.embedding);
+  engine.setCaptureLayers(draft.captureLayers());
   ref::Draft reference(weights, engine.model());
   reference.narrow = reference.fourBit = true;
   std::ifstream in(textPath, std::ios::binary);

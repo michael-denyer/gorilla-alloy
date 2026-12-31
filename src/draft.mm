@@ -18,8 +18,7 @@
 namespace q4e {
 
 namespace {
-constexpr uint32_t H = 2048, kKv = 256, kDyn = 512, kInter = 6144, kSel = 256, kQkv = H + 2 * kKv;
-constexpr uint32_t kMask = 248077;
+constexpr uint32_t H = 2048, kDyn = 512, kInter = 6144, kSel = 256;
 constexpr float kEps = 1e-6f;
 
 inline uint16_t floatToBf16(float x) {
@@ -200,8 +199,16 @@ BufView DraftModel::f32(const std::string &name, const std::vector<uint64_t> &sh
 }
 
 DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &target, BufView embedding)
-    : gpu_(gpu), weights_(weights), embedding_(embedding) {
+    : gpu_(gpu), weights_(weights), cfg_(loadDraftConfig(weights.path(), Engine::kLayers, Engine::kVocab)),
+      embedding_(embedding) {
   checkDraftKernels(gpu);
+  if (cfg_.headDim != 128u && cfg_.headDim != 256u)
+    throw std::runtime_error("unsupported draft head_dim: " + std::to_string(cfg_.headDim));
+  qDim_ = 16u * cfg_.headDim;
+  kvDim_ = 2u * cfg_.headDim;
+  qkvDim_ = qDim_ + 2u * kvDim_;
+  const uint64_t ringBytes = uint64_t(kLayers) * kWindow * kvDim_ * 2u;
+
   const auto loadAf4 = [&](const std::string &name, uint32_t N, uint32_t K) -> Af4Mat {
     const auto &e = weights.tensor(name, {N, K});
     Af4Mat w;
@@ -216,10 +223,10 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
     return w;
   };
   const auto loadAf4Fused3 = [&](const std::string &n0, const std::string &n1, const std::string &n2) -> Af4Mat {
-    constexpr uint32_t K = H, N0 = H, N1 = kKv, N = N0 + 2 * kKv;
+    const uint32_t K = H, N0 = qDim_, N1 = kvDim_, N = qkvDim_;
     const auto &e0 = weights.tensor(n0, {N0, K});
     const auto &e1 = weights.tensor(n1, {N1, K});
-    const auto &e2 = weights.tensor(n2, {kKv, K});
+    const auto &e2 = weights.tensor(n2, {N1, K});
     Af4Mat w;
     w.K = K;
     w.N = N;
@@ -235,32 +242,32 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
     return w;
   };
 
-  ringKAll_ = gpu.alloc(kRingBytes, "draft ring K");
-  ringVAll_ = gpu.alloc(kRingBytes, "draft ring V");
-  kNormAll_ = gpu.alloc(uint64_t(kLayers) * 128u * 4, "draft k norm all");
+  ringKAll_ = gpu.alloc(ringBytes, "draft ring K");
+  ringVAll_ = gpu.alloc(ringBytes, "draft ring V");
+  kNormAll_ = gpu.alloc(uint64_t(kLayers) * cfg_.headDim * 4u, "draft k norm all");
   af4CtxKvAll_.K = H;
-  af4CtxKvAll_.N = kLayers * 2 * kKv;
+  af4CtxKvAll_.N = kLayers * 2u * kvDim_;
   af4CtxKvAll_.tile = gpu.alloc(uint64_t(af4CtxKvAll_.N / 32u) * (H / 64u) * 1152u, "draft ctx kv all af4");
   for (uint32_t L = 0; L < kLayers; ++L) {
     const std::string b = "layers." + std::to_string(L) + ".";
     Layer l;
     l.attnDyn = loadAf4(b + "attention_conv.kernel_projection.weight", kDyn, H);
     l.qkv = loadAf4Fused3(b + "self_attn.q_proj.weight", b + "self_attn.k_proj.weight", b + "self_attn.v_proj.weight");
-    const uint64_t kvByteOff = uint64_t(H / 32u) * (H / 64u) * 1152u;
-    const uint64_t kvBytes = uint64_t((2 * kKv) / 32u) * (H / 64u) * 1152u;
+    const uint64_t kvByteOff = uint64_t(qDim_ / 32u) * (H / 64u) * 1152u;
+    const uint64_t kvBytes = uint64_t((2u * kvDim_) / 32u) * (H / 64u) * 1152u;
     std::memcpy(af4CtxKvAll_.tile.host + uint64_t(L) * kvBytes, l.qkv.tile.host + kvByteOff, kvBytes);
-    l.o = loadAf4(b + "self_attn.o_proj.weight", H, H);
+    l.o = loadAf4(b + "self_attn.o_proj.weight", H, qDim_);
     l.mlpDyn = loadAf4(b + "mlp_conv.kernel_projection.weight", kDyn, H);
     l.gate = loadAf4(b + "mlp.gate_proj.weight", kInter, H);
     l.up = loadAf4(b + "mlp.up_proj.weight", kInter, H);
     l.down = loadAf4(b + "mlp.down_proj.weight", H, kInter);
-    l.ringK = atBf16(ringKAll_, uint64_t(L) * kWindow * kKv, uint64_t(kWindow) * kKv);
-    l.ringV = atBf16(ringVAll_, uint64_t(L) * kWindow * kKv, uint64_t(kWindow) * kKv);
+    l.ringK = atBf16(ringKAll_, uint64_t(L) * kWindow * kvDim_, uint64_t(kWindow) * kvDim_);
+    l.ringV = atBf16(ringVAll_, uint64_t(L) * kWindow * kvDim_, uint64_t(kWindow) * kvDim_);
     l.inNorm = f32(b + "input_layernorm.weight", {H});
     l.postNorm = f32(b + "post_attention_layernorm.weight", {H});
-    l.qNorm = f32(b + "self_attn.q_norm.weight", {128});
-    l.kNorm = f32(b + "self_attn.k_norm.weight", {128});
-    std::memcpy(kNormAll_.host + uint64_t(L) * 128u * 4, l.kNorm.host, 128u * 4);
+    l.qNorm = f32(b + "self_attn.q_norm.weight", {cfg_.headDim});
+    l.kNorm = f32(b + "self_attn.k_norm.weight", {cfg_.headDim});
+    std::memcpy(kNormAll_.host + uint64_t(L) * cfg_.headDim * 4u, l.kNorm.host, cfg_.headDim * 4u);
     l.attnBase = f32(b + "attention_conv.base_kernel", {2, 2, H});
     l.mlpBase = f32(b + "mlp_conv.base_kernel", {2, 2, H});
     layers_.push_back(l);
@@ -291,9 +298,10 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
     packAf4G32TileRowF32(rowF32, K, uint32_t(n & 31u), dst, uint32_t(n >> 5));
   });
 
-  invFreq_ = gpu.alloc(64 * 4, "draft inv freq");
-  for (uint32_t i = 0; i < 64; ++i)
-    reinterpret_cast<float *>(invFreq_.host)[i] = float(1.0 / std::pow(1e7, double(i) / 64.0));
+  const uint32_t halfDim = cfg_.headDim / 2u;
+  invFreq_ = gpu.alloc(uint64_t(halfDim) * 4u, "draft inv freq");
+  for (uint32_t i = 0; i < halfDim; ++i)
+    reinterpret_cast<float *>(invFreq_.host)[i] = float(1.0 / std::pow(1e7, double(i) / double(halfDim)));
 
   const auto rowsF32 = [&](uint32_t n, uint32_t width, const char *label) {
     return gpu.alloc(uint64_t(n) * width * 4, label);
@@ -306,18 +314,18 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
   bCap_ = rowsBf16(kMaxContextRows, kCaptureWidth, "b cap");
   bCtxF_ = rowsBf16(kMaxContextRows, H, "b ctx f");
   bCtxH_ = rowsBf16(kMaxContextRows, H, "b ctx h");
-  bCtxKvAll_ = rowsBf16(kMaxContextRows, kLayers * 2 * kKv, "b ctx kv all");
+  bCtxKvAll_ = rowsBf16(kMaxContextRows, kLayers * 2u * kvDim_, "b ctx kv all");
   bHIn_ = rowsBf16(16, H, "b h in");
   float mask[H];
-  dequantizeRow(target.tensor("token_embd.weight"), kMask, mask);
+  dequantizeRow(target.tensor("token_embd.weight"), cfg_.maskTokenId, mask);
   for (uint32_t i = H; i < kRows * H; ++i) reinterpret_cast<uint16_t *>(bHIn_.host)[i] = floatToBf16(mask[i % H]);
   bH_ = rowsBf16(16, H, "b h");
   bH1_ = rowsBf16(16, H, "b h1");
   bX_ = rowsBf16(16, H, "b x");
   bDyn_ = rowsBf16(16, kDyn, "b dyn");
   bC_ = rowsBf16(16, H, "b c");
-  bQkv_ = rowsBf16(16, kQkv, "b qkv");
-  bA_ = rowsBf16(16, H, "b a");
+  bQkv_ = rowsBf16(16, qkvDim_, "b qkv");
+  bA_ = rowsBf16(16, qDim_, "b a");
   bO_ = rowsBf16(16, H, "b o");
   bAct_ = rowsBf16(16, kInter, "b act");
   bM_ = rowsBf16(16, H, "b m");
@@ -349,15 +357,20 @@ void DraftModel::encodeContext(Encoder &enc, const DraftStart *known, BufView ca
   m2d(enc, kernel, {af4Fc_.tile, bCap_, bCtxF_}, af4Fc_.K, af4Fc_.N, rows);
   rmsBf16(enc, bCtxF_, hiddenNorm_, bCtxH_, rows, H);
   m2d(enc, kernel, {af4CtxKvAll_.tile, bCtxH_, bCtxKvAll_}, af4CtxKvAll_.K, af4CtxKvAll_.N, rows);
-  dispatchFrom(enc, known, "draft_bf16_ctx_kv_store_all5", {bCtxKvAll_, kNormAll_, invFreq_, ringKAll_, ringVAll_},
-               MTLSizeMake(rows, kLayers * 2, 1), MTLSizeMake(64, 1, 1));
+  const char *kvKernel = cfg_.headDim == 256u ? "draft_bf16_ctx_kv_store_all5_d256" : "draft_bf16_ctx_kv_store_all5";
+  dispatchFrom(enc, known, kvKernel, {bCtxKvAll_, kNormAll_, invFreq_, ringKAll_, ringVAll_},
+               MTLSizeMake(rows, kLayers * 2, 1), MTLSizeMake(cfg_.headDim / 2u, 1, 1));
 }
 
 // The block's forward pass and the head, after the start's anchor.
 void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
   constexpr uint32_t R = kRows, P = kProposals;
+  const bool d256 = cfg_.headDim == 256u;
+  const char *qkKernel = d256 ? "draft_bf16_qk_prepare_d256" : "draft_bf16_qk_prepare";
+  const char *attnKernel = d256 ? (cfg_.nonCausalBlock ? "draft_bf16_attention_d256_nc" : "draft_bf16_attention_d256")
+                                : (cfg_.nonCausalBlock ? "draft_bf16_attention_d128_nc" : "draft_bf16_attention");
   const auto matAf4 = [&](const Af4Mat &w, BufView x, BufView y) {
-    m2dAf4(enc, false, w.K == 2048u ? 16u : 8u, {w.tile, x, y}, w.K, w.N, R);
+    m2dAf4(enc, false, w.K >= 2048u ? 16u : 8u, {w.tile, x, y}, w.K, w.N, R);
   };
 
   dispatchFrom(enc, known, "draft_embed_anchor", {embedding_, bHIn_}, MTLSizeMake(2, 1, 1), MTLSizeMake(256, 1, 1));
@@ -368,10 +381,10 @@ void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
     matAf4(l.attnDyn, bX_, bDyn_);
     convBf16(enc, bX_, bDyn_, l.attnBase, {}, bC_, R, 0);
     matAf4(l.qkv, bC_, bQkv_);
-    dispatchFrom(enc, known, "draft_bf16_qk_prepare", {bQkv_, l.qNorm, l.kNorm, invFreq_}, MTLSizeMake(R, 18, 1),
-                 MTLSizeMake(64, 1, 1));
-    dispatchFrom(enc, known, "draft_bf16_attention", {bQkv_, l.ringK, l.ringV, bA_}, MTLSizeMake(R, 4, 1),
-                 MTLSizeMake(256, 1, 1));
+    dispatchFrom(enc, known, qkKernel, {bQkv_, l.qNorm, l.kNorm, invFreq_}, MTLSizeMake(R, 18, 1),
+                 MTLSizeMake(cfg_.headDim / 2u, 1, 1));
+    dispatchFrom(enc, known, attnKernel, {bQkv_, l.ringK, l.ringV, bA_},
+                 MTLSizeMake(R, 16u / (512u / cfg_.headDim), 1), MTLSizeMake(256, 1, 1));
     matAf4(l.o, bA_, bO_);
     conv1RmsBf16(enc, bO_, bDyn_, l.attnBase, L ? bH_ : bHIn_, l.postNorm, bH1_, bX_, R);
     matAf4(l.mlpDyn, bX_, bDyn_);

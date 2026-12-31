@@ -78,7 +78,7 @@ bool isBf16Size(const std::vector<uint64_t> &shape, uint64_t bytes) {
 
 } // namespace
 
-Safetensors::Safetensors(const std::string &path) {
+Safetensors::Safetensors(const std::string &path) : path_(path) {
   fd_ = ::open(path.c_str(), O_RDONLY);
   if (fd_ < 0) throw std::runtime_error("cannot open " + path);
   try {

@@ -253,10 +253,9 @@ void Engine::blocks(Encoder &enc, uint32_t L, uint32_t rows, bool fusePrevMoe, b
   const LayerWeights &w = layers[L];
   // Mixer mix: combines the previous FFN's branch (layer 0's was combined on its own).
   mix(enc, w.mixerHyper, rows, L >= 2, s.w1, s.w0, fusePrevMoe);
-  if (L >= 20 && L <= 36 && L % 4 == 0) {
-    const uint32_t slot = (L - 20) / 4;
-    enc.dispatchThreads("capture_rows", {s.xBf16, s.captures}, size(2048, rows), size(256), &slot, sizeof slot);
-  }
+  for (uint32_t slot = 0; slot < 5; ++slot)
+    if (captureLayers_[slot] == L)
+      enc.dispatchThreads("capture_rows", {s.xBf16, s.captures}, size(2048, rows), size(256), &slot, sizeof slot);
   if (w.attention)
     attention(enc, L, rows);
   else
