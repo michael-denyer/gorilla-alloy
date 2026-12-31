@@ -7,6 +7,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 #include "common.h"
+#include "kv_layout.h"
 #include "prefill_args.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -47,15 +48,14 @@ kernel void prefill_attn_causal_q8q(device const char *qCodes [[buffer(0)]], dev
   constexpr ushort M = 32u, D = 256u, Slice = 32u, Tokens = 128u, StageTokens = 32u;
   struct Scratch {
     int8_t q[M * D];               // 8 KiB
-    int8_t stage[StageTokens * D]; // 8 KiB (V stage)
-    bfloat weights[M * Tokens];  // 8 KiB
-    float maxes[M];              // 128 B
-    float sums[M];               // 128 B
-    float scales[M];             // 128 B
-    float reduced[8u * M];       // 1 KiB (max / rescale)
-    float sumRed[8u * M];        // 1 KiB (sum)
-    float kSc[Tokens];           // 512 B
-    float vSc[Tokens];           // 512 B
+    bfloat weights[M * Tokens];    // 8 KiB
+    float maxes[M];                // 128 B
+    float sums[M];                 // 128 B
+    float scales[M];               // 128 B
+    float reduced[8u * M];         // 1 KiB (max / rescale)
+    float sumRed[8u * M];          // 1 KiB (sum)
+    float kSc[Tokens];             // 512 B
+    float vSc[Tokens];             // 512 B
   };
   threadgroup Scratch scratch;
   const uint rBase = tg.x * 4u;
@@ -93,9 +93,9 @@ kernel void prefill_attn_causal_q8q(device const char *qCodes [[buffer(0)]], dev
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  constexpr auto qkDesc = matmul2d_descriptor(M, 16, Slice, false, true, false,
+  constexpr auto qkDesc = matmul2d_descriptor(M, 16, Slice, false, false, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
-  constexpr auto pvDesc = matmul2d_descriptor(M, 32, StageTokens, false, false, false,
+  constexpr auto pvDesc = matmul2d_descriptor(M, 32, StageTokens, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<qkDesc, execution_simdgroup> qk;
   matmul2d<pvDesc, execution_simdgroup> pv;
@@ -105,29 +105,14 @@ kernel void prefill_attn_causal_q8q(device const char *qCodes [[buffer(0)]], dev
   const auto wSlice = [&](ushort st) __attribute__((always_inline)) {
     return tensor(scratch.weights + st * StageTokens, extents<int, StageTokens, M>(), array<int, 2>{1, Tokens});
   };
-  auto vSlice = tensor(scratch.stage + sg * 32u, extents<int, 32, StageTokens>(), array<int, 2>{1, D});
-  auto running = pv.template get_destination_cooperative_tensor<decltype(wSlice(0)), decltype(vSlice), float>();
+  using ValRight = decltype(pv.template get_right_input_cooperative_tensor<bfloat, int8_t, float>());
+  auto running = pv.template get_destination_cooperative_tensor<decltype(wSlice(0)), ValRight, float>();
 #pragma unroll
   for (ushort e = 0; e < M; ++e) running[e] = 0.f;
 
-  const auto stageV = [&](uint tokStart) __attribute__((always_inline)) {
-    const uint row = tid >> 3;
-    const uint piece = tid & 7u;
-    const uint gTok = tokStart + row;
-    threadgroup uint4 *dst = reinterpret_cast<threadgroup uint4 *>(scratch.stage + row * D) + piece * 2u;
-    if (gTok < endPos) {
-      device const uint4 *src =
-          reinterpret_cast<device const uint4 *>(vCodes + (ulong(gTok) * kAttnKvHeads + kh) * D) + piece * 2u;
-      dst[0] = src[0];
-      dst[1] = src[1];
-    } else {
-      dst[0] = uint4(0u);
-      dst[1] = uint4(0u);
-    }
-  };
-
   const ushort2 xy = lane_quad(ushort(lane));
   const ushort x = xy.x, y = xy.y;
+  const ushort own = x >> 2;
 
   for (uint base = 0u; base < endPos; base += Tokens) {
     if (tid < Tokens) {
@@ -143,20 +128,12 @@ kernel void prefill_attn_causal_q8q(device const char *qCodes [[buffer(0)]], dev
 #pragma unroll
     for (ushort e = 0u; e < 16u; ++e) scAcc[e] = 0;
     if (tok0 < endPos) {
-      const uint gNear = tok0 + y;
-      const uint gFar = gNear + 8u;
-      const bool okNear = gNear < endPos;
-      const bool okFar = gFar < endPos;
-      const ulong bNear = (ulong(gNear) * kAttnKvHeads + kh) * D;
-      const ulong bFar = (ulong(gFar) * kAttnKvHeads + kh) * D;
+      const uint kBlkPos = tok0 + own * 4u;
+      device const int8_t *kBlk = kBlkPos < endPos ? kv_blk_ptr(kCodes, kBlkPos >> 2, kh) : nullptr;
 #pragma unroll
       for (ushort dim = 0u; dim < D; dim += Slice) {
         auto keys = qk.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-        const uint c0 = dim + x, c1 = c0 + 16u;
-        pa_i8_put(keys, 0, okNear ? *reinterpret_cast<device const uint *>(kCodes + bNear + c0) : 0u);
-        pa_i8_put(keys, 4, okFar  ? *reinterpret_cast<device const uint *>(kCodes + bFar + c0)  : 0u);
-        pa_i8_put(keys, 8, okNear ? *reinterpret_cast<device const uint *>(kCodes + bNear + c1) : 0u);
-        pa_i8_put(keys, 12, okFar ? *reinterpret_cast<device const uint *>(kCodes + bFar + c1)  : 0u);
+        kv_load_block(keys, ushort4(0u, 4u, 8u, 12u), kBlk, dim >> 5, y);
         auto qs = qSlice(dim);
         qk.run(qs, keys, scAcc);
       }
@@ -234,13 +211,19 @@ kernel void prefill_attn_causal_q8q(device const char *qCodes [[buffer(0)]], dev
 
 #pragma unroll
     for (ushort st = 0u; st < 4u; ++st) {
-      if (base + st * StageTokens >= endPos) break;
-      stageV(base + st * StageTokens);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const uint vBase = base + st * StageTokens;
+      if (vBase >= endPos) break;
+      auto vRight = pv.template get_right_input_cooperative_tensor<bfloat, int8_t, float>();
+#pragma unroll
+      for (ushort t = 0u; t < StageTokens / 16u; ++t) {
+        const uint blkPos = vBase + (4u * t + own) * 4u;
+        device const int8_t *bp = blkPos < endPos ? kv_blk_ptr(vCodes, blkPos >> 2, kh) : nullptr;
+        kv_load_block(vRight, ushort4(0u, 4u, 8u, 12u) + 16u * t, bp, sg, y);
+      }
       auto wt = wSlice(st);
-      pv.run(wt, vSlice, running);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      pv.run(wt, vRight, running);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
 #pragma unroll
@@ -349,12 +332,12 @@ kernel void prefill_attn_sparse_list(device const uint *masks [[buffer(0)]],
 //     16 KiB TG memory and runs non-transposed matmul2d(32, 32, 64) (half x char -> float).
 struct SparseChunkScratch {
   alignas(16) half weights[32 * 128];  // 8 KiB: [row 0..31][token 0..127]
-  alignas(16) int8_t stage[64 * 256];  // 16 KiB: [token 0..63][dim 0..255]
   float reference[32];
   float sums[32];
   float rescale[32];
   float reduced[8 * 32];
   float qScales[32];
+  uint blkRaw[32];        // 128 B: cached union list entries for current batch
   atomic_uint raised;
 };
 
@@ -372,15 +355,15 @@ inline float pa_row_sum(float v) {
   return v + simd_shuffle_xor(v, 8);
 }
 
-// INT8-query variant of prefill_attn_prepare (writes qOut bf16 for causal + qCodes/qScales int8 for sparse_q8q).
+// INT8-query variant of prefill_attn_prepare (writes qCodes/qScales int8 for causal_q8q and sparse_q8q).
 // Grid: (rows, 18), group: (32).
 kernel void prefill_attn_prepare_q8q(device const bfloat *Q [[buffer(0)]], device const bfloat *K [[buffer(1)]],
                                      device const bfloat *V [[buffer(2)]], device const float *qNorm [[buffer(3)]],
                                      device const float *kNorm [[buffer(4)]], device const float *invFreq [[buffer(5)]],
-                                     device bfloat *qOut [[buffer(6)]], device char *qCodes [[buffer(7)]],
-                                     device float *qScales [[buffer(8)]], device char *kCodes [[buffer(9)]],
-                                     device float *kScales [[buffer(10)]], device char *vCodes [[buffer(11)]],
-                                     device float *vScales [[buffer(12)]], constant PrefillAttnArgs &a [[buffer(13)]],
+                                     device char *qCodes [[buffer(6)]], device float *qScales [[buffer(7)]],
+                                     device char *kCodes [[buffer(8)]], device float *kScales [[buffer(9)]],
+                                     device char *vCodes [[buffer(10)]], device float *vScales [[buffer(11)]],
+                                     constant PrefillAttnArgs &a [[buffer(12)]],
                                      uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
   const uint r = tg.x, head = tg.y;
   const uint pos = a.pos0 + r;
@@ -407,12 +390,8 @@ kernel void prefill_attn_prepare_q8q(device const bfloat *Q [[buffer(0)]], devic
     const uint kh = head / kAttnGqa;
     const uint qg = head & 7u;
     const ulong qRow = ulong(kh) * (a.rows + 6u) + ulong(r + 3u);
-    device bfloat *qDst = qOut + qRow * 2048u + qg * kAttnHeadDim;
     float qm = 0.f;
-    for (uint j = 0; j < 8u; ++j) {
-      qDst[32u * j + lane] = bfloat(out[j]);
-      qm = max(qm, fabs(out[j]));
-    }
+    for (uint j = 0; j < 8u; ++j) qm = max(qm, fabs(out[j]));
     qm = simd_max(qm);
     device char *qcDst = qCodes + qRow * 2048u + qg * kAttnHeadDim;
     for (uint j = 0; j < 8u; ++j)
@@ -426,7 +405,7 @@ kernel void prefill_attn_prepare_q8q(device const bfloat *Q [[buffer(0)]], devic
   for (uint j = 0; j < 8u; ++j) mx = max(mx, fabs(out[j]));
   mx = simd_max(mx);
   for (uint j = 0; j < 8u; ++j)
-    kCodes[slot * kAttnHeadDim + 32u * j + lane] =
+    kCodes[kv_blk_byte(pos, kh, 32u * j + lane)] =
         char(mx == 0.f ? 0.f : clamp(rint(out[j] * 127.f / mx), -127.f, 127.f));
   if (lane == 0u) kScales[slot] = mx == 0.f ? 0.f : mx / 127.f;
 
@@ -438,7 +417,7 @@ kernel void prefill_attn_prepare_q8q(device const bfloat *Q [[buffer(0)]], devic
   }
   vm = simd_max(vm);
   for (uint j = 0; j < 8u; ++j)
-    vCodes[slot * kAttnHeadDim + 32u * j + lane] =
+    vCodes[kv_blk_byte(pos, kh, 32u * j + lane)] =
         char(vm == 0.f ? 0.f : clamp(rint(vv[j] * 127.f / vm), -127.f, 127.f));
   if (lane == 0u) vScales[slot] = vm == 0.f ? 0.f : vm / 127.f;
 }
@@ -487,9 +466,9 @@ kernel void prefill_attn_sparse_q8q(device const char *qCodes [[buffer(0)]], dev
   if (tid == 0u) atomic_store_explicit(&scratch.raised, ~0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  constexpr auto qkDesc = matmul2d_descriptor(M, 16, Slice, false, true, false,
+  constexpr auto qkDesc = matmul2d_descriptor(M, 16, Slice, false, false, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
-  constexpr auto pvDesc = matmul2d_descriptor(M, 32, StageTokens, false, false, false,
+  constexpr auto pvDesc = matmul2d_descriptor(M, 32, StageTokens, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<qkDesc, execution_simdgroup> qk;
   matmul2d<pvDesc, execution_simdgroup> pv;
@@ -500,8 +479,8 @@ kernel void prefill_attn_sparse_q8q(device const char *qCodes [[buffer(0)]], dev
   const auto wSlice = [&](ushort st) __attribute__((always_inline)) {
     return tensor(scratch.weights + st * StageTokens, extents<int, StageTokens, M>(), array<int, 2>{1, Tokens});
   };
-  auto vSlice = tensor(scratch.stage + sg * 32u, extents<int, 32, StageTokens>(), array<int, 2>{1, D});
-  auto running = pv.template get_destination_cooperative_tensor<decltype(wSlice(0)), decltype(vSlice), float>();
+  using ValRight = decltype(pv.template get_right_input_cooperative_tensor<half, int8_t, float>());
+  auto running = pv.template get_destination_cooperative_tensor<decltype(wSlice(0)), ValRight, float>();
 #pragma unroll
   for (ushort e = 0; e < M; ++e) running[e] = 0.f;
 
@@ -517,61 +496,30 @@ kernel void prefill_attn_sparse_q8q(device const char *qCodes [[buffer(0)]], dev
     res.tok0 = (res.raw >> 4) * BlockTokens;
     return res;
   };
-  const auto stageValues = [&](uint first, ushort st) __attribute__((always_inline)) {
-    const ushort row = tid >> 2;
-    const ushort piece = tid & 3u;
-    const ushort tok = st * StageTokens + row;
-    const Entry en = resolve(first + tok / BlockTokens);
-    const uint gTok = en.tok0 + (tok & 3u);
-    threadgroup uint4 *dst = reinterpret_cast<threadgroup uint4 *>(scratch.stage + row * D) + piece * 4u;
-    if (en.held && gTok < sparseEnd) {
-      device const uint4 *src =
-          reinterpret_cast<device const uint4 *>(vCodes + (ulong(gTok) * kAttnKvHeads + kh) * D) + piece * 4u;
-#pragma unroll
-      for (ushort i = 0; i < 4u; ++i) dst[i] = src[i];
-    } else {
-#pragma unroll
-      for (ushort i = 0; i < 4u; ++i) dst[i] = uint4(0u);
-    }
-  };
 
   bool raise = true;
   for (uint first = 0u; first < end;) {
     auto scores = qk.template get_destination_cooperative_tensor<decltype(qSlice(0)), Keys, int>();
 #pragma unroll
     for (ushort e = 0; e < M / 2; ++e) scores[e] = 0;
+    const Entry blk = resolve(first + sg * OwnEntries + own);
+    if ((x & 3u) == 0u && y == 0u) scratch.blkRaw[sg * OwnEntries + own] = blk.raw;
     {
-      const uint eIdx = first + sg * OwnEntries + y / BlockTokens;
-      const Entry near = resolve(eIdx), far = resolve(eIdx + 2u);
-      const ushort tMod = y & 3u;
-      const uint nearTok = near.tok0 + tMod;
-      const uint farTok = far.tok0 + tMod;
-      const bool nearOk = near.held && nearTok < sparseEnd;
-      const bool farOk = far.held && farTok < sparseEnd;
-      const ulong nearBase = (ulong(nearTok) * kAttnKvHeads + kh) * D;
-      const ulong farBase = (ulong(farTok) * kAttnKvHeads + kh) * D;
-#pragma unroll
+      device const uint4 *kPtr = (blk.held && blk.tok0 < sparseEnd)
+                                     ? reinterpret_cast<device const uint4 *>(kv_blk_ptr(kCodes, blk.tok0 >> 2, kh))
+                                     : nullptr;
+      uint4 kCur = kPtr ? kPtr[y] : uint4(0u);
+#pragma clang loop unroll(disable)
       for (ushort dim = 0; dim < D; dim += Slice) {
+        const uint4 kNext = (kPtr && dim + Slice < D) ? kPtr[((dim >> 5) + 1u) * 8u + y] : uint4(0u);
         auto keys = qk.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
-#pragma unroll
-        for (ushort t = 0; t < 2u; ++t) {
-          const uint col = dim + 16u * t + x;
-          const vec<int8_t, 4> ka =
-              nearOk ? *reinterpret_cast<device const vec<int8_t, 4> *>(kCodes + nearBase + col) : vec<int8_t, 4>(0);
-          const vec<int8_t, 4> kb =
-              farOk ? *reinterpret_cast<device const vec<int8_t, 4> *>(kCodes + farBase + col) : vec<int8_t, 4>(0);
-#pragma unroll
-          for (ushort i = 0; i < 4u; ++i) {
-            keys[8u * t + i] = ka[i];
-            keys[8u * t + 4u + i] = kb[i];
-          }
-        }
+        kv_unpack_block(keys, ushort4(0u, 4u, 8u, 12u), kCur);
         auto qs = qSlice(dim);
         qk.run(qs, keys, scores);
+        kCur = kNext;
       }
     }
 
-    const Entry blk = resolve(first + sg * OwnEntries + own);
     float4 keyScales(0.f), valScales(0.f);
     if (blk.held) {
       const ulong s0 = ulong(blk.tok0) * kAttnKvHeads + kh;
@@ -650,7 +598,6 @@ kernel void prefill_attn_sparse_q8q(device const char *qCodes [[buffer(0)]], dev
       const float sum = pa_row_sum(added[r]);
       if (x == 0u) scratch.reduced[sg * M + y + 8u * r] = sum;
     }
-    stageValues(first, 0u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!raise && atomic_load_explicit(&scratch.raised, memory_order_relaxed) != 0u) {
       raise = true;
@@ -664,15 +611,25 @@ kernel void prefill_attn_sparse_q8q(device const char *qCodes [[buffer(0)]], dev
       scratch.sums[tid] = sum;
     }
 #pragma unroll
-    for (ushort st = 0; st < 2u; ++st) {
-      if (st) {
-        if (first + (StageTokens / BlockTokens) >= end) break;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        stageValues(first, st);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (ushort st = 0u; st < 2u; ++st) {
+      if (st && first + (StageTokens / BlockTokens) >= end) break;
+      uint4 vw[StageTokens / 16u];
+#pragma unroll
+      for (ushort t = 0u; t < StageTokens / 16u; ++t) {
+        const uint rel = st * (StageTokens / BlockTokens) + 4u * t + own;
+        const bool held = (first + rel) < end;
+        const uint tok0 = held ? ((scratch.blkRaw[rel] >> 4) * BlockTokens) : 0u;
+        vw[t] = (held && tok0 < sparseEnd)
+                    ? reinterpret_cast<device const uint4 *>(kv_blk_ptr(vCodes, tok0 >> 2, kh))[sg * 8u + y]
+                    : uint4(0u);
+      }
+      auto vRight = pv.template get_right_input_cooperative_tensor<half, int8_t, float>();
+#pragma unroll
+      for (ushort t = 0u; t < StageTokens / 16u; ++t) {
+        kv_unpack_block(vRight, ushort4(0u, 4u, 8u, 12u) + 16u * t, vw[t]);
       }
       auto wt = wSlice(st);
-      pv.run(wt, vSlice, running);
+      pv.run(wt, vRight, running);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     first += Entries;

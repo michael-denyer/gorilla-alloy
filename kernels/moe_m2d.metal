@@ -89,7 +89,7 @@ template <> struct SharedFmtTraits<GGML_Q6_K> {
     const float s1 = m.d * float(as_type<char>(uchar((pair >> 8) & 0xFFu)));
     const uint q0 = *(device const uint *)(p0 + 4u * c);
     const uint q1 = m2d_spread2(uint(*(device const ushort *)(p1 + 2u * c)));
-    const uint4 codes = m2d_nibble_pairs(q0) | (((uint4(q1) >> uint4(0u, 4u, 8u, 12u)) & 0x00030003u) << 4);
+    const uint4 codes = (m2d_nibble_pairs(q0) << 2) | ((uint4(q1) >> uint4(0u, 4u, 8u, 12u)) & 0x00030003u);
     lo = half4(fma(float4(as_type<half4>(codes.xy)), float4(s0 * 0x1p24f), float4(-32.0f * s0)));
     hi = half4(fma(float4(as_type<half4>(codes.zw)), float4(s1 * 0x1p24f), float4(-32.0f * s1)));
   }

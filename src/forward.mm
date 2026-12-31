@@ -196,7 +196,7 @@ void Engine::begin(const uint32_t *tokens, uint32_t rows, const int32_t *parents
   open_ = true;
 }
 
-void Engine::encode(Encoder &enc, const uint32_t *tokens, uint32_t rows, const int32_t *parents) {
+void Engine::encode(Encoder &enc, const uint32_t *tokens, uint32_t rows, const int32_t *parents, Logits logits) {
   begin(tokens, rows, parents);
   embed(enc, rows);
   auto canFuseHcQ8 = [](const HyperWeights &h) { return h.inject.buffer != nil && h.down.t->type == GgmlType::Q8_0; };
@@ -207,7 +207,7 @@ void Engine::encode(Encoder &enc, const uint32_t *tokens, uint32_t rows, const i
     prevFused = skipComb;
     if (L == 1) enc.flush(); // the GPU runs two layers (about 1.4 ms) while the CPU encodes the other 38 (about 0.35 ms)
   }
-  head(enc, rows, prevFused);
+  head(enc, rows, prevFused, logits);
 }
 
 std::vector<uint32_t> Engine::forward(const uint32_t *tokens, uint32_t rows, const int32_t *parents) {
@@ -465,11 +465,39 @@ void Engine::ple(Encoder &enc, uint32_t rows) {
                       size(256), &step_, sizeof step_);
 }
 
-void Engine::head(Encoder &enc, uint32_t rows, bool fuseMoeCombine) {
-  const uint32_t vocab = kVocab;
+void Engine::head(Encoder &enc, uint32_t rows, bool fuseMoeCombine, Logits logits) {
   mix(enc, finalHyper, rows, true, s.w1, s.w0, fuseMoeCombine);
-  denseMatmul(*this, enc, output, s.xBf16, XType::BF16, s.logits, rows, 2048, kVocab, false);
-  enc.dispatch("argmax_rows_v4", {s.logits, s.argmax}, size(rows), size(1024), &vocab, sizeof vocab);
+  score(enc, rows, logits);
+}
+
+void Engine::score(Encoder &enc, uint32_t rows, Logits logits) {
+  if (logits == Logits::All) {
+    const uint32_t vocab = kVocab;
+    denseMatmul(*this, enc, output, s.xBf16, XType::BF16, s.logits, rows, 2048, kVocab, false);
+    enc.dispatch("argmax_rows_v4", {s.logits, s.argmax}, size(rows), size(1024), &vocab, sizeof vocab);
+    return;
+  }
+  DenseM2dArgs a{};
+  a.K = output.K;
+  a.N = output.N;
+  a.rows = rows;
+  a.xStride = 2048;
+  a.p1Off = output.m2d.p1Off;
+  a.metaOff = output.m2d.metaOff;
+  const std::string r = rows <= 8 ? "_r8" : "_r16";
+  const BufView tiles = at(s.headTiles, kMaxRows);
+  const BufView scores = at(s.headScores, kMaxRows * kMaxRows * sizeof(HeadScore) / 4);
+  enc.dispatch("head_row_norms", {s.xBf16, s.headNorms}, size(rows), size(32), &a, sizeof a);
+  enc.dispatch("head_screen" + r, {output.m2d.buf, s.xBf16, s.headNorms, outputErrors, s.headBounds}, size(kVocab / 32),
+               size(256), &a, sizeof a);
+  enc.dispatch("head_seeds", {s.headBounds, s.headTiles, s.headGroups}, size(rows), size(1024), &a, sizeof a);
+  enc.dispatch("head_rescore" + r, {output.m2d.buf, s.xBf16, s.headTiles, s.headScores}, size(rows), size(256), &a,
+               sizeof a);
+  enc.dispatchThreads("head_candidates", {s.headBounds, s.headScores, tiles, s.headGroups}, size(kVocab / 32),
+                      size(256), &a, sizeof a);
+  enc.dispatchIndirect("head_rescore" + r, {output.m2d.buf, s.xBf16, tiles, scores}, s.headGroups, 0, size(256), &a,
+                       sizeof a);
+  enc.dispatch("head_argmax", {scores, s.headGroups, s.argmax}, size(rows), size(256));
 }
 
 } // namespace q4e

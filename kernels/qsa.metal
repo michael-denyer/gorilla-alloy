@@ -6,6 +6,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 #include "common.h"
+#include "kv_layout.h"
 #include "../src/kernel_args.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -658,7 +659,6 @@ kernel void attn_decode_qsa_m2d_b16(device const float *qIn [[buffer(0)]], devic
   constexpr ushort kStepBlocks = 16;
   constexpr ushort kN = kStepBlocks * kQsaBlock; // 64 tokens
   constexpr ushort kD = 256;
-  constexpr uint kRowChunks = kD / 16; // 16 uint4s per token row
 
   threadgroup bfloat qStage[kM * kD];       // 4096 B
   threadgroup int8_t kvStage[kN * kD];      // 16384 B (keys, then values)
@@ -667,6 +667,7 @@ kernel void attn_decode_qsa_m2d_b16(device const float *qIn [[buffer(0)]], devic
   threadgroup uint slots[kN];               // 256 B
   threadgroup uint validTok[kN];            // 256 B
   threadgroup uint allValidTg;              // 4 B
+  threadgroup uint patchTg;                 // 4 B
   threadgroup float scores[kM * kN];        // 2048 B
   threadgroup bfloat probs[kM * kN];        // 1024 B
   threadgroup float rowMax[kM];             // 32 B
@@ -694,36 +695,62 @@ kernel void attn_decode_qsa_m2d_b16(device const float *qIn [[buffer(0)]], devic
   }
 
   auto qt = tensor(qStage, dextents<int, 2>{int(kD), int(kM)}, array<int, 2>{1, int(kD)});
-  auto kt = tensor(kvStage, dextents<int, 2>{int(kD), int(kN)}, array<int, 2>{1, int(kD)});
-  auto vt = tensor(kvStage, dextents<int, 2>{int(kD), int(kN)}, array<int, 2>{1, int(kD)});
+  auto kvt = tensor(kvStage, dextents<int, 2>{int(kN), int(kD)}, array<int, 2>{1, int(kN)});
   auto st = tensor(scores, dextents<int, 2>{int(kN), int(kM)}, array<int, 2>{1, int(kN)});
   auto pt = tensor(probs, dextents<int, 2>{int(kN), int(kM)}, array<int, 2>{1, int(kN)});
 
   auto q0 = qt.template slice<kD, kM>(0, 0);
-  auto k0 = kt.template slice<kD, kN>(0, 0);
+  auto kv0 = kvt.template slice<kN, kD>(0, 0);
   auto p0 = pt.template slice<kN, kM>(0, 0);
-  auto v0 = vt.template slice<kD, kN>(0, 0);
 
-  constexpr auto qkDesc = matmul2d_descriptor(kM, kN, kD, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto qkDesc = matmul2d_descriptor(kM, kN, kD, false, false, false, matmul2d_descriptor::mode::multiply);
   constexpr auto pvDesc =
-      matmul2d_descriptor(kM, kD, kN, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+      matmul2d_descriptor(kM, kD, kN, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<qkDesc, execution_simdgroups<8>> qkOp;
   matmul2d<pvDesc, execution_simdgroups<8>> pvOp;
-  auto running = pvOp.template get_destination_cooperative_tensor<decltype(p0), decltype(v0), float>();
+  auto running = pvOp.template get_destination_cooperative_tensor<decltype(p0), decltype(kv0), float>();
   const bool runningFull = uint(running.get_capacity()) * 256u == uint(kM) * kD;
 #pragma unroll
   for (ushort idx = 0; idx < running.get_capacity(); ++idx)
     if (runningFull || running.is_valid_element(idx)) running[idx] = 0.f;
 
-  device const uint4 *k4 = reinterpret_cast<device const uint4 *>(kCodes);
-  device const uint4 *v4 = reinterpret_cast<device const uint4 *>(vCodes);
+  // The tokens of the row's path lie at their own positions if the path is the step's first rows.
+  bool inPlace = true;
+  for (uint i = 0u; i <= step.depth[r]; ++i) inPlace = inPlace && step.path[r][i] == i;
+
+  // Copies the keys or values of the step's 16 blocks to kvStage, whose rows are dims as a cache block's are. A thread
+  // takes the same word of 4 blocks. What it copies for tokens past the row's end doesn't matter: their weight is 0.
+  const auto stage = [&](device const char *codes, bool patch) __attribute__((always_inline)) {
+    const uint quad = tid >> 6, run = (tid >> 3) & 7u, y = tid & 7u;
+    const auto wordAt = [&](uint slot) __attribute__((always_inline)) {
+      return reinterpret_cast<device const uint4 *>(kv_blk_ptr(codes, slot >> 2, kh))[run * 8u + y];
+    };
+    uint4 words[4];
+#pragma unroll
+    for (uint b = 0u; b < 4u; ++b) words[b] = wordAt(slots[quad * 16u + b * 4u]);
+    if (patch) {
+      for (uint t = 0u; t < 16u; ++t) {
+        const uint slot = slots[quad * 16u + t];
+        if (slot < step.position || !validTok[quad * 16u + t]) continue;
+        const uint4 from = (wordAt(slot) >> (slot % 4u * 8u)) & 255u;
+        const uint shift = t % 4u * 8u;
+        words[t / 4u] = (words[t / 4u] & ~(255u << shift)) | (from << shift);
+      }
+    }
+#pragma unroll
+    for (uint k = 0u; k < 4u; ++k)
+      reinterpret_cast<threadgroup uint4 *>(kvStage)[(run * 32u + k * 8u + y) * 4u + quad] =
+          uint4(words[0][k], words[1][k], words[2][k], words[3][k]);
+  };
 
   for (uint bBase = bStart; bBase < bEnd; bBase += kStepBlocks) {
     const uint nBlk = min(uint(kStepBlocks), bEnd - bBase);
     // Compute token slots and scales once per 64-token tile.
     if (tid == 0) {
       atomic_store_explicit(&needRescale, 0u, memory_order_relaxed);
-      allValidTg = (nBlk == kStepBlocks && rowList[bBase + kStepBlocks - 1] * kQsaBlock + 3 <= last) ? 1u : 0u;
+      const uint end = nBlk == kStepBlocks ? rowList[bBase + kStepBlocks - 1] * kQsaBlock + 3 : last + 1;
+      allValidTg = end <= last;
+      patchTg = !inPlace && end >= step.position;
     }
     if (tid < kN) {
       const uint bi = tid >> 2;
@@ -746,50 +773,19 @@ kernel void attn_decode_qsa_m2d_b16(device const float *qIn [[buffer(0)]], devic
       vSc[tid] = vs;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const bool allValid = allValidTg != 0;
+    const bool allValid = allValidTg != 0, patch = patchTg != 0;
 
-    // Gather keys into kvStage (4 uint4 = 64 bytes per thread).
-    if (allValid) {
-#pragma unroll
-      for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
-        const uint tok = c >> 4;
-        const uint col = c & 15u;
-        reinterpret_cast<threadgroup uint4 *>(kvStage)[c] = k4[(ulong(slots[tok]) * 2 + kh) * kRowChunks + col];
-      }
-    } else {
-#pragma unroll
-      for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
-        const uint tok = c >> 4;
-        const uint col = c & 15u;
-        reinterpret_cast<threadgroup uint4 *>(kvStage)[c] =
-            validTok[tok] ? k4[(ulong(slots[tok]) * 2 + kh) * kRowChunks + col] : uint4(0);
-      }
-    }
+    stage(kCodes, patch);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // QK^T: [8][256] bf16 x [64][256] int8 -> [8][64] fp32.
-    auto stepScores = qkOp.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
-    qkOp.run(q0, k0, stepScores);
+    // QK: [8][256] bf16 x [256][64] int8 -> [8][64] fp32.
+    auto stepScores = qkOp.template get_destination_cooperative_tensor<decltype(q0), decltype(kv0), float>();
+    qkOp.run(q0, kv0, stepScores);
     stepScores.store(st.template slice<kN, kM>(0, 0));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Overlap: gather values into kvStage while computing online softmax over scores.
-    if (allValid) {
-#pragma unroll
-      for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
-        const uint tok = c >> 4;
-        const uint col = c & 15u;
-        reinterpret_cast<threadgroup uint4 *>(kvStage)[c] = v4[(ulong(slots[tok]) * 2 + kh) * kRowChunks + col];
-      }
-    } else {
-#pragma unroll
-      for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
-        const uint tok = c >> 4;
-        const uint col = c & 15u;
-        reinterpret_cast<threadgroup uint4 *>(kvStage)[c] =
-            validTok[tok] ? v4[(ulong(slots[tok]) * 2 + kh) * kRowChunks + col] : uint4(0);
-      }
-    }
+    stage(vCodes, patch);
 
     // Online softmax: 1 simdgroup (32 lanes) per query head, 2 tokens per lane.
     const uint sg = tid >> 5;
@@ -823,8 +819,8 @@ kernel void attn_decode_qsa_m2d_b16(device const float *qIn [[buffer(0)]], devic
         running[idx] *= rowScale[coords[1]];
       }
     }
-    // PV: [8][64] bf16 x [64][256] int8 -> accumulate into [8][256] fp32.
-    pvOp.run(p0, v0, running);
+    // PV^T: [8][64] bf16 x [256][64] int8 -> accumulate into [8][256] fp32.
+    pvOp.run(p0, kv0, running);
     if (bBase + kStepBlocks < bEnd) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 

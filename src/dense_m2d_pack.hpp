@@ -16,6 +16,7 @@
 #include "types.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -177,12 +178,10 @@ inline void denseM2dPackTileRange(uint32_t type, const uint8_t *src, uint8_t *pl
               for (uint32_t p = 0; p < 4; ++p) {
                 const uint32_t e0 = (p >= 2 ? 16u : 0u) + 4u * c + 2u * (p & 1u);
                 const uint32_t e1 = e0 + 1u;
-                const uint32_t l0 = (ql[e0] >> nib) & 0xFu;
-                const uint32_t l1 = (ql[e1] >> nib) & 0xFu;
-                w0 |= (l0 << (4u * p)) | (l1 << (16u + 4u * p));
-                const uint32_t h0 = (qh[e0] >> hshift) & 3u;
-                const uint32_t h1 = (qh[e1] >> hshift) & 3u;
-                w1 |= uint16_t((h0 << (4u * p)) | (h1 << (4u * p + 2u)));
+                const uint32_t q0 = ((ql[e0] >> nib) & 0xFu) | ((qh[e0] >> hshift) & 3u) << 4;
+                const uint32_t q1 = ((ql[e1] >> nib) & 0xFu) | ((qh[e1] >> hshift) & 3u) << 4;
+                w0 |= (q0 >> 2) << (4u * p) | (q1 >> 2) << (16u + 4u * p);
+                w1 |= uint16_t((q0 & 3u) << (4u * p) | (q1 & 3u) << (4u * p + 2u));
               }
               out0[c] = w0;
               out1[c] = w1;
@@ -208,6 +207,32 @@ inline void denseM2dPackTileRange(uint32_t type, const uint8_t *src, uint8_t *pl
         }
       }
     }
+  }
+}
+
+// For rows of Q6_K blocks: a bound on the length of what their codes' upper 4 bits leave out (kernels/dense_m2d.metal,
+// "The output head"). The second term covers the rounding of both sets of decoded weights and of their products with x.
+inline void q6UpperErrorNorms(const uint8_t *src, uint64_t rowBytes, uint32_t begin, uint32_t end, float *norms) {
+  for (uint32_t r = begin; r < end; ++r) {
+    double error = 0, length = 0;
+    for (const uint8_t *b = src + r * rowBytes, *last = b + rowBytes; b < last; b += 210) {
+      __fp16 d;
+      std::memcpy(&d, b + 208, 2);
+      for (uint32_t s = 0; s < 16; ++s) {
+        const uint8_t *lo = b + 64 * (s >> 3) + 32 * ((s >> 1) & 1u) + 16 * (s & 1u);
+        const uint8_t *hi = b + 128 + 32 * (s >> 3) + 16 * (s & 1u);
+        const uint32_t quarter = (s >> 1) & 3u;
+        float e2 = 0, w2 = 0;
+        for (uint32_t i = 0; i < 16; ++i) {
+          const uint32_t code = ((lo[i] >> (quarter & 2u ? 4 : 0)) & 15u) | ((hi[i] >> (2 * quarter)) & 3u) << 4;
+          const float e = float(code & 3u) - 1.5f, w = float(code) - 32.0f;
+          e2 += e * e, w2 += w * w;
+        }
+        const double step = double(d) * int8_t(b[192 + s]);
+        error += step * step * e2, length += step * step * w2;
+      }
+    }
+    norms[r] = float(1.0001 * (std::sqrt(error) + std::sqrt(length) / 512));
   }
 }
 

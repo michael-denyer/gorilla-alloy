@@ -31,23 +31,14 @@ LookupAgreement tokenAgreement(uint32_t token, uint32_t depth, const Lattice &l)
 
 } // namespace
 
-void trimTree(VerifyTree &tree, const TreePolicy &policy, double baseCostRatio) {
-  if (tree.estimates.size() != tree.tokens.size()) return; // the selector's chain
-  const uint32_t keep = selectAdaptiveRows(tree.estimates, policy.cost, baseCostRatio);
-  tree.tokens.resize(keep);
-  tree.parents.resize(keep);
-  tree.fromLookup.resize(keep);
-  tree.estimates.resize(keep);
-  tree.lookupRows = uint32_t(std::count(tree.fromLookup.begin(), tree.fromLookup.end(), 1));
-}
-
 VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &match,
-                       const LookupAcceptance &acceptance, const TreePolicy &policy) {
+                       const LookupAcceptance &acceptance, const TreePolicy &policy, uint32_t deepest) {
   VerifyTree t{{anchor}, {-1}, {0}, {1.0}, 0};
+  const uint32_t draftDepth = std::min(P, deepest);
   double scores[C], q[C];
   if (policy.rows == 0) {
     uint32_t pred = 0;
-    for (uint32_t p = 0; p < P; ++p) {
+    for (uint32_t p = 0; p < draftDepth; ++p) {
       probabilities(l, p, pred, scores, q);
       uint32_t best = 0;
       for (uint32_t c = 1; c < C; ++c)
@@ -63,7 +54,7 @@ VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &mat
 
   const uint32_t chainLen =
       (policy.lookupRows > 0 && match.length >= kLookupShortest)
-          ? uint32_t(std::min<size_t>({match.tokens.size(), size_t(policy.lookupRows), size_t(policy.rows)}))
+          ? uint32_t(std::min<size_t>({match.tokens.size(), policy.lookupRows, policy.rows, deepest}))
           : 0u;
   double chainRates[kMaxVerifyRows] = {};
   for (uint32_t d = 0; d < chainLen; ++d) {
@@ -97,7 +88,7 @@ VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &mat
 
   const auto expandDraft = [&](uint32_t row, uint32_t predCand, double rowEstimate) {
     const Row &r = rows[row];
-    if (r.depth >= P) return;
+    if (r.depth >= draftDepth) return;
     probabilities(l, r.depth, r.depth ? predCand : 0, scores, q);
     uint32_t order[C];
     std::iota(order, order + C, 0u);
@@ -121,6 +112,7 @@ VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &mat
     for (auto it = entries.begin(); it != entries.end(); ++it)
       if (it->estimate > best->estimate) best = it;
     const Entry e = *best;
+    if (e.estimate < policy.leastEstimate) break;
     entries.erase(best);
 
     // Deduplicate: a lookup token and a draft candidate can propose the same (parent, token).
@@ -138,7 +130,7 @@ VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &mat
       } else if (!rows[existing].draftExpanded) {
         rows[existing].candIndex = e.candIndex;
         rows[existing].draftExpanded = true;
-        if (e.depth + 1 < P) expandDraft(existing, e.candIndex, e.estimate);
+        expandDraft(existing, e.candIndex, e.estimate);
       }
       continue;
     }
@@ -155,7 +147,7 @@ VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &mat
     if (e.fromChain) {
       if (e.depth + 1 < chainLen)
         entries.push_back({e.estimate * chainRates[e.depth + 1], newRow, e.depth + 1, 0, match.tokens[e.depth + 1], true});
-    } else if (e.depth + 1 < P) {
+    } else {
       expandDraft(newRow, e.candIndex, e.estimate);
     }
   }

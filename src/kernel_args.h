@@ -195,6 +195,17 @@ struct DenseM2dArgs {
   u64 metaOff;
 };
 
+// What the screened output head knows of a tile of 32 tokens for one row, and the best logit of a rescored one.
+struct HeadBound {
+  float best;  // the highest logit by the codes' upper 4 bits alone
+  float bound; // no logit of the tile is above it
+};
+
+struct HeadScore {
+  float logit;
+  u32 token;
+};
+
 struct MultiM2dArgs {
   u32 K;
   u32 rows;

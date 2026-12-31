@@ -280,7 +280,6 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   arena.add(Q_, R * 8192 * 2ull);
   arena.add(K_, R * 512 * 2ull);
   arena.add(V_, R * 512 * 2ull);
-  arena.add(qOut_, 2ull * (R + 6ull) * 8ull * 256ull * 2ull);
   arena.add(qCodes_, 2ull * (R + 6ull) * 8ull * 256ull);
   arena.add(qScales_, 2ull * (R + 6ull) * 8ull * 4ull);
   arena.add(gOutBf_, R * 4096 * 2ull);
@@ -482,7 +481,7 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
   const uint32_t nGrps = needSparse ? (lastGrp - firstGrp + 1u) : 0u;
   const PrefillAttnArgs aa{pos0, rows, denseRows, sparse0, firstGrp, nGrps, endPos / kQsaBlock, qsaMaskWords_};
   enc.dispatch("prefill_attn_prepare_q8q",
-               {Q_, K_, V_, w.qNorm, w.kNorm, eng_.invFreq, qOut_, qCodes_, qScales_,
+               {Q_, K_, V_, w.qNorm, w.kNorm, eng_.invFreq, qCodes_, qScales_,
                 st.kCodes, st.kScales, st.vCodes, st.vScales},
                sz(rows, 18), sz(32), &aa, sizeof aa);
   if (denseRows > 0u) {

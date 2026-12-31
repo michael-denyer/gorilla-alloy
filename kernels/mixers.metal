@@ -3,6 +3,7 @@
 // and the commit of the rows that the previous step accepted. Values splash
 // rounds to bf16 are rounded at the same points and kept in float buffers.
 #include <metal_stdlib>
+#include "kv_layout.h"
 #include "../src/kernel_args.h"
 using namespace metal;
 
@@ -46,13 +47,15 @@ kernel void attn_prepare(device const float *Q [[buffer(0)]], device const float
     return;
   }
   const uint kh = head - 16;
-  const ulong slot = ulong(step.position + r) * 2 + kh; // row r's slot until attn_commit moves it
+  const uint slotPos = step.position + r; // row r's slot until attn_commit moves it
+  const ulong slot = ulong(slotPos) * 2 + kh;
   // K
   float mx = 0.f;
   for (uint j = 0; j < 8; ++j) mx = max(mx, fabs(out[j]));
   mx = simd_max(mx);
   for (uint j = 0; j < 8; ++j)
-    kCodes[slot * 256 + 32 * j + lane] = char(mx == 0.f ? 0.f : clamp(rint(out[j] * 127.f / mx), -127.f, 127.f));
+    kCodes[kv_blk_byte(slotPos, kh, 32 * j + lane)] =
+        char(mx == 0.f ? 0.f : clamp(rint(out[j] * 127.f / mx), -127.f, 127.f));
   if (lane == 0) kScales[slot] = mx == 0.f ? 0.f : mx / 127.f;
   // V, raw
   device const float *vs = V + ulong(r) * 512 + kh * 256;
@@ -60,7 +63,8 @@ kernel void attn_prepare(device const float *Q [[buffer(0)]], device const float
   for (uint j = 0; j < 8; ++j) vv[j] = vs[32 * j + lane], vm = max(vm, fabs(vv[j]));
   vm = simd_max(vm);
   for (uint j = 0; j < 8; ++j)
-    vCodes[slot * 256 + 32 * j + lane] = char(vm == 0.f ? 0.f : clamp(rint(vv[j] * 127.f / vm), -127.f, 127.f));
+    vCodes[kv_blk_byte(slotPos, kh, 32 * j + lane)] =
+        char(vm == 0.f ? 0.f : clamp(rint(vv[j] * 127.f / vm), -127.f, 127.f));
   if (lane == 0) vScales[slot] = vm == 0.f ? 0.f : vm / 127.f;
 }
 
@@ -72,14 +76,18 @@ kernel void attn_commit(device char *kCodes [[buffer(0)]], device float *kScales
                         device char *vCodes [[buffer(2)]], device float *vScales [[buffer(3)]],
                         constant StepTree &step [[buffer(4)]], uint i [[thread_position_in_grid]]) {
   const uint start = step.position - step.fold;
+  const uint kh = i >> 8;
+  const uint dim = i & 255u;
   for (uint d = 0; d < step.fold; ++d) {
-    const ulong from = start + step.folded[d], to = start + d;
+    const uint from = start + step.folded[d], to = start + d;
     if (from == to) continue;
-    kCodes[to * 512 + i] = kCodes[from * 512 + i];
-    vCodes[to * 512 + i] = vCodes[from * 512 + i];
+    const ulong dstB = kv_blk_byte(to, kh, dim);
+    const ulong srcB = kv_blk_byte(from, kh, dim);
+    kCodes[dstB] = kCodes[srcB];
+    vCodes[dstB] = vCodes[srcB];
     if (i < 2) {
-      kScales[to * 2 + i] = kScales[from * 2 + i];
-      vScales[to * 2 + i] = vScales[from * 2 + i];
+      kScales[ulong(to) * 2 + i] = kScales[ulong(from) * 2 + i];
+      vScales[ulong(to) * 2 + i] = vScales[ulong(from) * 2 + i];
     }
   }
 }

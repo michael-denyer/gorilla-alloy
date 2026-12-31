@@ -124,6 +124,8 @@ The two engines ran on different schedules, so a few tokens per second between t
 
 On average, a decode cycle takes 1.40 ms for the draft and 17.92 ms for the check, **19.3 ms** in all, and writes 4.57 tokens. A cycle of Splash takes 20.60 ms.
 
+The code on `main` is faster than this release. It scores **294.9 tok/s** over five rounds (275.3 to 306.0, with `--nonce-seed 42`). [docs/results.md](docs/results.md#300-toks) says what limits it.
+
 ### Other measurements
 
 These are from 21 December 2026, from the versions just before release v0.1.0.
@@ -205,7 +207,7 @@ build/gorilla-alloy greedy "Explain why the sky is blue in two sentences." 128
 build/gorilla-alloy greedy "Write a haiku about Metal shaders." 64 \
   --temperature 0.7 --top-k 40 --top-p 0.9 --seed 42
 
-# Speculative decode of 256 tokens, with the defaults of the server: a tree of 7 rows, any of which the prompt
+# Speculative decode of 256 tokens, with the defaults of the server: a tree of up to 7 rows, any of which the prompt
 # lookup may fill (`spec PROMPT 256 7 15` in full)
 build/gorilla-alloy spec "Write a C++20 LRU cache." 256
 
@@ -291,11 +293,12 @@ Every optimization is gated against automated tests:
 - **`make test`:** tokenizer, prompt lookup (6,000 cases), malformed model files, the server's JSON, UTF-8, HTTP and reply code, the CPU sampler, weight packing, the command line, each start-up check refusing a shader library built for macOS 26.0, dequantization, the reference matmul kernels and their `Q5_K`/`Q6_K` decoders, the shared routed IQ `half4` decoders (`moe_decode_test`), ANE, chunked prefill, the draft's head start and long prompts, exact sampling, and `spec == greedy`.
 - **`layer_check bits:0..39` & `LAYER_CHECK_LONG=3000/8000`:** confirms batch/tree invariance and sparse QSA parity. `make test-full` runs `LAYER_CHECK_LONG=2100` on layer 3, so that a verify tree also meets sparse attention.
 - **`layer_check 0..39` and `layer_check head`:** compares every block of a layer, and the head, with the CPU reference. A row fails when one element is off by more than 2% of the row's largest value, or when the row's relative L2 error is over the limit for its kind of block: 1.9% for attention, 0.95% for GDN, 0.85% for MoE, 0.12% for the head's logits and 0.4% for the rest. The limits are 16% to 22% above the worst that correct kernels reach. They hold for the default steps, not with `LAYER_CHECK_LONG`.
+- **`head_test`:** a greedy step computes no logits, only the best tokens. The test compares them with those of all logits, for the states of a text and for states built to come close to the limit that the shortcut relies on, and fails when a token differs or a logit is above its limit.
 - **`pinned_check`:** steps the whole model on the GPU and on the CPU reference, which takes the GPU's experts, through a text file or a target dump. It fails when a capture's relative L2 error is over 6.5%, when the logits' is over 4.5%, or when the top token differs. On the first 30 positions of `LICENSE`, which `make test-full` reads, a correct build reaches 5.2% and 3.8%.
 - **`prefill_check`:** reads a prompt in chunks and in steps of 16 rows, with the same experts at every layer, and fails if the logits, the GDN state, the cached keys and values or the attention index differ by more than rounding explains. `make test` reads 128 tokens in two chunks; `make test-full` reads this repository's license in chunks of 2,048 tokens, which includes sparse attention.
 - **`draft_check`:** checks what the draft proposes, which a reply never shows: a poor proposal only costs speed. `make test` runs 80 random verify steps and fails unless the head start, where the GPU itself finds the accepted rows and goes on from them, gives the same proposals, bit for bit, as adding the same rows from the CPU. It also fails unless the draft reports an error when a reply takes other rows than the GPU found, and unless a prompt of 2,200 rows gives the same proposal in two chunks, after a snapshot of it is restored, and 16 rows at a time. `make test-full` compares the proposals at 6 positions of `LICENSE` with the CPU reference, which holds the same 4-bit weights, and fails when a value is off by more than 3% of the largest. A correct build reaches 1.4%.
-- **`sample_check`:** chi-square + TV distance tests of the GPU sampler against the CPU reference, and speculation against plain decoding token for token, greedy and seeded, on three prompts.
-- **`cache_test`:** verifies 655/655 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus a clean fallback when a cache is cut short or its index is damaged. The weights in a cache are not checked when it is opened, so delete the file if you suspect it.
+- **`sample_check`:** chi-square + TV distance tests of the GPU sampler against the CPU reference, and speculation against plain decoding token for token, greedy and seeded, on three short prompts and on one whose reply changes from dense to sparse attention.
+- **`cache_test`:** verifies 656/656 mmap buffers and 993,280 logits are 100% bit-identical to `--no-cache`, plus a clean fallback when a cache is cut short or its index is damaged. The weights in a cache are not checked when it is opened, so delete the file if you suspect it.
 - **`tools/server_test.py`:** end-to-end checks of the server: exact `T=0` match, SSE streaming, sampling determinism, stop sequences, reasoning apart from the answer, multi-turn live prefix reuse (including `max_tokens` cutoffs and stop sequences), web pages refused unless allowed, clients that stop reading or leave, GPU errors, a lack of threads, and shutdown on SIGTERM.
 - **CI:** builds the engine, the kernels, every check and the DMG on each pull request with warnings as errors, and runs the tests of prompt lookup, malformed model files, the server's JSON, UTF-8, HTTP and reply code, the CPU sampler, dequantization, weight packing, the command line, cache files and the DMG's installer. On Linux it runs the model-free C++ tests with AddressSanitizer and UndefinedBehaviorSanitizer, and clang-tidy over the `.cpp` files in `src` and `tools`. The other checks need the model and a Metal 4 GPU, so run `make test` locally.
 

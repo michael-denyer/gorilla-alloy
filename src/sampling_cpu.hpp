@@ -7,7 +7,7 @@
 namespace q4e {
 
 struct SamplingParams {
-  float temperature = 0.0f; // 0 => greedy (bit-identical to argmax_rows_v4)
+  float temperature = 0.0f; // 0: greedy, the best token of each step
   uint32_t topK = 0;        // 0 => disabled
   float topP = 1.0f;        // in (0, 1]; 1.0 => disabled
   float minP = 0.0f;        // in [0, 1]; 0.0 => disabled

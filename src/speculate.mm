@@ -48,6 +48,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   if (prefixTokens >= prompt.size()) throw std::runtime_error("prefixTokens must be < prompt.size()");
   sampling.validate();
   const bool sampleMode = !sampling.isGreedy() && sampling.topK != 1;
+  const Logits logits = sampleMode ? Logits::All : Logits::None;
   if (sampleMode && !sampler_) sampler_ = std::make_unique<Sampler>(target_.gpu());
   SamplingRng rng(sampling.seed);
 
@@ -85,7 +86,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
       if (st.cancelled) return st;
       const uint32_t rows = uint32_t(std::min<size_t>(Engine::kMaxRows, prompt.size() - i));
       Encoder enc(target_);
-      target_.encode(enc, prompt.data() + i, rows);
+      target_.encode(enc, prompt.data() + i, rows, nullptr, logits);
       draft_.addContext(enc, target_.s.captures, rows);
       enc.finish();
       if (sampleMode && i + rows == prompt.size()) {
@@ -116,14 +117,6 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   lookup.append(next);
   st.firstEmission = st.generated;
 
-  double adaptiveBase = double(policy.cost.baseCostRatio);
-  auto observeStepCost = [&](uint32_t T, double verifyGpuSec, double draftSec) {
-    if (!policy.cost.adaptive || !policy.onlineCost) return;
-    bool accepted = false;
-    adaptiveBase = updateAdaptiveBase(adaptiveBase, policy.cost, T, verifyGpuSec, draftSec, &accepted);
-    if (!accepted) ++st.onlineCostRejected;
-  };
-
   // Each cycle verifies a tree of the draft's proposal in one step of the target and commits the
   // path the target agrees with. Greedy decoding and pure temperature/min-p sampling both write
   // target_.s.argmax inside the verify CB so the draft overlaps behind verify via proposeAhead;
@@ -135,18 +128,20 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     const auto c0 = Clock::now();
     const DraftModel::Lattice lat = draft_.propose(next);
     const auto c1 = Clock::now();
-    const double draftSec = seconds(c0, c1);
     const LookupMatch match = (policy.lookupRows > 0 && policy.rows > 0)
                                   ? lookup.proposals(std::min(policy.lookupRows, policy.rows))
                                   : LookupMatch{};
-    VerifyTree tree = buildVerify(lat, next, match, lookupAcceptance_, policy);
-    trimTree(tree, policy, adaptiveBase);
+    // All rows of a step use the same kind of attention. A tree with rows on both sides of the position where plain
+    // decoding changes from dense to sparse attention would round its first rows in another way than plain decoding.
+    const uint32_t position = target_.position();
+    const uint32_t deepest = position < kQsaThreshold ? kQsaThreshold - 1 - position : kMaxVerifyRows - 1;
+    const VerifyTree tree = buildVerify(lat, next, match, lookupAcceptance_, policy, deepest);
     const auto c2 = Clock::now();
     const uint32_t rows = uint32_t(tree.tokens.size());
     const uint32_t maxAccept = 1 + std::min(rows - 1, maxTokens - st.generated);
 
     Encoder verify(target_);
-    target_.encode(verify, tree.tokens.data(), rows, tree.parents.data());
+    target_.encode(verify, tree.tokens.data(), rows, tree.parents.data(), logits);
     if (batchSample) {
       uint32_t maxDepth = 0;
       const StepTree &stepTree = target_.step();
@@ -165,7 +160,6 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
                                       rows};
     if (!sampleMode || batchSample) draft_.proposeAhead(step, maxAccept);
     const double verifyGpu = verifying.wait();
-    observeStepCost(rows, verifyGpu, draftSec);
 
     TreeSampleResult sampled;
     if (!sampleMode || batchSample) {
@@ -185,7 +179,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     const auto &[path, following] = sampled;
     target_.accept(path);
     draft_.accept(step, path);
-    st.draftTime += draftSec;
+    st.draftTime += seconds(c0, c1);
     st.buildTime += seconds(c1, c2);
     st.verifyTime += seconds(c2, Clock::now());
     st.verifyGpuTime += verifyGpu;

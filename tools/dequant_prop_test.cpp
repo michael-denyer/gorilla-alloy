@@ -358,14 +358,12 @@ void testDenseM2dPack(std::mt19937_64 &rng) {
                 for (uint32_t p = 0; p < 4; ++p) {
                   const uint32_t e0 = (p >= 2 ? 16u : 0u) + 4u * c + 2u * (p & 1u);
                   const uint32_t e1 = e0 + 1u;
-                  const uint32_t l0 = (in0[c] >> (4u * p)) & 0xFu;
-                  const uint32_t l1 = (in0[c] >> (16u + 4u * p)) & 0xFu;
-                  ql[e0] |= uint8_t(l0 << nib);
-                  ql[e1] |= uint8_t(l1 << nib);
-                  const uint32_t h0 = (in1[c] >> (4u * p)) & 3u;
-                  const uint32_t h1 = (in1[c] >> (4u * p + 2u)) & 3u;
-                  qh[e0] |= uint8_t(h0 << hshift);
-                  qh[e1] |= uint8_t(h1 << hshift);
+                  const uint32_t q0 = ((in0[c] >> (4u * p)) & 15u) << 2 | ((in1[c] >> (4u * p)) & 3u);
+                  const uint32_t q1 = ((in0[c] >> (16u + 4u * p)) & 15u) << 2 | ((in1[c] >> (4u * p + 2u)) & 3u);
+                  ql[e0] |= uint8_t((q0 & 15u) << nib);
+                  ql[e1] |= uint8_t((q1 & 15u) << nib);
+                  qh[e0] |= uint8_t((q0 >> 4) << hshift);
+                  qh[e1] |= uint8_t((q1 >> 4) << hshift);
                 }
               }
             }

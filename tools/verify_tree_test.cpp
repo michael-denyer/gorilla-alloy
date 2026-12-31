@@ -59,6 +59,15 @@ int main() {
     if (i % 3 == 1)
       for (uint32_t p = 0; p < Lattice::kProposals; ++p) found.tokens[p] = l.ids[p][rng() % 4];
     checkShape(buildVerify(l, 5, found, acceptance, policy), 5, policy.rows);
+    // With a depth limit, the same tree without the rows below it, or with others in their place.
+    policy.rows = i % 5 ? policy.rows : 0;
+    for (uint32_t deepest = 0; deepest < 9; ++deepest) {
+      const VerifyTree t = buildVerify(l, 5, found, acceptance, policy, deepest);
+      std::vector<uint32_t> depth(t.tokens.size());
+      for (size_t r = 1; r < depth.size(); ++r) depth[r] = depth[t.parents[r]] + 1;
+      check(*std::max_element(depth.begin(), depth.end()) <= deepest, "no row is below the depth limit");
+      check(deepest == 0 || depth.size() > 1, "a limit above 0 leaves rows");
+    }
   }
 
   // A draft that is certain gives one chain of its best tokens, whether or not the policy builds a tree.
@@ -83,21 +92,23 @@ int main() {
     check(std::find(both.tokens.begin(), both.tokens.end(), 9000u + d) != both.tokens.end(),
           "the lookup chain reaches past the draft");
 
-  // Only an adaptive policy cuts rows, and what is left is the start of the tree.
-  VerifyTree cut = both;
-  trimTree(cut, wide, 1e-3);
-  check(cut.tokens == both.tokens, "a fixed policy keeps every row");
-  wide.cost.adaptive = true;
-  wide.cost.rowCostRatio = 100.f;
-  trimTree(cut, wide, 1e-3);
-  check(cut.tokens.size() < both.tokens.size() && std::equal(cut.tokens.begin(), cut.tokens.end(), both.tokens.begin()),
-        "costly rows are cut from the end");
-  checkShape(cut, 5, wide.rows);
-
-  wide.rows = 0;
-  VerifyTree chain = buildVerify(sure, 5, {}, acceptance, wide);
-  trimTree(chain, wide, 1e-3);
-  check(chain.tokens.size() == 8, "the selector's chain is never cut");
+  // A tree with a threshold is the start of the same tree without it: the rows that reach the threshold.
+  for (int i = 0; i < 200; ++i) {
+    const Lattice l = randomLattice(rng, 1.f + float(i % 4));
+    TreePolicy every, some;
+    every.rows = some.rows = kMaxVerifyRows - 1;
+    every.leastEstimate = 0;
+    some.leastEstimate = 0.05 * (i % 8);
+    const VerifyTree all = buildVerify(l, 5, match, acceptance, every),
+                     cut = buildVerify(l, 5, match, acceptance, some);
+    const size_t keep = std::count_if(all.estimates.begin(), all.estimates.end(),
+                                      [&](double estimate) { return estimate >= some.leastEstimate; });
+    check(all.tokens.size() == kMaxVerifyRows, "a tree without a threshold uses every row");
+    check(cut.tokens.size() == keep && std::equal(cut.tokens.begin(), cut.tokens.end(), all.tokens.begin()) &&
+              std::equal(cut.parents.begin(), cut.parents.end(), all.parents.begin()),
+          "a threshold drops the rows below it and no others");
+    checkShape(cut, 5, some.rows);
+  }
 
   wide.rows = kMaxVerifyRows;
   bool refused = false;

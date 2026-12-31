@@ -89,6 +89,7 @@ void checkMoeM2d(const char *label, const Weight &wt, const MoeNativePlanes &a, 
 CompareStats compareAllRepackedBuffers(const Engine &ref, const Engine &cached) {
   CompareStats st{};
   checkDenseM2d("output.weight", ref.output, cached.output, st);
+  checkBytes("output.weight:errors", ref.outputErrors.host, cached.outputErrors.host, ref.output.N * 4, st);
   checkDenseM2d("output_hc_down", ref.finalHyper.down, cached.finalHyper.down, st);
   checkDenseM2d("output_hc_up", ref.finalHyper.up, cached.finalHyper.up, st);
 

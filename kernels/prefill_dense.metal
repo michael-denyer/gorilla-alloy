@@ -510,8 +510,8 @@ template <> struct SgFmt<GGML_Q6_K> {
     const uint w0 = *(device const uint *)g0;
     const uint w1 = *(device const ushort *)g1;
     const uint sp = (w1 & 0x3333u) | ((w1 & 0xCCCCu) << 14);
-    const uint4 q6 = ((uint4(w0) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu) |
-                     (((uint4(sp) >> uint4(0u, 4u, 8u, 12u)) & 0x00030003u) << 4);
+    const uint4 q6 = (((uint4(w0) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu) << 2) |
+                     ((uint4(sp) >> uint4(0u, 4u, 8u, 12u)) & 0x00030003u);
     const float2 c0f = float2(as_type<half2>(q6.x | 0x64006400u) - half2(1056.0h));
     const float2 c1f = float2(as_type<half2>(q6.y | 0x64006400u) - half2(1056.0h));
     const float2 c2f = float2(as_type<half2>(q6.z | 0x64006400u) - half2(1056.0h));
