@@ -5,6 +5,7 @@
 // splash's runtime/metal/kernels/shared/block_indexer.metal (Apache-2.0).
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
+#include "kv_layout.h"
 #include "../src/kernel_args.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -756,7 +757,6 @@ kernel void attn_decode_qsa_m2d_b16(device const float *qIn [[buffer(0)]], devic
   constexpr ushort kStepBlocks = 16;
   constexpr ushort kN = kStepBlocks * kQsaBlock; // 64 tokens
   constexpr ushort kD = 256;
-  constexpr uint kRowChunks = kD / 16; // 16 uint4s per token row
 
   threadgroup bfloat qStage[kM * kD];       // 4096 B
   threadgroup int8_t kvStage[kN * kD];      // 16384 B (keys, then values)
@@ -813,8 +813,49 @@ kernel void attn_decode_qsa_m2d_b16(device const float *qIn [[buffer(0)]], devic
   for (ushort idx = 0; idx < running.get_capacity(); ++idx)
     if (runningFull || running.is_valid_element(idx)) running[idx] = 0.f;
 
-  device const uint4 *k4 = reinterpret_cast<device const uint4 *>(kCodes);
-  device const uint4 *v4 = reinterpret_cast<device const uint4 *>(vCodes);
+  const auto loadBlkToStage = [&](device const char *src, uint bBase) __attribute__((always_inline)) {
+    const uint nBlk = min(uint(kStepBlocks), bEnd - bBase);
+    for (uint c = tid; c < uint(kStepBlocks) * 64u; c += 256u) {
+      const uint bi = c >> 6;
+      const uint run = (c >> 3) & 7u;
+      const uint y = c & 7u;
+      const uint tok0 = bi * 4u;
+      if (bi >= nBlk) {
+#pragma unroll
+        for (uint k = 0u; k < 4u; ++k) {
+          const uint d = run * 32u + 8u * k + y;
+          kvStage[(tok0 + 0u) * kD + d] = 0;
+          kvStage[(tok0 + 1u) * kD + d] = 0;
+          kvStage[(tok0 + 2u) * kD + d] = 0;
+          kvStage[(tok0 + 3u) * kD + d] = 0;
+        }
+        continue;
+      }
+      const uint blkPos = rowList[bBase + bi] * kQsaBlock;
+      if (blkPos + 3u < step.position) {
+        const uint4 words = reinterpret_cast<device const uint4 *>(kv_blk_ptr(src, blkPos >> 2, kh))[run * 8u + y];
+#pragma unroll
+        for (uint k = 0u; k < 4u; ++k) {
+          const vec<int8_t, 4> tv = as_type<vec<int8_t, 4>>(words[k]);
+          const uint d = run * 32u + 8u * k + y;
+          kvStage[(tok0 + 0u) * kD + d] = tv[0];
+          kvStage[(tok0 + 1u) * kD + d] = tv[1];
+          kvStage[(tok0 + 2u) * kD + d] = tv[2];
+          kvStage[(tok0 + 3u) * kD + d] = tv[3];
+        }
+      } else {
+#pragma unroll
+        for (uint k = 0u; k < 4u; ++k) {
+          const uint d = run * 32u + 8u * k + y;
+#pragma unroll
+          for (uint t = 0u; t < 4u; ++t) {
+            kvStage[(tok0 + t) * kD + d] =
+                validTok[tok0 + t] ? src[kv_blk_byte(slots[tok0 + t], kh, d)] : int8_t(0);
+          }
+        }
+      }
+    }
+  };
 
   for (uint bBase = bStart; bBase < bEnd; bBase += kStepBlocks) {
     const uint nBlk = min(uint(kStepBlocks), bEnd - bBase);
@@ -846,23 +887,8 @@ kernel void attn_decode_qsa_m2d_b16(device const float *qIn [[buffer(0)]], devic
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool allValid = allValidTg != 0;
 
-    // Gather keys into kvStage (4 uint4 = 64 bytes per thread).
-    if (allValid) {
-#pragma unroll
-      for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
-        const uint tok = c >> 4;
-        const uint col = c & 15u;
-        reinterpret_cast<threadgroup uint4 *>(kvStage)[c] = k4[(ulong(slots[tok]) * 2 + kh) * kRowChunks + col];
-      }
-    } else {
-#pragma unroll
-      for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
-        const uint tok = c >> 4;
-        const uint col = c & 15u;
-        reinterpret_cast<threadgroup uint4 *>(kvStage)[c] =
-            validTok[tok] ? k4[(ulong(slots[tok]) * 2 + kh) * kRowChunks + col] : uint4(0);
-      }
-    }
+    // Gather keys into kvStage using block-major coalesced uint4 loads.
+    loadBlkToStage(kCodes, bBase);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // QK^T: [8][256] bf16 x [64][256] int8 -> [8][64] fp32.
@@ -872,22 +898,7 @@ kernel void attn_decode_qsa_m2d_b16(device const float *qIn [[buffer(0)]], devic
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Overlap: gather values into kvStage while computing online softmax over scores.
-    if (allValid) {
-#pragma unroll
-      for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
-        const uint tok = c >> 4;
-        const uint col = c & 15u;
-        reinterpret_cast<threadgroup uint4 *>(kvStage)[c] = v4[(ulong(slots[tok]) * 2 + kh) * kRowChunks + col];
-      }
-    } else {
-#pragma unroll
-      for (uint c = tid; c < uint(kN) * kRowChunks; c += 256) {
-        const uint tok = c >> 4;
-        const uint col = c & 15u;
-        reinterpret_cast<threadgroup uint4 *>(kvStage)[c] =
-            validTok[tok] ? v4[(ulong(slots[tok]) * 2 + kh) * kRowChunks + col] : uint4(0);
-      }
-    }
+    loadBlkToStage(vCodes, bBase);
 
     // Online softmax: 1 simdgroup (32 lanes) per query head, 2 tokens per lane.
     const uint sg = tid >> 5;

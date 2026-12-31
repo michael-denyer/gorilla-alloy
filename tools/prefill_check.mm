@@ -49,12 +49,22 @@ std::vector<float> bf16Floats(const uint8_t *bytes, size_t n) {
   return out;
 }
 
-// [nTok][2][256] int8 codes, each group of 256 with its scale.
+// Block-major transposed INT8 KV codes [blk][2][run=8][y=8][k=4][tok=4], scales [nTok][2].
 std::vector<float> cached(BufView codes, BufView scales, uint32_t nTok) {
   const auto *c = reinterpret_cast<const int8_t *>(codes.host);
   const auto *s = reinterpret_cast<const float *>(scales.host);
   std::vector<float> out(size_t(nTok) * 512);
-  for (size_t i = 0; i < out.size(); ++i) out[i] = c[i] * s[i / 256];
+  for (uint32_t t = 0; t < nTok; ++t) {
+    const uint32_t blk = t >> 2, tin = t & 3u;
+    for (uint32_t kh = 0; kh < 2u; ++kh) {
+      const float sc = s[size_t(t) * 2u + kh];
+      const int8_t *bp = c + (size_t(blk) * 2u + kh) * 1024u;
+      for (uint32_t d = 0; d < 256u; ++d) {
+        const uint32_t run = d >> 5, k = (d >> 3) & 3u, y = d & 7u;
+        out[(size_t(t) * 2u + kh) * 256u + d] = bp[((run * 8u + y) * 4u + k) * 4u + tin] * sc;
+      }
+    }
+  }
   return out;
 }
 

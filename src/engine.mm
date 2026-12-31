@@ -387,8 +387,9 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   for (uint32_t L = 0; L < kLayers; ++L) {
     LayerState &st = state[L];
     if ((L + 1) % 4 == 0) {
-      st.kCodes = gpu_->alloc(uint64_t(maxContext_) * 2 * 256, "k-codes");
-      st.vCodes = gpu_->alloc(uint64_t(maxContext_) * 2 * 256, "v-codes");
+      const uint64_t kvCap = (uint64_t(maxContext_) + 3ull) & ~3ull;
+      st.kCodes = gpu_->alloc(kvCap * 2 * 256, "k-codes");
+      st.vCodes = gpu_->alloc(kvCap * 2 * 256, "v-codes");
       st.kScales = f(uint64_t(maxContext_) * 2, "k-scales");
       st.vScales = f(uint64_t(maxContext_) * 2, "v-scales");
       st.qsaIndex = gpu_->alloc(uint64_t(maxQsaBlocks_) * kQsaDim * 2, "qsa-index");

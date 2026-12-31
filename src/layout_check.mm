@@ -263,8 +263,19 @@ void probePrefillAttention(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<Ke
   for (float &s : ks) s = float(rng.in(20, 50)) / 1000.0f;
   for (float &s : vs) s = float(rng.in(5, 10)) / 1000.0f;
   BufView kCodes = probeBuffer(gpu, kc.size()), vCodes = probeBuffer(gpu, vc.size());
-  std::memcpy(kCodes.host, kc.data(), kc.size());
-  std::memcpy(vCodes.host, vc.data(), vc.size());
+  auto packKv = [&](BufView dst, const std::vector<int8_t> &src) {
+    auto *d = reinterpret_cast<int8_t *>(dst.host);
+    std::memset(d, 0, src.size());
+    for (uint32_t t = 0; t < T; ++t)
+      for (uint32_t kh = 0; kh < KVH; ++kh)
+        for (uint32_t dim = 0; dim < D; ++dim) {
+          const uint32_t blk = t >> 2, tin = t & 3u;
+          const uint32_t run = dim >> 5, k = (dim >> 3) & 3u, y = dim & 7u;
+          d[(size_t(blk) * KVH + kh) * 1024u + ((run * 8u + y) * 4u + k) * 4u + tin] = src[(t * KVH + kh) * D + dim];
+        }
+  };
+  packKv(kCodes, kc);
+  packKv(vCodes, vc);
 
   KernelProbe p{"prefill_attn_causal", probeBuffer(gpu, R * QH * D * 2), true, std::vector<float>(R * QH * D), 0.03};
   for (uint32_t r = 0; r < R; ++r) {

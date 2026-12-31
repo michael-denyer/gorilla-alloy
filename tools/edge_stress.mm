@@ -544,11 +544,24 @@ static int testSparseAttn(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrar
       }
     }
 
+    auto packKv = [&](const std::vector<int8_t> &src) {
+      std::vector<int8_t> dst(src.size(), 0);
+      for (uint32_t t = 0; t < T; ++t)
+        for (uint32_t kh = 0; kh < KVH; ++kh)
+          for (uint32_t dim = 0; dim < D; ++dim) {
+            const uint32_t blk = t >> 2, tin = t & 3u;
+            const uint32_t run = dim >> 5, k = (dim >> 3) & 3u, y = dim & 7u;
+            dst[(size_t(blk) * KVH + kh) * 1024u + ((run * 8u + y) * 4u + k) * 4u + tin] = src[(t * KVH + kh) * D + dim];
+          }
+      return dst;
+    };
+    const auto kcBlk = packKv(kc);
+    const auto vcBlk = packKv(vc);
     id<MTLBuffer> bQPad = mkBuf(dev, qPad.size() * 2, qPad.data());
     id<MTLBuffer> bQRaw = mkBuf(dev, qRaw.size() * 2, qRaw.data());
-    id<MTLBuffer> bKC = mkBuf(dev, kc.size(), kc.data());
+    id<MTLBuffer> bKC = mkBuf(dev, kcBlk.size(), kcBlk.data());
     id<MTLBuffer> bKS = mkBuf(dev, ks.size() * 4, ks.data());
-    id<MTLBuffer> bVC = mkBuf(dev, vc.size(), vc.data());
+    id<MTLBuffer> bVC = mkBuf(dev, vcBlk.size(), vcBlk.data());
     id<MTLBuffer> bVS = mkBuf(dev, vs.size() * 4, vs.data());
     id<MTLBuffer> bLists = mkBuf(dev, lists.size() * 4, lists.data());
     id<MTLBuffer> bCounts = mkBuf(dev, counts.size() * 4, counts.data());
