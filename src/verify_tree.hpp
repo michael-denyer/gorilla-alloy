@@ -52,7 +52,8 @@ struct VerifyTree {
 };
 
 // A cycle's verify rows after `anchor`: the best-first tree of the lattice's candidates and of the lookup match, whose
-// chance `acceptance` estimates, or the selector's chain. No row is more than `deepest` tokens after the anchor. `sampled` applies leastWideGain.
+// chance `acceptance` estimates, or the selector's chain. No row is more than `deepest` tokens after the anchor.
+// `sampled` applies leastWideGain.
 VerifyTree buildVerify(const Lattice &lattice, uint32_t anchor, const LookupMatch &match,
                        const LookupAcceptance &acceptance, const TreePolicy &policy,
                        uint32_t deepest = kMaxVerifyRows - 1, bool sampled = false);
