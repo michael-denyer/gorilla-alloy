@@ -191,6 +191,31 @@ bool Prefill::enabled(const Engine &eng) {
   return eng.layers[0].routerBf16.buffer != nil;
 }
 
+namespace {
+
+// Lays views out in one buffer that stages use in turn: each stage starts at the front again.
+class StageArena {
+public:
+  void nextStage() { at_ = 0; }
+  uint64_t at() const { return at_; }
+  void skipTo(uint64_t offset) { at_ = std::max(at_, offset); }
+  void add(BufView &view, uint64_t bytes) {
+    views_.push_back({&view, at_});
+    at_ += (bytes + 255ull) & ~255ull;
+    size_ = std::max(size_, at_);
+  }
+  void allocate(Gpu &gpu, const char *label) const {
+    const BufView all = gpu.allocScratch(size_, label);
+    for (const auto &[view, offset] : views_) *view = {all.buffer, all.offset + offset, all.host + offset};
+  }
+
+private:
+  std::vector<std::pair<BufView *, uint64_t>> views_;
+  uint64_t at_ = 0, size_ = 0;
+};
+
+} // namespace
+
 Prefill::Prefill(Engine &eng) : eng_(eng) {
   Gpu &g = eng_.gpu();
   checkPrefillKernels(g);
@@ -198,10 +223,6 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   const uint64_t B = kMaxBlocks;
   auto bf = [&](uint64_t n, const char *label) { return g.allocScratch(n * 2ull, label); };
   auto f32 = [&](uint64_t n, const char *label) { return g.allocScratch(n * 4ull, label); };
-  auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
-  auto slice = [](BufView base, uint64_t off) {
-    return BufView{base.buffer, base.offset + off, base.host ? base.host + off : nullptr};
-  };
 
   // Persistent across stages inside a chunk.
   streams_ = bf(R * 8192, "pf-streams");
@@ -215,15 +236,12 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   std::memset(hcDone_.host, 0, 256ull);
 
   // Staged INT8 activation buffer (sized for R rows x K=4096 max; ~9.5 MiB, bfloat4 terms, no units!).
-  const uint64_t kI8MaxK = 4096ull;
-  const uint64_t offI8Codes = 0ull;
-  const uint64_t offI8Scales = align256(R * kI8MaxK);
-  const uint64_t offI8Terms = offI8Scales + align256(R * (kI8MaxK / 32ull) * 4ull);
-  const uint64_t i8Bytes = offI8Terms + align256(R * (kI8MaxK / 32ull) * 2ull);
-  i8Act_ = g.allocScratch(i8Bytes, "pf-i8-act");
-  i8Codes_ = slice(i8Act_, offI8Codes);
-  i8Scales_ = slice(i8Act_, offI8Scales);
-  i8Terms_ = slice(i8Act_, offI8Terms);
+  constexpr uint64_t kI8MaxK = 4096;
+  StageArena i8;
+  i8.add(i8Codes_, R * kI8MaxK);
+  i8.add(i8Scales_, R * (kI8MaxK / 32) * 4);
+  i8.add(i8Terms_, R * (kI8MaxK / 32) * 2);
+  i8.allocate(g, "pf-i8-act");
 
   const bool hasQsaAlloc = eng_.maxContext() > kQsaThreshold && eng_.maxQsaBlocks() > 0 && eng_.layers[3].qsaKProj.buffer;
   if (hasQsaAlloc) {
@@ -235,122 +253,70 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   // Not in the arena: the CPU fills it while the GPU may run layer 0.
   pleEntries_ = g.allocScratch(R * kPleBlocks * kPleBlockBytes, "pf-ple-entries");
 
-  // Compute max size across 5 mutually-exclusive stage groups: hc, ple, gdn, attn+qsa, moe.
-  uint64_t hcOff = 0;
-  const uint64_t offNBf = hcOff; hcOff += align256(R * 8192 * 2ull);
-  const uint64_t offNCodes = 0; // aliases offNBf (nCodes 16 MiB + nScales 2 MiB <= nBf 32 MiB!)
-  const uint64_t offNScales = align256(R * 8192ull);
-  const uint64_t offLowBf = hcOff; hcOff += align256(R * 256 * 2ull);
-  const uint64_t offHcPart = hcOff; hcOff += align256(4ull * 1024 * 256 * 4ull);
+  // The hyper-connection, n-gram table, GDN, attention and expert stages never run at the same time.
+  StageArena arena;
+  arena.add(nCodes_, R * 8192);
+  arena.add(nScales_, R * (8192 / 32) * 4);
+  const uint64_t codesEnd = arena.at();
 
-  uint64_t pleOff = 0;
-  const uint64_t offPleRows = pleOff; pleOff += align256(R * 2048 * 2ull);
-  const uint64_t offPleK = pleOff; pleOff += align256(R * 8192 * 2ull);
-  const uint64_t offPleV = pleOff; pleOff += align256(R * 2048 * 2ull);
-  const uint64_t offPleCin = pleOff; pleOff += align256(R * 8192 * 4ull);
-  const uint64_t offPleGated = pleOff; pleOff += align256(R * 8192 * 4ull);
+  arena.nextStage();
+  arena.add(nBf_, R * 8192 * 2ull); // over the codes, which take less: a pass uses one or the other
+  arena.add(lowBf_, R * 256 * 2ull);
+  arena.add(hcPart_, 4ull * 1024 * 256 * 4ull);
 
-  uint64_t gdnOff = 0;
-  const uint64_t offP = gdnOff; gdnOff += align256(R * 12288 * 2ull);
-  const uint64_t offBA = gdnOff; gdnOff += align256(R * 64 * 2ull);
-  const uint64_t offGdnKq = gdnOff; gdnOff += align256(B * 16ull * 2ull * kGdnBlock * 128ull * 2ull);
-  const uint64_t offVGdn = gdnOff; gdnOff += align256(R * 4096 * 2ull);
-  const uint64_t offOGdn = gdnOff; gdnOff += align256(R * 4096 * 2ull);
-  const uint64_t offHOutBf = gdnOff; gdnOff += align256(R * 4096 * 2ull);
-  const uint64_t offGdnSol = gdnOff; gdnOff += align256(B * 32ull * kPrefillGdnSolBytes);
+  arena.nextStage();
+  arena.add(pleRows_, R * 2048 * 2ull);
+  arena.add(pleK_, R * 8192 * 2ull);
+  arena.add(pleV_, R * 2048 * 2ull);
+  arena.add(pleCin_, R * 8192 * 4ull);
+  arena.add(pleGated_, R * 8192 * 4ull);
 
-  uint64_t attnOff = 0;
-  const uint64_t offQ = attnOff; attnOff += align256(R * 8192 * 2ull);
-  const uint64_t offK = attnOff; attnOff += align256(R * 512 * 2ull);
-  const uint64_t offV = attnOff; attnOff += align256(R * 512 * 2ull);
-  const uint64_t offQOut = attnOff; attnOff += align256(2ull * (R + 6ull) * 8ull * 256ull * 2ull);
-  const uint64_t offQCodes = attnOff; attnOff += align256(2ull * (R + 6ull) * 8ull * 256ull);
-  const uint64_t offQScales = attnOff; attnOff += align256(2ull * (R + 6ull) * 8ull * 4ull);
-  const uint64_t offGOutBf = attnOff; attnOff += align256(R * 4096 * 2ull);
-  uint64_t offQsaQ = 0, offQsaK = 0, offQsaQBf = 0, offQsaScores = 0;
-  uint64_t offQsaCodes = 0, offQsaScales = 0, offQsaLimits = 0;
-  uint64_t offQsaUnionLists = 0, offQsaUnionCounts = 0;
+  arena.nextStage();
+  arena.add(P_, R * 12288 * 2ull);
+  arena.add(BA_, R * 64 * 2ull);
+  arena.add(gdnKq_, B * 16ull * 2ull * kGdnBlock * 128ull * 2ull);
+  arena.add(vGdn_, R * 4096 * 2ull);
+  arena.add(oGdn_, R * 4096 * 2ull);
+  arena.add(hOutBf_, R * 4096 * 2ull);
+  arena.add(gdnSol_, B * 32ull * kPrefillGdnSolBytes);
+
+  arena.nextStage();
+  arena.add(Q_, R * 8192 * 2ull);
+  arena.add(K_, R * 512 * 2ull);
+  arena.add(V_, R * 512 * 2ull);
+  arena.add(qOut_, 2ull * (R + 6ull) * 8ull * 256ull * 2ull);
+  arena.add(qCodes_, 2ull * (R + 6ull) * 8ull * 256ull);
+  arena.add(qScales_, 2ull * (R + 6ull) * 8ull * 4ull);
+  arena.add(gOutBf_, R * 4096 * 2ull);
   if (hasQsaAlloc) {
-    offQsaQ = attnOff; attnOff += align256(R * 512 * 4ull);
-    offQsaK = attnOff; attnOff += align256(R * 128 * 4ull);
-    offQsaQBf = attnOff; attnOff += align256(R * 512 * 2ull);
-    offQsaScores = attnOff; attnOff += align256(R * uint64_t(qsaScoreStride_) * 2ull);
+    arena.add(qsaQ_, R * 512 * 4ull);
+    arena.add(qsaK_, R * 128 * 4ull);
+    arena.add(qsaQBf_, R * 512 * 2ull);
+    arena.add(qsaScores_, R * uint64_t(qsaScoreStride_) * 2ull);
     const uint64_t codeEntries = uint64_t(qsaScoreStride_) + R * kQsaHeads;
-    offQsaCodes = attnOff; attnOff += align256(codeEntries * kQsaDim);
-    offQsaScales = attnOff; attnOff += align256(codeEntries * 4ull);
-    offQsaLimits = attnOff; attnOff += align256(32ull * 8ull);
+    arena.add(qsaCodes_, codeEntries * kQsaDim);
+    arena.add(qsaScales_, codeEntries * 4ull);
+    arena.add(qsaLimits_, 32ull * 8ull);
     const uint64_t maxGrps = (R / 4ull) + 2ull;
-    offQsaUnionLists = attnOff; attnOff += align256(maxGrps * kPrefillSparseListStride * 4ull);
-    offQsaUnionCounts = attnOff; attnOff += align256(maxGrps * 4ull);
+    arena.add(qsaUnionLists_, maxGrps * kPrefillSparseListStride * 4ull);
+    arena.add(qsaUnionCounts_, maxGrps * 4ull);
   }
 
-  uint64_t moeOff = 0;
-  const uint64_t offRouterLogits = moeOff; moeOff += align256(R * 256 * 4ull);
-  const uint64_t offIds = moeOff; moeOff += align256(R * 8 * 4ull);
-  const uint64_t offExpSlots = moeOff; moeOff += align256(R * 8 * 4ull);
-  const uint64_t offExpSlotRows = moeOff; moeOff += align256(R * 8 * 4ull);
-  const uint64_t offExpActBf = moeOff; moeOff += align256(R * 8 * 512 * 2ull);
-  // Keep expOutBf/sharedOutBf/routeW/sharedGate strictly past nCodes+nScales (0..18 MiB) so
-  // prefill_moe_combine_hc_norm_q8_codes can read them while writing nCodes/nScales race-free.
-  moeOff = std::max(moeOff, offNScales + align256(R * (8192ull / 32ull) * 4ull));
-  const uint64_t offExpOutBf = moeOff; moeOff += align256(R * 8 * 2048 * 2ull);
-  const uint64_t offSharedActBf = moeOff; moeOff += align256(R * 512 * 2ull);
-  const uint64_t offSharedOutBf = moeOff; moeOff += align256(R * 2048 * 2ull);
-  const uint64_t offRouteW = moeOff; moeOff += align256(R * 8 * 4ull);
-  const uint64_t offSharedGate = moeOff; moeOff += align256(R * 4ull);
+  arena.nextStage();
+  arena.add(routerLogits_, R * 256 * 4ull);
+  arena.add(ids_, R * 8 * 4ull);
+  arena.add(expSlots_, R * 8 * 4ull);
+  arena.add(expSlotRows_, R * 8 * 4ull);
+  arena.add(expActBf_, R * 8 * 512 * 2ull);
+  // prefill_moe_combine_hc_norm_q8_codes reads what follows while it writes the codes.
+  arena.skipTo(codesEnd);
+  arena.add(expOutBf_, R * 8 * 2048 * 2ull);
+  arena.add(sharedActBf_, R * 512 * 2ull);
+  arena.add(sharedOutBf_, R * 2048 * 2ull);
+  arena.add(routeW_, R * 8 * 4ull);
+  arena.add(sharedGate_, R * 4ull);
 
-  const uint64_t maxStageBytes = std::max({hcOff, pleOff, gdnOff, attnOff, moeOff});
-  stageArena_ = g.allocScratch(maxStageBytes, "pf-stage-arena");
-
-  nBf_ = slice(stageArena_, offNBf);
-  nCodes_ = slice(stageArena_, offNCodes);
-  nScales_ = slice(stageArena_, offNScales);
-  lowBf_ = slice(stageArena_, offLowBf);
-  hcPart_ = slice(stageArena_, offHcPart);
-
-  pleRows_ = slice(stageArena_, offPleRows);
-  pleK_ = slice(stageArena_, offPleK);
-  pleV_ = slice(stageArena_, offPleV);
-  pleCin_ = slice(stageArena_, offPleCin);
-  pleGated_ = slice(stageArena_, offPleGated);
-
-  P_ = slice(stageArena_, offP);
-  BA_ = slice(stageArena_, offBA);
-  gdnKq_ = slice(stageArena_, offGdnKq);
-  vGdn_ = slice(stageArena_, offVGdn);
-  oGdn_ = slice(stageArena_, offOGdn);
-  hOutBf_ = slice(stageArena_, offHOutBf);
-  gdnSol_ = slice(stageArena_, offGdnSol);
-
-  Q_ = slice(stageArena_, offQ);
-  K_ = slice(stageArena_, offK);
-  V_ = slice(stageArena_, offV);
-  qOut_ = slice(stageArena_, offQOut);
-  qCodes_ = slice(stageArena_, offQCodes);
-  qScales_ = slice(stageArena_, offQScales);
-  gOutBf_ = slice(stageArena_, offGOutBf);
-  if (hasQsaAlloc) {
-    qsaQ_ = slice(stageArena_, offQsaQ);
-    qsaK_ = slice(stageArena_, offQsaK);
-    qsaQBf_ = slice(stageArena_, offQsaQBf);
-    qsaScores_ = slice(stageArena_, offQsaScores);
-    qsaCodes_ = slice(stageArena_, offQsaCodes);
-    qsaScales_ = slice(stageArena_, offQsaScales);
-    qsaLimits_ = slice(stageArena_, offQsaLimits);
-    qsaUnionLists_ = slice(stageArena_, offQsaUnionLists);
-    qsaUnionCounts_ = slice(stageArena_, offQsaUnionCounts);
-  }
-
-  routerLogits_ = slice(stageArena_, offRouterLogits);
-  ids_ = slice(stageArena_, offIds);
-  routeW_ = slice(stageArena_, offRouteW);
-  sharedGate_ = slice(stageArena_, offSharedGate);
-  expSlots_ = slice(stageArena_, offExpSlots);
-  expSlotRows_ = slice(stageArena_, offExpSlotRows);
-  expActBf_ = slice(stageArena_, offExpActBf);
-  expOutBf_ = slice(stageArena_, offExpOutBf);
-  sharedActBf_ = slice(stageArena_, offSharedActBf);
-  sharedOutBf_ = slice(stageArena_, offSharedOutBf);
+  arena.allocate(g, "pf-stage-arena");
 }
 
 void Prefill::ensureTokens(uint32_t count) {
