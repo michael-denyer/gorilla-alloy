@@ -288,20 +288,12 @@ kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device co
   matmul2d<desc, execution_simdgroup> op;
 
   const ushort2 xy = lane_quad(ushort(lane));
-  const ushort chunk = xy.x >> 2;
   const uint col0 = tg.x * m2d::kCols;
   const uint groups = a.K >> 5;
   const uint begin = tg.y * groups / a.splits;
   const uint end = (tg.y + 1) * groups / a.splits;
-  const uint ptile = col0 >> 6;
-  const uint prow = (col0 & 63) + xy.y;
-
-  using FI = FmtInfo<TYPE>;
-  const uint units = groups / FI::MG;
   const ushort jg = ushort((begin + sg) & 7u);
-  device const uchar *c0 = W + (ulong(ptile) * groups * 64 + prow) * FI::P0 + chunk * FI::C0;
-  device const uchar *c1 = W + a.p1Off + (ulong(ptile) * groups * 64 + prow) * FI::P1 + chunk * FI::C1;
-  device const uchar *cm = W + a.metaOff + (ulong(ptile) * units * 64 + prow) * FI::MB;
+  const LaneWeights<TYPE> weights(W, W + a.p1Off, W + a.metaOff, col0, groups, xy);
 
   auto r0 = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto r1 = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
@@ -313,19 +305,7 @@ kernel void dense_m2d_hc_down_low(device const uchar *W [[buffer(0)]], device co
   for (ushort e = 0; e < acc.get_capacity(); ++e) acc[e] = 0.0f;
 
   for (uint g = begin + sg; g < end; g += m2d::kSimds) {
-    device const uchar *g0 = c0 + ulong(g) * (64u * FI::P0);
-    device const uchar *g1 = c1 + ulong(g) * (64u * FI::P1);
-    device const uchar *gm = cm + ulong(g / FI::MG) * (64u * FI::MB);
-#pragma unroll
-    for (ushort j = 0; j < 4; ++j) {
-      half4 lo, hi;
-      decode_chunk<TYPE>(g0, g1, gm, jg, j, nullptr, lo, hi);
-#pragma unroll
-      for (ushort i = 0; i < 4; ++i) {
-        r0[4 * j + i] = lo[i];
-        r1[4 * j + i] = hi[i];
-      }
-    }
+    weights.load(g, jg, r0, r1);
     auto a0 = tensor(xBfMut + g * 32, extents<int, 16, kM>(), stContig);
     auto a1 = tensor(xBfMut + g * 32 + 16, extents<int, 16, kM>(), stContig);
     op.run(a0, r0, acc);

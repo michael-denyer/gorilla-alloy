@@ -222,18 +222,9 @@ kernel void prefill_hc_down_ksplit(device const uchar *p0 [[buffer(0)]], device 
   const uint mBase = tg.y * 16u;
   if (mBase >= a.rows) return;
   const uint col0 = tg.x * 32u;
-  const ushort2 xy = ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
-                             ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
-  const ushort chunk = xy.x >> 2;
+  const ushort2 xy = lane_quad(ushort(lane));
   const uint groups = a.K >> 5;
-  const uint ptile = col0 >> 6;
-  const uint prow = (col0 & 63u) + xy.y;
-
-  using FI = FmtInfo<TYPE>;
-  const uint units = groups / FI::MG;
-  device const uchar *c0 = p0 + (ulong(ptile) * groups * 64u + prow) * FI::P0 + chunk * FI::C0;
-  device const uchar *c1 = p1 + (ulong(ptile) * groups * 64u + prow) * FI::P1 + chunk * FI::C1;
-  device const uchar *cm = meta + (ulong(ptile) * units * 64u + prow) * FI::MB;
+  const LaneWeights<TYPE> weights(p0, p1, meta, col0, groups, xy);
 
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
@@ -249,16 +240,7 @@ kernel void prefill_hc_down_ksplit(device const uchar *p0 [[buffer(0)]], device 
 
   const ushort jg = ushort(sg & 7u);
   for (uint g = sg; g < groups; g += 8u) {
-    device const uchar *g0 = c0 + ulong(g) * (64u * FI::P0);
-    device const uchar *g1 = c1 + ulong(g) * (64u * FI::P1);
-    device const uchar *gm = cm + ulong(g / FI::MG) * (64u * FI::MB);
-#pragma unroll
-    for (ushort j = 0; j < 4u; ++j) {
-      half4 lo, hi;
-      decode_chunk<TYPE>(g0, g1, gm, jg, j, nullptr, lo, hi);
-#pragma unroll
-      for (ushort i = 0; i < 4u; ++i) r0[4u * j + i] = lo[i], r1[4u * j + i] = hi[i];
-    }
+    weights.load(g, jg, r0, r1);
     auto a0 = tensor(x0 + g * 32u, extents<int, 16, 16>(), stContig);
     auto a1 = tensor(x0 + g * 32u + 16u, extents<int, 16, 16>(), stContig);
     op.run(a0, r0, acc);
@@ -297,18 +279,9 @@ kernel void prefill_hc_down_ksplit_m2(device const uchar *p0 [[buffer(0)]], devi
   const uint mBase = tg.y * 32u;
   if (mBase >= a.rows) return;
   const uint col0 = tg.x * 32u;
-  const ushort2 xy = ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
-                             ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
-  const ushort chunk = xy.x >> 2;
+  const ushort2 xy = lane_quad(ushort(lane));
   const uint groups = a.K >> 5;
-  const uint ptile = col0 >> 6;
-  const uint prow = (col0 & 63u) + xy.y;
-
-  using FI = FmtInfo<TYPE>;
-  const uint units = groups / FI::MG;
-  device const uchar *c0 = p0 + (ulong(ptile) * groups * 64u + prow) * FI::P0 + chunk * FI::C0;
-  device const uchar *c1 = p1 + (ulong(ptile) * groups * 64u + prow) * FI::P1 + chunk * FI::C1;
-  device const uchar *cm = meta + (ulong(ptile) * units * 64u + prow) * FI::MB;
+  const LaneWeights<TYPE> weights(p0, p1, meta, col0, groups, xy);
 
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
@@ -327,16 +300,7 @@ kernel void prefill_hc_down_ksplit_m2(device const uchar *p0 [[buffer(0)]], devi
 
   const ushort jg = ushort(sg & 7u);
   for (uint g = sg; g < groups; g += 8u) {
-    device const uchar *g0 = c0 + ulong(g) * (64u * FI::P0);
-    device const uchar *g1 = c1 + ulong(g) * (64u * FI::P1);
-    device const uchar *gm = cm + ulong(g / FI::MG) * (64u * FI::MB);
-#pragma unroll
-    for (ushort j = 0; j < 4u; ++j) {
-      half4 lo, hi;
-      decode_chunk<TYPE>(g0, g1, gm, jg, j, nullptr, lo, hi);
-#pragma unroll
-      for (ushort i = 0; i < 4u; ++i) r0[4u * j + i] = lo[i], r1[4u * j + i] = hi[i];
-    }
+    weights.load(g, jg, r0, r1);
     auto a0 = tensor(x0 + g * 32u, extents<int, 16, 16>(), stContig);
     auto a1 = tensor(x0 + g * 32u + 16u, extents<int, 16, 16>(), stContig);
     op.run(a0, r0, acc0);
@@ -390,21 +354,12 @@ kernel void prefill_hc_down_n256_ks(device const uchar *p0 [[buffer(0)]], device
   const uint mBase = tg.y * 16u;
   if (mBase >= a.rows) return;
   const uint col0 = sg * 32u;
-  const ushort2 xy = ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
-                             ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
-  const ushort chunk = xy.x >> 2;
+  const ushort2 xy = lane_quad(ushort(lane));
   const uint groups = a.K >> 5;
   const uint gPer = groups / a.kSplit;
   const uint gStart = tg.x * gPer;
   const uint gEnd = (tg.x + 1u == a.kSplit) ? groups : (gStart + gPer);
-  const uint ptile = col0 >> 6;
-  const uint prow = (col0 & 63u) + xy.y;
-
-  using FI = FmtInfo<TYPE>;
-  const uint units = groups / FI::MG;
-  device const uchar *c0 = p0 + (ulong(ptile) * groups * 64u + prow) * FI::P0 + chunk * FI::C0;
-  device const uchar *c1 = p1 + (ulong(ptile) * groups * 64u + prow) * FI::P1 + chunk * FI::C1;
-  device const uchar *cm = meta + (ulong(ptile) * units * 64u + prow) * FI::MB;
+  const LaneWeights<TYPE> weights(p0, p1, meta, col0, groups, xy);
 
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
@@ -419,17 +374,7 @@ kernel void prefill_hc_down_n256_ks(device const uchar *p0 [[buffer(0)]], device
   for (ushort e = 0; e < 16; ++e) acc[e] = 0.0f;
 
   for (uint g = gStart; g < gEnd; ++g) {
-    device const uchar *g0 = c0 + ulong(g) * (64u * FI::P0);
-    device const uchar *g1 = c1 + ulong(g) * (64u * FI::P1);
-    device const uchar *gm = cm + ulong(g / FI::MG) * (64u * FI::MB);
-    const ushort jg = ushort(g & 7u);
-#pragma unroll
-    for (ushort j = 0; j < 4u; ++j) {
-      half4 lo, hi;
-      decode_chunk<TYPE>(g0, g1, gm, jg, j, nullptr, lo, hi);
-#pragma unroll
-      for (ushort i = 0; i < 4u; ++i) r0[4u * j + i] = lo[i], r1[4u * j + i] = hi[i];
-    }
+    weights.load(g, ushort(g & 7u), r0, r1);
     auto a0 = tensor(x0 + g * 32u, extents<int, 16, 16>(), stX);
     auto a1 = tensor(x0 + g * 32u + 16u, extents<int, 16, 16>(), stX);
     op.run(a0, r0, acc);
