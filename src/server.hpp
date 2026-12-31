@@ -13,8 +13,8 @@ struct ServerOptions {
   std::string modelPath;
   std::string draftPath;
   std::string metallibPath;
-  uint32_t maxContext = 0; // as in EngineOptions
-  TreePolicy policy; // defaults: rows = 7, lookupRows = 15
+  EngineOptions engine;
+  TreePolicy policy;      // defaults: rows = 7, lookupRows = 15
   std::string corsOrigin; // the web page origin that may use the server, "*" for any, empty for none
 };
 

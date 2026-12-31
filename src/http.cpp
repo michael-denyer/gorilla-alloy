@@ -48,6 +48,11 @@ bool parseSize(const std::string &s, int base, uint64_t &n) {
   return r.ec == std::errc() && r.ptr == end;
 }
 
+bool refuse(HttpError &err, int status, const char *message) {
+  err = {status, "invalid_request_error", message};
+  return false;
+}
+
 bool readSome(int fd, std::string &buf) {
   char tmp[8192];
   for (;;) {
@@ -92,10 +97,7 @@ bool parseHttpRequestHeader(const std::string &headerBlock, HttpRequest &req, Ht
   {
     std::istringstream iss(requestLine);
     std::string target;
-    if (!(iss >> req.method >> target >> req.version)) {
-      err = {400, "invalid_request_error", "malformed HTTP request line"};
-      return false;
-    }
+    if (!(iss >> req.method >> target >> req.version)) return refuse(err, 400, "malformed HTTP request line");
     const size_t q = target.find('?');
     if (q == std::string::npos) {
       req.path = target;
@@ -113,10 +115,8 @@ bool parseHttpRequestHeader(const std::string &headerBlock, HttpRequest &req, Ht
       const size_t colon = line.find(':');
       if (colon != std::string::npos) {
         const std::string name = toLowerAscii(trimAscii(line.substr(0, colon))), value = trimAscii(line.substr(colon + 1));
-        if (name == "content-length" && req.headers.contains(name) && req.headers[name] != value) {
-          err = {400, "invalid_request_error", "conflicting Content-Length headers"};
-          return false;
-        }
+        if (name == "content-length" && req.headers.contains(name) && req.headers[name] != value)
+          return refuse(err, 400, "conflicting Content-Length headers");
         req.headers[name] = value;
       }
       if (lineEnd == std::string::npos) break;
@@ -130,48 +130,28 @@ constexpr size_t kMaxChunkLine = 128;
 
 bool decodeChunkedBody(std::string &raw, size_t pos, std::string &out, HttpError &err, const ReadMoreFn &readMore) {
   out.clear();
-  if (pos > raw.size()) {
-    err = {400, "invalid_request_error", "unexpected EOF in chunked body"};
-    return false;
-  }
+  if (pos > raw.size()) return refuse(err, 400, "unexpected EOF in chunked body");
   for (;;) {
     size_t crlf;
     while ((crlf = raw.find("\r\n", pos)) == std::string::npos && raw.size() - pos < kMaxChunkLine + 2) {
-      if (!readMore || !readMore(raw)) {
-        err = {400, "invalid_request_error", "unexpected EOF in chunked body"};
-        return false;
-      }
+      if (!readMore || !readMore(raw)) return refuse(err, 400, "unexpected EOF in chunked body");
     }
-    if (crlf == std::string::npos || crlf - pos > kMaxChunkLine) {
-      err = {400, "invalid_request_error", "malformed chunk header"};
-      return false;
-    }
+    if (crlf == std::string::npos || crlf - pos > kMaxChunkLine) return refuse(err, 400, "malformed chunk header");
     std::string sizeLine = raw.substr(pos, crlf - pos);
     const size_t semi = sizeLine.find(';');
     if (semi != std::string::npos) sizeLine.resize(semi);
     sizeLine = trimAscii(sizeLine);
     uint64_t chunkSize = 0;
-    if (!parseSize(sizeLine, 16, chunkSize)) {
-      err = {400, "invalid_request_error", "invalid chunk size"};
-      return false;
-    }
+    if (!parseSize(sizeLine, 16, chunkSize)) return refuse(err, 400, "invalid chunk size");
     pos = crlf + 2;
     if (chunkSize == 0) return true;
-    if (chunkSize > kMaxBodyBytes - out.size()) {
-      err = {413, "invalid_request_error", "request body exceeds maximum size"};
-      return false;
-    }
+    if (chunkSize > kMaxBodyBytes - out.size()) return refuse(err, 413, "request body exceeds maximum size");
     while (raw.size() - pos < size_t(chunkSize) + 2) {
-      if (!readMore || !readMore(raw)) {
-        err = {400, "invalid_request_error", "unexpected EOF in chunk payload"};
-        return false;
-      }
+      if (!readMore || !readMore(raw)) return refuse(err, 400, "unexpected EOF in chunk payload");
     }
     out.append(raw, pos, size_t(chunkSize));
-    if (raw[pos + size_t(chunkSize)] != '\r' || raw[pos + size_t(chunkSize) + 1] != '\n') {
-      err = {400, "invalid_request_error", "missing CRLF after chunk payload"};
-      return false;
-    }
+    if (raw[pos + size_t(chunkSize)] != '\r' || raw[pos + size_t(chunkSize) + 1] != '\n')
+      return refuse(err, 400, "missing CRLF after chunk payload");
     pos += size_t(chunkSize) + 2;
     // A one-byte chunk can bring 130 bytes of size line, so the bytes already read must not pile up.
     if (pos >= kMaxHeaderBytes) {
@@ -221,14 +201,8 @@ bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
   std::string raw;
   size_t headerEnd = std::string::npos;
   while ((headerEnd = raw.find("\r\n\r\n")) == std::string::npos) {
-    if (raw.size() > kMaxHeaderBytes) {
-      err = {400, "invalid_request_error", "HTTP headers too large"};
-      return false;
-    }
-    if (!readSome(fd, raw)) {
-      err = {400, "invalid_request_error", "empty or truncated HTTP request"};
-      return false;
-    }
+    if (raw.size() > kMaxHeaderBytes) return refuse(err, 400, "HTTP headers too large");
+    if (!readSome(fd, raw)) return refuse(err, 400, "empty or truncated HTTP request");
   }
   const std::string headerBlock = raw.substr(0, headerEnd);
   if (!parseHttpRequestHeader(headerBlock, req, err)) return false;
@@ -248,24 +222,15 @@ bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
   size_t contentLength = 0;
   if (auto it = req.headers.find("content-length"); it != req.headers.end()) {
     uint64_t n = 0;
-    if (!parseSize(it->second, 10, n)) {
-      err = {400, "invalid_request_error", "invalid Content-Length"};
-      return false;
-    }
-    if (n > kMaxBodyBytes) {
-      err = {413, "invalid_request_error", "request body exceeds maximum size"};
-      return false;
-    }
+    if (!parseSize(it->second, 10, n)) return refuse(err, 400, "invalid Content-Length");
+    if (n > kMaxBodyBytes) return refuse(err, 413, "request body exceeds maximum size");
     contentLength = size_t(n);
   }
   if (auto it = req.headers.find("expect"); it != req.headers.end() && toLowerAscii(it->second) == "100-continue") {
     sendAll(fd, "HTTP/1.1 100 Continue\r\n\r\n");
   }
   while (raw.size() < bodyStart + contentLength) {
-    if (!readSome(fd, raw)) {
-      err = {400, "invalid_request_error", "unexpected EOF while reading request body"};
-      return false;
-    }
+    if (!readSome(fd, raw)) return refuse(err, 400, "unexpected EOF while reading request body");
   }
   req.body = raw.substr(bodyStart, contentLength);
   return true;

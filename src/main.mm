@@ -87,6 +87,14 @@ uint32_t maxContext() {
   return length;
 }
 
+EngineOptions engineOptions() {
+  EngineOptions options;
+  options.maxContext = maxContext();
+  options.useCache = !gNoCache;
+  options.cacheDir = gCacheDir;
+  return options;
+}
+
 bool zeroOrOne(const std::string &name, const std::string &text) {
   if (text != "0" && text != "1") throw std::runtime_error(name + ": not 0 or 1: " + text);
   return text == "1";
@@ -525,11 +533,7 @@ std::vector<std::string> splitSamplingFlags(int argc, char **argv, int at, size_
 int greedy(const char *argv0, const std::string &text, uint32_t count, const SamplingParams &sampling) {
   sampling.validate();
   const bool sampleMode = !sampling.isGreedy();
-  EngineOptions eo;
-  eo.maxContext = maxContext();
-  eo.useCache = !gNoCache;
-  eo.cacheDir = gCacheDir;
-  Engine engine(modelPath(), metallibPath(argv0), eo);
+  Engine engine(modelPath(), metallibPath(argv0), engineOptions());
   std::unique_ptr<Sampler> sampler;
   if (sampleMode) sampler = std::make_unique<Sampler>(engine.gpu());
   SamplingRng rng(sampling.seed);
@@ -587,11 +591,7 @@ TreePolicy policyArgs(const std::vector<std::string> &args, size_t at) {
 
 int spec(const char *argv0, const std::string &text, int count, const TreePolicy &policy,
          const SamplingParams &sampling) {
-  EngineOptions eo;
-  eo.maxContext = maxContext();
-  eo.useCache = !gNoCache;
-  eo.cacheDir = gCacheDir;
-  Engine engine(modelPath(), metallibPath(argv0), eo);
+  Engine engine(modelPath(), metallibPath(argv0), engineOptions());
   Safetensors weights(draftPath());
   DraftModel draft(engine.gpu(), weights, engine.model(), engine.embedding);
   Speculator speculator(engine, draft);
@@ -663,11 +663,7 @@ int bench(const char *argv0, int argc, char **argv) {
       throw std::runtime_error("bench: unknown flag " + flag);
   }
   o.sampling.validate();
-  EngineOptions eo;
-  eo.maxContext = maxContext();
-  eo.useCache = !gNoCache;
-  eo.cacheDir = gCacheDir;
-  Engine engine(modelPath(), metallibPath(argv0), eo);
+  Engine engine(modelPath(), metallibPath(argv0), engineOptions());
   Safetensors weights(draftPath());
   DraftModel draft(engine.gpu(), weights, engine.model(), engine.embedding);
   return runBench(engine, draft, o);
@@ -678,9 +674,7 @@ int serve(const char *argv0, int argc, char **argv) {
   o.modelPath = modelPath();
   o.draftPath = draftPath();
   o.metallibPath = metallibPath(argv0);
-  o.maxContext = maxContext();
-  if (gNoCache) ::setenv("GORILLA_ALLOY_NO_CACHE", "1", 1);
-  if (!gCacheDir.empty()) ::setenv("GORILLA_ALLOY_CACHE_DIR", gCacheDir.c_str(), 1);
+  o.engine = engineOptions();
   for (int i = 0; i < argc; ++i) {
     const std::string flag = argv[i];
     const auto value = [&] { return flagValue(argc, argv, i); };
