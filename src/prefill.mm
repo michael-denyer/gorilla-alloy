@@ -266,7 +266,6 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   const uint64_t offQ = attnOff; attnOff += align256(R * 8192 * 2ull);
   const uint64_t offK = attnOff; attnOff += align256(R * 512 * 2ull);
   const uint64_t offV = attnOff; attnOff += align256(R * 512 * 2ull);
-  const uint64_t offQOut = attnOff; attnOff += align256(2ull * (R + 6ull) * 8ull * 256ull * 2ull);
   const uint64_t offQCodes = attnOff; attnOff += align256(2ull * (R + 6ull) * 8ull * 256ull);
   const uint64_t offQScales = attnOff; attnOff += align256(2ull * (R + 6ull) * 8ull * 4ull);
   const uint64_t offGOutBf = attnOff; attnOff += align256(R * 4096 * 2ull);
@@ -329,7 +328,6 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   Q_ = slice(stageArena_, offQ);
   K_ = slice(stageArena_, offK);
   V_ = slice(stageArena_, offV);
-  qOut_ = slice(stageArena_, offQOut);
   qCodes_ = slice(stageArena_, offQCodes);
   qScales_ = slice(stageArena_, offQScales);
   gOutBf_ = slice(stageArena_, offGOutBf);
@@ -524,7 +522,7 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
   const uint32_t nGrps = needSparse ? (lastGrp - firstGrp + 1u) : 0u;
   const PrefillAttnArgs aa{pos0, rows, denseRows, sparse0, firstGrp, nGrps, endPos / kQsaBlock, qsaMaskWords_};
   enc.dispatch("prefill_attn_prepare_q8q",
-               {Q_, K_, V_, w.qNorm, w.kNorm, eng_.invFreq, qOut_, qCodes_, qScales_,
+               {Q_, K_, V_, w.qNorm, w.kNorm, eng_.invFreq, qCodes_, qScales_,
                 st.kCodes, st.kScales, st.vCodes, st.vScales},
                sz(rows, 18), sz(32), &aa, sizeof aa);
   if (denseRows > 0u) {

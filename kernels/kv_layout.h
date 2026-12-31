@@ -23,13 +23,18 @@ inline device const int8_t *kv_blk_ptr(device const char *base, uint blk, uint k
 }
 
 template <class Operand>
-__attribute__((always_inline)) inline void kv_load_block(thread Operand &op, ushort4 at,
-                                                         device const int8_t *block, uint run, ushort y) {
-  const uint4 words = block ? reinterpret_cast<device const uint4 *>(block)[run * 8u + y] : uint4(0u);
+__attribute__((always_inline)) inline void kv_unpack_block(thread Operand &op, ushort4 at, uint4 words) {
 #pragma unroll
   for (ushort k = 0u; k < 4u; ++k) {
     const vec<int8_t, 4> toks = as_type<vec<int8_t, 4>>(words[k]);
 #pragma unroll
     for (ushort i = 0u; i < 4u; ++i) op[at[k] + i] = toks[i];
   }
+}
+
+template <class Operand>
+__attribute__((always_inline)) inline void kv_load_block(thread Operand &op, ushort4 at,
+                                                         device const int8_t *block, uint run, ushort y) {
+  const uint4 words = block ? reinterpret_cast<device const uint4 *>(block)[run * 8u + y] : uint4(0u);
+  kv_unpack_block(op, at, words);
 }
