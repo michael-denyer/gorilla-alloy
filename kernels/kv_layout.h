@@ -1,22 +1,20 @@
+// Where the KV cache keeps the int8 codes of its keys and values: blocks of 4 tokens and one of the 2 KV heads, 1,024
+// bytes each. In a block, a uint4 holds dims d, d + 8, d + 16 and d + 24 of all 4 tokens, for each run of 32 dims and
+// d = 0..7. A lane of matmul2d's right input holds just that, for keys (N = 16 tokens, K = 32 dims) and for values
+// (K = 64 tokens, N = 32 dims), so a prompt's attention loads its operands without a copy in threadgroup memory.
 #pragma once
+
+#include "../src/kernel_args.h"
+
+// The byte of head kh's dim d at position pos.
+inline u64 kv_blk_byte(u32 pos, u32 kh, u32 d) {
+  const u32 run = d >> 5, k = (d >> 3) & 3u, y = d & 7u;
+  return (u64(pos >> 2) * 2u + kh) * 1024u + ((run * 8u + y) * 4u + k) * 4u + (pos & 3u);
+}
+
+#ifdef __METAL_VERSION__
 #include <metal_stdlib>
 using namespace metal;
-
-// Block-major transposed INT8 KV cache layout (4 tokens per block, 2 KV heads, D=256).
-// Each block (blk = pos >> 2, kh in 0..1) is 1024 bytes = 64 uint4s:
-//   uint4 words = ((device const uint4 *)base)[(ulong(blk) * 2 + kh) * 64 + run * 8 + y]
-// where run = d >> 5 (0..7), y = d & 7 (0..7), k = (d >> 3) & 3 (0..3), tok = pos & 3 (0..3).
-// Matches Apple10 matmul2d cooperative tensor right-input layout natively for both
-// QK (transpose_right=false, K=32 dims, N=16 tokens) and PV (transpose_right=true, K=64 tokens, N=32 dims)
-// with zero threadgroup staging in sparse and causal attention.
-inline ulong kv_blk_byte(uint pos, uint kh, uint d) {
-  const uint blk = pos >> 2;
-  const uint t = pos & 3u;
-  const uint run = d >> 5;
-  const uint k = (d >> 3) & 3u;
-  const uint y = d & 7u;
-  return (ulong(blk) * 2u + kh) * 1024u + ((run * 8u + y) * 4u + k) * 4u + t;
-}
 
 inline device const int8_t *kv_blk_ptr(device const char *base, uint blk, uint kh) {
   return reinterpret_cast<device const int8_t *>(base + (ulong(blk) * 2u + kh) * 1024u);
@@ -38,3 +36,5 @@ __attribute__((always_inline)) inline void kv_load_block(thread Operand &op, ush
   const uint4 words = block ? reinterpret_cast<device const uint4 *>(block)[run * 8u + y] : uint4(0u);
   kv_unpack_block(op, at, words);
 }
+
+#endif

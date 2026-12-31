@@ -3,6 +3,7 @@
 #include "dense_m2d_pack.hpp"
 #include "dequant.hpp"
 #include "encoder.hpp"
+#include "../kernels/kv_layout.h"
 #include "../kernels/prefill_args.h"
 
 #include <algorithm>
@@ -263,19 +264,8 @@ void probePrefillAttention(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<Ke
   for (float &s : vs) s = float(rng.in(5, 10)) / 1000.0f;
   BufView qCodes = probeBuffer(gpu, qc.size()), kCodes = probeBuffer(gpu, kc.size()), vCodes = probeBuffer(gpu, vc.size());
   std::memcpy(qCodes.host, qc.data(), qc.size());
-  auto packKv = [&](BufView dst, const std::vector<int8_t> &src) {
-    auto *d = reinterpret_cast<int8_t *>(dst.host);
-    std::memset(d, 0, src.size());
-    for (uint32_t t = 0; t < T; ++t)
-      for (uint32_t kh = 0; kh < KVH; ++kh)
-        for (uint32_t dim = 0; dim < D; ++dim) {
-          const uint32_t blk = t >> 2, tin = t & 3u;
-          const uint32_t run = dim >> 5, k = (dim >> 3) & 3u, y = dim & 7u;
-          d[(size_t(blk) * KVH + kh) * 1024u + ((run * 8u + y) * 4u + k) * 4u + tin] = src[(t * KVH + kh) * D + dim];
-        }
-  };
-  packKv(kCodes, kc);
-  packKv(vCodes, vc);
+  std::memcpy(kCodes.host, kc.data(), kc.size());
+  std::memcpy(vCodes.host, vc.data(), vc.size());
 
   KernelProbe p{"prefill_attn_causal_q8q", probeBuffer(gpu, R * QH * D * 2), true, std::vector<float>(R * QH * D), 0.03};
   for (uint32_t r = 0; r < R; ++r) {
@@ -284,7 +274,7 @@ void probePrefillAttention(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<Ke
       float s[T], m = -INFINITY, l = 0;
       for (uint32_t t = 0; t <= last; ++t) {
         double sum = 0;
-        for (uint32_t i = 0; i < D; ++i) sum += double(qc[at * D + i]) * kc[(t * KVH + kh) * D + i];
+        for (uint32_t i = 0; i < D; ++i) sum += double(qc[at * D + i]) * kc[kv_blk_byte(t, kh, i)];
         s[t] = float(sum) * qs[at] * ks[t * KVH + kh] * 0.0625f;
         m = std::max(m, s[t]);
       }
@@ -294,7 +284,7 @@ void probePrefillAttention(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<Ke
       }
       for (uint32_t i = 0; i < D; ++i) {
         double o = 0;
-        for (uint32_t t = 0; t <= last; ++t) o += double(roundBf16(s[t] * vs[t * KVH + kh])) * vc[(t * KVH + kh) * D + i];
+        for (uint32_t t = 0; t <= last; ++t) o += double(roundBf16(s[t] * vs[t * KVH + kh])) * vc[kv_blk_byte(t, kh, i)];
         const float gate = qRaw[(r * QH + h) * 2 * D + D + i];
         p.expected[(r * QH + h) * D + i] = roundBf16(roundBf16(float(o) / l) / (1.0f + std::exp(-gate)));
       }
