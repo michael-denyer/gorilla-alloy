@@ -32,7 +32,7 @@ LookupAgreement tokenAgreement(uint32_t token, uint32_t depth, const Lattice &l)
 } // namespace
 
 void trimTree(VerifyTree &tree, const TreePolicy &policy, double baseCostRatio) {
-  if (!policy.cost.adaptive || tree.estimates.size() != tree.tokens.size()) return;
+  if (tree.estimates.size() != tree.tokens.size()) return; // the selector's chain
   const uint32_t keep = selectAdaptiveRows(tree.estimates, policy.cost, baseCostRatio);
   tree.tokens.resize(keep);
   tree.parents.resize(keep);
