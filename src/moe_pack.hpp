@@ -21,10 +21,8 @@
 #include "gpu.hpp"
 #endif
 
-#include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 namespace q4e {
 
@@ -39,11 +37,7 @@ struct MoeNativePlanes {
 };
 #endif
 
-struct MoePlaneSpec {
-  uint32_t p0Bytes;
-  uint32_t p1Bytes;
-  uint32_t metaBytes;
-};
+using MoePlaneSpec = DenseM2dLayout;
 
 inline bool isMoeNativeType(GgmlType t) {
   return t == GgmlType::IQ2_XS || t == GgmlType::IQ2_S || t == GgmlType::IQ3_XXS || t == GgmlType::IQ3_S;
@@ -59,10 +53,7 @@ inline MoePlaneSpec moePlaneSpec(GgmlType t) {
     case GgmlType::IQ2_S:   return {8, 2, 2};
     case GgmlType::IQ3_XXS: return {8, 4, 2};
     case GgmlType::IQ3_S:   return {12, 1, 6};
-    default: {
-      const DenseM2dLayout dense = denseM2dLayout(uint32_t(t));
-      return {dense.p0Bytes, dense.p1Bytes, dense.metaBytes};
-    }
+    default:                return denseM2dLayout(uint32_t(t));
   }
 }
 

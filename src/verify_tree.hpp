@@ -44,7 +44,7 @@ struct TreePolicy {
   // Fit to 12 T values in 1..16, scaled to a 16.66 ms T=8 step and a 1.48 ms draft:
   // fitted base 6.317, RMS 0.137 drafts (linear refit: 0.244). Shipped base 7.08 is
   // set from the in-place median 11.99 at T=8 (71 cases, builds may differ).
-  // Note: GDN also uses _r16 when the previous step accepted > 8 rows (src/forward.mm:405).
+  // Note: GDN also uses _r16 when the previous step accepted > 8 rows (src/forward.mm).
   AdaptiveCostParams cost;
   // When true, each reply starts at cost.baseCostRatio and moves it 15% per cycle toward
   // measured verifyGpu/draft minus the row, expert, and r16 terms.
