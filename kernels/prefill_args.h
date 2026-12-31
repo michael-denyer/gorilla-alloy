@@ -12,13 +12,16 @@ typedef uint64_t u64;
 
 // Max rows processed in one prefill chunk (aligned to 64).
 #define kPrefillMaxChunk 2048u
-// Sub-chunk size for chunked WY GDN recurrence (32 fits cleanly in TG memory and registers).
-#define kPrefillGdnBlock 32u
+// Sub-chunk size for barrier-free chunked WY GDN recurrence (matches matmul2d(16, 32, 16)).
+#define kPrefillGdnBlock 16u
 // Max expert tiles emitted for one chunk of up to 2048 rows with TILE_M = 32: 16384/32 + 256 = 768.
 #define kPrefillMaxExpTiles 768u
 #define kPrefillMoeTileM 32u
 // For chunks up to this many rows, keep all routed MoE tiles in r16 to avoid sparse r32 waves.
 #define kPrefillMoeForceR16MaxRows 256u
+
+// Bytes per (block, value_head) GDNBlockSolution struct (aligned to 16 bytes).
+#define kPrefillGdnSolBytes 2256u
 
 struct PrefillDenseArgs {
   u32 K;
@@ -27,6 +30,22 @@ struct PrefillDenseArgs {
   u32 xStride;
   u32 yStride;
   u32 kSplit; // K-split count for prefill_hc_down_n256_ks; 0 otherwise
+};
+
+struct PrefillI8QuantArgs {
+  u32 K;
+  u32 rows;
+  u32 xStride;
+  u32 storageRows;
+};
+
+struct PrefillI8DenseArgs {
+  u32 K;
+  u32 N;
+  u32 rows;
+  u32 storageRows;
+  u32 yStride;
+  u32 pad;
 };
 
 struct PrefillMultiDenseArgs {
@@ -46,11 +65,18 @@ struct PrefillGdnArgs {
   u32 pad;
 };
 
+// Max blocks in one 4-row sparse attention union list: 4 * 512 + 1 = 2049, rounded up to 2080.
+#define kPrefillSparseListStride 2080u
+
 struct PrefillAttnArgs {
   u32 pos0;      // committed tokens before this chunk
   u32 rows;      // rows in this chunk
   u32 maxRows;   // for mixed dense/sparse chunks: causal stops at min(rows, maxRows)
   u32 sparse0;   // first local row >= kQsaThreshold (rows when all dense)
+  u32 firstGrp;  // first absolute 4-row sparse group: (pos0 + sparse0) >> 2
+  u32 nGrps;     // number of absolute 4-row sparse groups covering [pos0+sparse0, pos0+rows)
+  u32 maxComplete; // (pos0 + rows) / 4
+  u32 maskWords;   // uint32 words per row in qsaMasks
 };
 
 struct PrefillQsaArgs {
@@ -61,7 +87,7 @@ struct PrefillQsaArgs {
   u32 maxComplete; // (pos0 + rows) / 4
   u32 scoreStride; // floats between rows in qsaScores (aligned to 64)
   u32 needQ;       // 1 if chunk has any row >= kQsaThreshold
-  u32 pad;
+  u32 maskWords;   // uint32 words per row in qsaMasks
 };
 
 struct PrefillPleArgs {

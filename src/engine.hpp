@@ -173,15 +173,16 @@ public:
   // begin() writes a step's inputs; accept() ends it.
   void begin(const uint32_t *tokens, uint32_t rows, const int32_t *parents = nullptr);
   void embed(Encoder &enc, uint32_t rows);
-  void layer(Encoder &enc, uint32_t L, uint32_t rows);
-  void blocks(Encoder &enc, uint32_t L, uint32_t rows); // the layer after its PLE
-  void mix(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combine, BufView wPrev, BufView wNew);
+  void layer(Encoder &enc, uint32_t L, uint32_t rows, bool fusePrevMoe = false, bool skipMoeCombine = false);
+  void blocks(Encoder &enc, uint32_t L, uint32_t rows, bool fusePrevMoe = false, bool skipMoeCombine = false); // the layer after its PLE
+  void mix(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combine, BufView wPrev, BufView wNew,
+           bool fuseMoeCombine = false);
   void gdn(Encoder &enc, uint32_t L, uint32_t rows);
   void attention(Encoder &enc, uint32_t L, uint32_t rows);
-  void moe(Encoder &enc, uint32_t L, uint32_t rows);
+  void moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine = false);
   void pleHash(Encoder &enc, uint32_t rows);
   void pleFromIdx(Encoder &enc, uint32_t rows); // gather through the head
-  void head(Encoder &enc, uint32_t rows);
+  void head(Encoder &enc, uint32_t rows, bool fuseMoeCombine = false);
 
   GgufModel &model() { return *model_; }
   Gpu &gpu() { return *gpu_; }

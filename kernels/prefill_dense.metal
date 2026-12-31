@@ -1162,3 +1162,297 @@ DEF_PTRIPLE(23, 14, 14)
 DEF_PSHGU(13, 13)
 DEF_PSHGU(13, 23)
 DEF_PSHGU(14, 13)
+
+// Zero-barrier INT8 Q8_0 HC down + INT8 HC up+mix (eliminates nBf completely!).
+template <class T>
+__attribute__((always_inline)) inline void hc_i8_put(thread T &ct, int base, uint word) {
+  const char4 b = as_type<char4>(word);
+  *reinterpret_cast<thread char2 *>(&ct[base]) = b.xy;
+  *reinterpret_cast<thread char2 *>(&ct[base + 2]) = b.zw;
+}
+
+kernel void prefill_hc_down_low_i8_8(device const uchar *p0 [[buffer(0)]], device const uchar *p1 [[buffer(1)]],
+                                     device const uchar *meta [[buffer(2)]], device const char *xCodes [[buffer(3)]],
+                                     device const float *xScales [[buffer(4)]], device bfloat *Y [[buffer(5)]],
+                                     constant PrefillDenseArgs &a [[buffer(6)]],
+                                     uint2 tg [[threadgroup_position_in_grid]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+  (void)p1;
+  const uint mBase = tg.y * 32u;
+  if (mBase >= a.rows) return;
+  const uint col0 = (tg.x * 4u + sg) * 32u;
+  if (col0 >= a.N) return;
+  const uint groups = a.K >> 5;
+  const uint xGroups = a.xStride >> 5;
+  const ushort2 xy = ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
+                             ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
+  const ushort cx = xy.x >> 2;
+  const uint ptile = col0 >> 6;
+  const uint prowBase = (col0 & 63u) + xy.y;
+  const uint nRun = (col0 & 63u) + xy.x;
+  const uint xRow = mBase + xy.y;
+  const uint lastRow = a.rows - 1u;
+
+  constexpr auto descSet = matmul2d_descriptor(16, 32, 32, false, true, false,
+                                               matmul2d_descriptor::mode::multiply);
+  matmul2d<descSet, execution_simdgroup> op;
+  auto ctA = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto ctB = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto acc0 = op.template get_destination_cooperative_tensor<decltype(ctA), decltype(ctB), int32_t>();
+  auto acc1 = op.template get_destination_cooperative_tensor<decltype(ctA), decltype(ctB), int32_t>();
+
+  float sum0[16], sum1[16];
+#pragma unroll
+  for (ushort e = 0u; e < 16u; ++e) sum0[e] = 0.f, sum1[e] = 0.f;
+
+  device const uint *xLo0 = reinterpret_cast<device const uint *>(xCodes + ulong(min(xRow + 0u, lastRow)) * a.xStride);
+  device const uint *xHi0 = reinterpret_cast<device const uint *>(xCodes + ulong(min(xRow + 8u, lastRow)) * a.xStride);
+  device const uint *xLo1 = reinterpret_cast<device const uint *>(xCodes + ulong(min(xRow + 16u, lastRow)) * a.xStride);
+  device const uint *xHi1 = reinterpret_cast<device const uint *>(xCodes + ulong(min(xRow + 24u, lastRow)) * a.xStride);
+  device const float *sLo0 = xScales + ulong(min(xRow + 0u, lastRow)) * xGroups;
+  device const float *sHi0 = xScales + ulong(min(xRow + 8u, lastRow)) * xGroups;
+  device const float *sLo1 = xScales + ulong(min(xRow + 16u, lastRow)) * xGroups;
+  device const float *sHi1 = xScales + ulong(min(xRow + 24u, lastRow)) * xGroups;
+
+  device const uchar *wBase0 = p0 + (ulong(ptile) * groups * 64u + prowBase) * 32u + cx * 8u;
+  device const half *mBasePtr = reinterpret_cast<device const half *>(meta) + ulong(ptile) * groups * 64u;
+
+  const auto loadQ = [&](uint gg, thread uint2 (&q)[4]) __attribute__((always_inline)) {
+    device const uchar *g0 = wBase0 + ulong(gg) * (64u * 32u);
+#pragma unroll
+    for (ushort c4 = 0u; c4 < 4u; ++c4) q[c4] = *(device const uint2 *)(g0 + (8u * c4) * 32u);
+  };
+  const auto loadX = [&](uint gg, thread uint (&xa)[4], thread uint (&xb)[4]) __attribute__((always_inline)) {
+    const uint xOff = gg * 8u + cx;
+    xa[0] = xLo0[xOff]; xa[1] = xHi0[xOff]; xa[2] = xLo0[xOff + 4u]; xa[3] = xHi0[xOff + 4u];
+    xb[0] = xLo1[xOff]; xb[1] = xHi1[xOff]; xb[2] = xLo1[xOff + 4u]; xb[3] = xHi1[xOff + 4u];
+  };
+  uint2 qCur[4], qNxt[4];
+  uint x0Cur[4], x1Cur[4], x0Nxt[4], x1Nxt[4];
+  loadQ(0u, qCur);
+  loadX(0u, x0Cur, x1Cur);
+  for (uint g = 0u; g < groups; ++g) {
+    const uint gN = g + 1u;
+    if (gN < groups) {
+      loadQ(gN, qNxt);
+      loadX(gN, x0Nxt, x1Nxt);
+    }
+    const float4 sw0 = float4(*(device const half4 *)(mBasePtr + ulong(g) * 64u + nRun));
+    const float4 sw1 = float4(*(device const half4 *)(mBasePtr + ulong(g) * 64u + nRun + 16u));
+    const float sx00 = sLo0[g], sx01 = sHi0[g], sx10 = sLo1[g], sx11 = sHi1[g];
+#pragma unroll
+    for (ushort c4 = 0u; c4 < 4u; ++c4) {
+      hc_i8_put(ctB, int(4u * c4), qCur[c4].x);
+      hc_i8_put(ctB, int(16u + 4u * c4), qCur[c4].y);
+    }
+    hc_i8_put(ctA, 0, x0Cur[0]);
+    hc_i8_put(ctA, 4, x0Cur[1]);
+    hc_i8_put(ctA, 8, x0Cur[2]);
+    hc_i8_put(ctA, 12, x0Cur[3]);
+    op.run(ctA, ctB, acc0);
+    hc_i8_put(ctA, 0, x1Cur[0]);
+    hc_i8_put(ctA, 4, x1Cur[1]);
+    hc_i8_put(ctA, 8, x1Cur[2]);
+    hc_i8_put(ctA, 12, x1Cur[3]);
+    op.run(ctA, ctB, acc1);
+
+#pragma unroll
+    for (ushort i = 0u; i < 4u; ++i) {
+      sum0[i]       = fma(float(acc0[i]),       sx00 * sw0[i], sum0[i]);
+      sum0[4u + i]  = fma(float(acc0[4u + i]),  sx01 * sw0[i], sum0[4u + i]);
+      sum0[8u + i]  = fma(float(acc0[8u + i]),  sx00 * sw1[i], sum0[8u + i]);
+      sum0[12u + i] = fma(float(acc0[12u + i]), sx01 * sw1[i], sum0[12u + i]);
+      sum1[i]       = fma(float(acc1[i]),       sx10 * sw0[i], sum1[i]);
+      sum1[4u + i]  = fma(float(acc1[4u + i]),  sx11 * sw0[i], sum1[4u + i]);
+      sum1[8u + i]  = fma(float(acc1[8u + i]),  sx10 * sw1[i], sum1[8u + i]);
+      sum1[12u + i] = fma(float(acc1[12u + i]), sx11 * sw1[i], sum1[12u + i]);
+    }
+#pragma unroll
+    for (ushort c4 = 0u; c4 < 4u; ++c4) {
+      qCur[c4] = qNxt[c4];
+      x0Cur[c4] = x0Nxt[c4];
+      x1Cur[c4] = x1Nxt[c4];
+    }
+  }
+  const auto st4 = [&](uint r, uint cOff, float4 v) {
+    if (r >= a.rows) return;
+    const float4 x = float4(bfloat4(v)) * 0.25f;
+    *(device bfloat4 *)(Y + ulong(r) * a.yStride + col0 + xy.x + cOff) =
+        bfloat4(bfloat(pm2d4::silu(x.x)), bfloat(pm2d4::silu(x.y)),
+                bfloat(pm2d4::silu(x.z)), bfloat(pm2d4::silu(x.w)));
+  };
+  st4(xRow + 0u,  0u,  float4(sum0[0], sum0[1], sum0[2], sum0[3]));
+  st4(xRow + 0u,  16u, float4(sum0[8], sum0[9], sum0[10], sum0[11]));
+  st4(xRow + 8u,  0u,  float4(sum0[4], sum0[5], sum0[6], sum0[7]));
+  st4(xRow + 8u,  16u, float4(sum0[12], sum0[13], sum0[14], sum0[15]));
+  st4(xRow + 16u, 0u,  float4(sum1[0], sum1[1], sum1[2], sum1[3]));
+  st4(xRow + 16u, 16u, float4(sum1[8], sum1[9], sum1[10], sum1[11]));
+  st4(xRow + 24u, 0u,  float4(sum1[4], sum1[5], sum1[6], sum1[7]));
+  st4(xRow + 24u, 16u, float4(sum1[12], sum1[13], sum1[14], sum1[15]));
+}
+
+// HC up+mix reading int8 nCodes/nScales directly AND fusing tiled INT8 quantization of xBf (bfloat4 terms)!
+// Eliminates prefill_i8_quantize_tiles on xBf (480 calls at 22.6K!).
+// Grid: (2048/32, ceil(rows/32)), Group: (32).
+kernel void prefill_hc_up_mix_sg2_i8_8(device const uchar *p0 [[buffer(0)]], device const uchar *p1 [[buffer(1)]],
+                                       device const uchar *meta [[buffer(2)]], device const bfloat *lowBf [[buffer(3)]],
+                                       device const char *nCodes [[buffer(4)]], device const float *nScales [[buffer(5)]],
+                                       device bfloat *xBf [[buffer(6)]],
+                                       device uint4 *i8Codes [[buffer(7)]], device float4 *i8Scales [[buffer(8)]],
+                                       device bfloat4 *i8Terms [[buffer(9)]],
+                                       constant PrefillDenseArgs &a [[buffer(10)]],
+                                       uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  (void)p1;
+  const uint mBase = tg.y * 32u;
+  if (mBase >= a.rows) return;
+  using F = psg::SgFmt<GGML_Q8_0>;
+  const uint d0 = tg.x * 32u;
+  const ushort2 xy = psg::lane_quad(ushort(lane));
+  const ushort c = xy.x >> 2;
+  constexpr uint groups = 8u;
+  constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
+                                            matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto r0 = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  auto r1 = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
+  const array<int, 2> stX{1, 256};
+  device bfloat *xb0 = const_cast<device bfloat *>(lowBf + ulong(mBase) * 256u);
+  device bfloat *xb1 = const_cast<device bfloat *>(lowBf + ulong(mBase + 16u) * 256u);
+  auto sampleA = tensor(xb0, extents<int, 16, 16>(), stX);
+  float mix0[16], mix1[16];
+#pragma unroll
+  for (ushort e = 0; e < 16; ++e) mix0[e] = 0.f, mix1[e] = 0.f;
+  const bool hasM1 = (mBase + 16u < a.rows);
+  const bool has0R0 = mBase + xy.y < a.rows;
+  const bool has0R1 = mBase + xy.y + 8u < a.rows;
+  const bool has1R0 = hasM1 && (mBase + 16u + xy.y < a.rows);
+  const bool has1R1 = hasM1 && (mBase + 16u + xy.y + 8u < a.rows);
+  typename F::Meta dummy{0u};
+
+  const auto accumMix = [&](uint rb, bool rLo, bool rHi, uint col0,
+                            thread const decltype(op.template get_destination_cooperative_tensor<decltype(sampleA), decltype(r0), float>()) &acc,
+                            thread float *mix) {
+    const uint gIdx = (col0 + xy.x) >> 5;
+    if (rLo) {
+      const uint r = rb + xy.y;
+      device const char *nr = nCodes + ulong(r) * 8192u + col0 + xy.x;
+      const float sc = nScales[ulong(r) * 256u + gIdx];
+      const float4 nv0 = float4(*(device const char4 *)nr) * sc;
+      const float4 nv1 = float4(*(device const char4 *)(nr + 16u)) * sc;
+      mix[0] += nv0.x * pm2d4::sigm(float(bfloat(acc[0])));
+      mix[1] += nv0.y * pm2d4::sigm(float(bfloat(acc[1])));
+      mix[2] += nv0.z * pm2d4::sigm(float(bfloat(acc[2])));
+      mix[3] += nv0.w * pm2d4::sigm(float(bfloat(acc[3])));
+      mix[8] += nv1.x * pm2d4::sigm(float(bfloat(acc[8])));
+      mix[9] += nv1.y * pm2d4::sigm(float(bfloat(acc[9])));
+      mix[10] += nv1.z * pm2d4::sigm(float(bfloat(acc[10])));
+      mix[11] += nv1.w * pm2d4::sigm(float(bfloat(acc[11])));
+    }
+    if (rHi) {
+      const uint r = rb + xy.y + 8u;
+      device const char *nr = nCodes + ulong(r) * 8192u + col0 + xy.x;
+      const float sc = nScales[ulong(r) * 256u + gIdx];
+      const float4 nv0 = float4(*(device const char4 *)nr) * sc;
+      const float4 nv1 = float4(*(device const char4 *)(nr + 16u)) * sc;
+      mix[4] += nv0.x * pm2d4::sigm(float(bfloat(acc[4])));
+      mix[5] += nv0.y * pm2d4::sigm(float(bfloat(acc[5])));
+      mix[6] += nv0.z * pm2d4::sigm(float(bfloat(acc[6])));
+      mix[7] += nv0.w * pm2d4::sigm(float(bfloat(acc[7])));
+      mix[12] += nv1.x * pm2d4::sigm(float(bfloat(acc[12])));
+      mix[13] += nv1.y * pm2d4::sigm(float(bfloat(acc[13])));
+      mix[14] += nv1.z * pm2d4::sigm(float(bfloat(acc[14])));
+      mix[15] += nv1.w * pm2d4::sigm(float(bfloat(acc[15])));
+    }
+  };
+
+  for (uint s = 0; s < 4u; ++s) {
+    const uint col0 = s * 2048u + d0;
+    const uint ptile = col0 >> 6;
+    const uint prow = (col0 & 63u) + xy.y;
+    device const uchar *c0 = p0 + (ulong(ptile) * groups * 64u + prow) * F::P0 + c * F::C0;
+    device const uchar *cm = meta + (ulong(ptile) * groups * 64u + prow) * F::MB;
+    auto acc0 = op.template get_destination_cooperative_tensor<decltype(sampleA), decltype(r0), float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<decltype(sampleA), decltype(r0), float>();
+#pragma unroll
+    for (ushort e = 0; e < 16; ++e) acc0[e] = 0.f, acc1[e] = 0.f;
+    for (uint g = 0; g < groups; ++g) {
+      device const uchar *g0 = c0 + ulong(g) * 64u * F::P0;
+      device const uchar *gm = cm + ulong(g) * 64u * F::MB;
+#pragma unroll
+      for (ushort j = 0; j < 4u; ++j) {
+        half4 lo, hi;
+        F::decode(g0 + 8u * j * F::P0, nullptr, gm + 8u * j * F::MB, dummy, 0u, c, lo, hi);
+#pragma unroll
+        for (ushort i = 0; i < 4u; ++i) r0[4u * j + i] = lo[i], r1[4u * j + i] = hi[i];
+      }
+      auto a0 = tensor(xb0 + g * 32u, extents<int, 16, 16>(), stX);
+      auto b0 = tensor(xb0 + g * 32u + 16u, extents<int, 16, 16>(), stX);
+      op.run(a0, r0, acc0);
+      op.run(b0, r1, acc0);
+      if (hasM1) {
+        auto a1 = tensor(xb1 + g * 32u, extents<int, 16, 16>(), stX);
+        auto b1 = tensor(xb1 + g * 32u + 16u, extents<int, 16, 16>(), stX);
+        op.run(a1, r0, acc1);
+        op.run(b1, r1, acc1);
+      }
+    }
+    accumMix(mBase, has0R0, has0R1, col0, acc0, mix0);
+    if (hasM1) accumMix(mBase + 16u, has1R0, has1R1, col0, acc1, mix1);
+  }
+  const auto storeMix = [&](uint rb, bool rLo, bool rHi, thread const float *mix) {
+    if (rLo) {
+      device bfloat *d = xBf + ulong(rb + xy.y) * 2048u + d0 + xy.x;
+      *(device bfloat4 *)d = bfloat4(bfloat(mix[0] * 0.25f), bfloat(mix[1] * 0.25f),
+                                     bfloat(mix[2] * 0.25f), bfloat(mix[3] * 0.25f));
+      *(device bfloat4 *)(d + 16u) = bfloat4(bfloat(mix[8] * 0.25f), bfloat(mix[9] * 0.25f),
+                                             bfloat(mix[10] * 0.25f), bfloat(mix[11] * 0.25f));
+    }
+    if (rHi) {
+      device bfloat *d = xBf + ulong(rb + xy.y + 8u) * 2048u + d0 + xy.x;
+      *(device bfloat4 *)d = bfloat4(bfloat(mix[4] * 0.25f), bfloat(mix[5] * 0.25f),
+                                     bfloat(mix[6] * 0.25f), bfloat(mix[7] * 0.25f));
+      *(device bfloat4 *)(d + 16u) = bfloat4(bfloat(mix[12] * 0.25f), bfloat(mix[13] * 0.25f),
+                                             bfloat(mix[14] * 0.25f), bfloat(mix[15] * 0.25f));
+    }
+  };
+  storeMix(mBase, has0R0, has0R1, mix0);
+  if (hasM1) storeMix(mBase + 16u, has1R0, has1R1, mix1);
+
+  // Fuse tiled INT8 quantization directly from mix0/mix1 (zero extra read of xBf, exact lane-quad layout!).
+  struct QRow { uint q0, q1; float sc, tm; };
+  const auto quantRow = [&](bool ok, float4 v0, float4 v1) -> QRow {
+    v0 = ok ? (v0 * 0.25f) : float4(0.f);
+    v1 = ok ? (v1 * 0.25f) : float4(0.f);
+    const float4 a0 = fabs(v0), a1 = fabs(v1);
+    float m = max(max(max(a0.x, a0.y), max(a0.z, a0.w)), max(max(a1.x, a1.y), max(a1.z, a1.w)));
+    m = max(m, simd_shuffle_xor(m, 1));
+    m = max(m, simd_shuffle_xor(m, 8));
+    uint fin = (all(isfinite(v0)) && all(isfinite(v1))) ? 1u : 0u;
+    fin &= simd_shuffle_xor(fin, 1);
+    fin &= simd_shuffle_xor(fin, 8);
+    const bool coded = (fin != 0u) && (m > 0x1p-100f);
+    const float inv = coded ? precise::divide(127.0f, m) : 0.0f;
+    const float sc = coded ? precise::divide(m, 127.0f) : 0.0f;
+    const int4 i0 = int4(clamp(rint(v0 * inv), -127.0f, 127.0f));
+    const int4 i1 = int4(clamp(rint(v1 * inv), -127.0f, 127.0f));
+    int cs = i0.x + i0.y + i0.z + i0.w + i1.x + i1.y + i1.z + i1.w;
+    cs += simd_shuffle_xor(cs, 1);
+    cs += simd_shuffle_xor(cs, 8);
+    const float qnan = as_type<float>(0x7fc00000u);
+    return {as_type<uint>(char4(i0)), as_type<uint>(char4(i1)),
+            fin ? sc : qnan, fin ? (sc * float(cs)) : qnan};
+  };
+  const QRow q0 = quantRow(has0R0, float4(mix0[0], mix0[1], mix0[2], mix0[3]), float4(mix0[8], mix0[9], mix0[10], mix0[11]));
+  const QRow q1 = quantRow(has0R1, float4(mix0[4], mix0[5], mix0[6], mix0[7]), float4(mix0[12], mix0[13], mix0[14], mix0[15]));
+  const QRow q2 = quantRow(has1R0, float4(mix1[0], mix1[1], mix1[2], mix1[3]), float4(mix1[8], mix1[9], mix1[10], mix1[11]));
+  const QRow q3 = quantRow(has1R1, float4(mix1[4], mix1[5], mix1[6], mix1[7]), float4(mix1[12], mix1[13], mix1[14], mix1[15]));
+  const ulong sAt = (ulong(tg.y) * 64u + tg.x) * 8u + xy.y;
+  const ulong cBase = sAt * 8u + ulong(c) * 2u;
+  i8Codes[cBase] = uint4(q0.q0, q1.q0, q2.q0, q3.q0);
+  i8Codes[cBase + 1u] = uint4(q0.q1, q1.q1, q2.q1, q3.q1);
+  if ((lane & 9u) == 0u) {
+    i8Scales[sAt] = float4(q0.sc, q1.sc, q2.sc, q3.sc);
+    i8Terms[sAt] = bfloat4(bfloat(q0.tm), bfloat(q1.tm), bfloat(q2.tm), bfloat(q3.tm));
+  }
+}

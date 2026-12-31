@@ -101,60 +101,67 @@ kernel void prefill_moe_router_ksplit(device const bfloat *routerBf16 [[buffer(0
   }
 }
 
-// 2. Top-8 routing softmax + shared expert sigmoid gate. Grid: (rows), Group: (256).
+// 2. Top-8 routing softmax + shared expert sigmoid gate: 1 SG per row, 8 rows/TG, zero barriers, zero TG memory!
+//    Grid: (ceil(rows / 8)), Group: (256 = 8 SGs).
 kernel void prefill_moe_route(device const float *logits [[buffer(0)]], device const bfloat *xBf [[buffer(1)]],
                               device const float *sharedGateW [[buffer(2)]], device uint *ids [[buffer(3)]],
                               device float *weights [[buffer(4)]], device float *sharedGate [[buffer(5)]],
-                              uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float scratch[8];
-  threadgroup float candV[64];
-  threadgroup uint candI[64];
-  const float my = logits[ulong(row) * kPmExperts + tid];
-  bool taken = false;
-  for (uint r = 0; r < kPmTopK; ++r) {
-    const float cand = taken ? -INFINITY : my;
-    const float m = simd_max(cand);
-    const uint idx = simd_min(cand == m && !taken ? tid : 0xFFFFFFFFu);
-    if (lane == 0u) candV[sg * 8u + r] = m, candI[sg * 8u + r] = idx;
-    if (tid == idx) taken = true;
-  }
+                              constant uint &rows [[buffer(6)]],
+                              uint tg [[threadgroup_position_in_grid]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  const uint row = tg * 8u + sg;
+  if (row >= rows) return;
+  device const bfloat4 *xb4 = reinterpret_cast<device const bfloat4 *>(xBf + ulong(row) * kPmHidden);
+  device const float4 *sw4 = reinterpret_cast<device const float4 *>(sharedGateW);
   float part = 0.f;
-  const ulong rowOff = ulong(row) * kPmHidden;
-  for (uint i = 0; i < 8u; ++i) {
-    const uint d = tid + 256u * i;
-    part += float(xBf[rowOff + d]) * sharedGateW[d];
+#pragma unroll
+  for (uint i = 0u; i < 16u; ++i) {
+    const uint idx = i * 32u + lane;
+    part += dot(float4(xb4[idx]), sw4[idx]);
   }
-  const float pv = simd_sum(part);
-  if (lane == 0u) scratch[sg] = pv;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float gate = simd_sum(part);
+  if (lane == 0u) sharedGate[row] = pm_sigm(gate);
 
-  if (sg == 0u) {
-    const float v0 = candV[lane], v1 = candV[lane + 32u];
-    const uint i0 = candI[lane], i1 = candI[lane + 32u];
-    bool t0 = false, t1 = false;
-    float chosenV[8];
-    uint chosenI[8];
-    for (uint r = 0; r < kPmTopK; ++r) {
-      const float c0 = t0 ? -INFINITY : v0;
-      const float c1 = t1 ? -INFINITY : v1;
-      const float best = c0 >= c1 ? c0 : c1;
-      const uint bestIdx = (c0 > c1 || (c0 == c1 && i0 < i1)) ? i0 : i1;
-      const float m = simd_max(best);
-      const uint idx = simd_min(best == m ? bestIdx : 0xFFFFFFFFu);
-      chosenV[r] = m;
-      chosenI[r] = idx;
-      if (i0 == idx) t0 = true;
-      if (i1 == idx) t1 = true;
+  // Contiguous 8 experts per lane so lowest winning lane strictly means lowest expert id.
+  device const float4 *lr4 = reinterpret_cast<device const float4 *>(logits + ulong(row) * kPmExperts);
+  const float4 lo = lr4[lane * 2u];
+  const float4 hi = lr4[lane * 2u + 1u];
+  float s[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+  float chosenV[kPmTopK];
+  uint chosenI[kPmTopK];
+#pragma unroll
+  for (uint r = 0u; r < kPmTopK; ++r) {
+    float best = s[0];
+    uint bestSlot = 0u;
+#pragma unroll
+    for (uint k = 1u; k < 8u; ++k) {
+      if (s[k] > best) {
+        best = s[k];
+        bestSlot = k;
+      }
     }
-    if (lane == 0u) {
-      float gate = 0.f;
-      for (uint k = 0; k < 8u; ++k) gate += scratch[k];
-      sharedGate[row] = pm_sigm(gate);
-      const float lmax = chosenV[0];
-      float ev[8], sum = 0.f;
-      for (uint r = 0; r < kPmTopK; ++r) ev[r] = fast::exp2((chosenV[r] - lmax) * kPmLog2e), sum += ev[r];
-      for (uint r = 0; r < kPmTopK; ++r) ids[ulong(row) * kPmTopK + r] = chosenI[r], weights[ulong(row) * kPmTopK + r] = ev[r] / sum;
+    const float m = simd_max(best);
+    const uint winLane = min(uint(ctz(uint(static_cast<simd_vote::vote_t>(simd_ballot(best == m))))), 31u);
+    const uint winSlot = simd_shuffle(bestSlot, winLane);
+    chosenV[r] = m;
+    chosenI[r] = winLane * 8u + winSlot;
+    if (lane == winLane) {
+#pragma unroll
+      for (uint k = 0u; k < 8u; ++k)
+        if (k == bestSlot) s[k] = -INFINITY;
+    }
+  }
+  if (lane == 0u) {
+    const float lmax = chosenV[0];
+    float ev[kPmTopK], sum = 0.f;
+#pragma unroll
+    for (uint r = 0u; r < kPmTopK; ++r) ev[r] = fast::exp2((chosenV[r] - lmax) * kPmLog2e), sum += ev[r];
+    const float inv = 1.f / sum;
+#pragma unroll
+    for (uint r = 0u; r < kPmTopK; ++r) {
+      ids[ulong(row) * kPmTopK + r] = chosenI[r];
+      weights[ulong(row) * kPmTopK + r] = ev[r] * inv;
     }
   }
 }
@@ -203,7 +210,7 @@ kernel void prefill_moe_group(device const uint *ids [[buffer(0)]], device uint 
     tileBuf[kPrefillTileCount] = n16 + n32;
     tileBuf[kPrefillTileR16Count] = n16;
     tileBuf[kPrefillTileR32Args + 0u] = 16u; tileBuf[kPrefillTileR32Args + 1u] = n32; tileBuf[kPrefillTileR32Args + 2u] = 1u;
-    tileBuf[kPrefillTileR32Args + 3u] = 32u; tileBuf[kPrefillTileR32Args + 4u] = n32; tileBuf[kPrefillTileR32Args + 5u] = 1u;
+    tileBuf[kPrefillTileR32Args + 3u] = 8u; tileBuf[kPrefillTileR32Args + 4u] = n32; tileBuf[kPrefillTileR32Args + 5u] = 1u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint n16All = gN16[0];
@@ -333,6 +340,8 @@ inline void prefill_moe_gu_silu_impl(device const uchar *gp0, device const uchar
       for (ushort j = 0; j < 4; ++j) sm[j] = F::loadMeta(um2 + 8u * j * F::MB);
       for (uint jg = 0; jg < 8u; ++jg) {
         const uint g = u * 8u + jg;
+        const uint4 v0 = x00[g * 4u];
+        const uint4 v1 = x01[g * 4u];
         device const uchar *g0 = c0 + ulong(g) * kPmTileRows * F::P0;
         device const uchar *g1 = c1 + ulong(g) * kPmTileRows * F::P1;
 #pragma unroll
@@ -343,8 +352,6 @@ inline void prefill_moe_gu_silu_impl(device const uchar *gp0, device const uchar
           for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
         }
         {
-          const uint4 v0 = x00[g * 4u];
-          const uint4 v1 = x01[g * 4u];
           const bfloat4 a0 = as_type<bfloat4>(v0.xy), a1 = as_type<bfloat4>(v1.xy);
 #pragma unroll
           for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a1[i];
@@ -487,31 +494,45 @@ kernel void prefill_moe_gu_silu_r16(device const uchar *gp0 [[buffer(0)]], devic
 }
 
 // 5. Routed Down on execution_simdgroup matmul2d(16, 32, 16) reading contiguous expActBf directly!
-// Indirect grid: (32, nTiles, 1), Group: (64 = 2 SGs per 64-col tile of 2048 cols).
-template <uint TD, uint SG_PER_TG, bool HAS_M1>
+// Indirect grid: (8, nTiles, 1), Group: (64 = 2 SGs walking 4 consecutive 64-col tiles = 256 cols/TG).
+// When Q8_OUT=true, quantizes each 32-col row tile directly to Q8_0 (char4 + float scale), cutting
+// expOut DRAM traffic across moe_down + moe_combine_hc_norm by 44% (64 -> 36 MiB/chunk).
+template <uint TD, uint SG_PER_TG, uint COL_TILES, bool HAS_M1, bool Q8_OUT = false>
 inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *dp1, device const uchar *dm,
                                   device const bfloat *actBf, device const uint *expSlots,
                                   device const uint *tileBuf, device bfloat *expOutBf,
-                                  uint2 tg, uint sg, uint lane) {
+                                  uint2 tg, uint sg, uint lane,
+                                  device char *expOutI8 = nullptr, device float *expOutSc = nullptr) {
   using F = IqFmtTraits<TD>;
   const uint tIdx = HAS_M1 ? (tileBuf[kPrefillTileR16Count] + tg.y) : tg.y;
   const uint base = kPrefillTileHeader + tIdx * 3u;
   const uint expert = tileBuf[base + 0u];
   const uint start = tileBuf[base + 1u];
   const uint nRows = tileBuf[base + 2u];
-  const uint col0 = (tg.x * SG_PER_TG + sg) * 32u;
   const ushort2 coord = pm_lane_quad(ushort(lane));
+  auto storeQ8 = [&](uint slot, uint col0, float4 a, float4 b) __attribute__((always_inline)) {
+    const float4 aa = fabs(a), ab = fabs(b);
+    float m = max(max(max(aa.x, aa.y), max(aa.z, aa.w)), max(max(ab.x, ab.y), max(ab.z, ab.w)));
+    m = max(m, simd_shuffle_xor(m, 1));
+    m = max(m, simd_shuffle_xor(m, 8));
+    uint fin = (all(isfinite(a)) && all(isfinite(b))) ? 1u : 0u;
+    fin &= simd_shuffle_xor(fin, 1);
+    fin &= simd_shuffle_xor(fin, 8);
+    const bool coded = (fin != 0u) && (m > 0x1p-100f);
+    const float inv = coded ? precise::divide(127.0f, m) : 0.0f;
+    const float sc = coded ? precise::divide(m, 127.0f) : 0.0f;
+    device char *dst = expOutI8 + ulong(slot) * kPmHidden + col0 + coord.x;
+    *reinterpret_cast<device char4 *>(dst) = char4(clamp(rint(a * inv), -127.0f, 127.0f));
+    *reinterpret_cast<device char4 *>(dst + 16u) = char4(clamp(rint(b * inv), -127.0f, 127.0f));
+    if ((lane & 9u) == 0u)
+      expOutSc[ulong(slot) * (kPmHidden >> 5) + (col0 >> 5)] = fin ? sc : as_type<float>(0x7fc00000u);
+  };
   const ushort l = coord.x >> 2;
   const bool hasM1 = HAS_M1 && (nRows > 16u);
+  const bool gt8 = nRows > 8u, gt24 = HAS_M1 && (nRows > 24u);
 
   constexpr uint G = kPmInter >> 5; // 16
   constexpr uint U = kPmInter >> 8; // 2
-  const ulong tileIdx = ulong(expert) * (kPmHidden >> 6) + (col0 >> 6);
-  const uint rowInTile = (col0 & 63u) + coord.y;
-
-  device const uchar *c0 = dp0 + (tileIdx * G * kPmTileRows + rowInTile) * F::P0;
-  device const uchar *c1 = dp1 + (tileIdx * G * kPmTileRows + rowInTile) * F::P1;
-  device const uchar *cm = dm  + (tileIdx * U * kPmTileRows + rowInTile) * F::MB;
 
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
                                             matmul2d_descriptor::mode::multiply_accumulate);
@@ -519,118 +540,145 @@ inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *d
   auto rA = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto rB = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto left = op.template get_left_input_cooperative_tensor<bfloat, half, float>();
-  auto acc0 = op.template get_destination_cooperative_tensor<decltype(left), decltype(rA), float>();
-  auto acc1 = op.template get_destination_cooperative_tensor<decltype(left), decltype(rA), float>();
-#pragma unroll
-  for (ushort e = 0; e < 16; ++e) {
-    acc0[e] = 0.f;
-    if constexpr (HAS_M1) acc1[e] = 0.f;
-  }
 
   device const bfloat *x0 = actBf + ulong(start) * kPmInter;
-  const bool gt8 = nRows > 8u, gt24 = HAS_M1 && (nRows > 24u);
   device const uint4 *p00 = (device const uint4 *)(x0 + ulong(min(uint(coord.y), nRows - 1u)) * kPmInter + 2u * coord.x);
   device const uint4 *p01 = (device const uint4 *)(x0 + ulong(min(uint(coord.y) + 8u, nRows - 1u)) * kPmInter + 2u * coord.x);
   device const uint4 *p10 = (device const uint4 *)(x0 + ulong(min(uint(coord.y) + 16u, nRows - 1u)) * kPmInter + 2u * coord.x);
   device const uint4 *p11 = (device const uint4 *)(x0 + ulong(min(uint(coord.y) + 24u, nRows - 1u)) * kPmInter + 2u * coord.x);
-  if constexpr (!HAS_M1) {
-    if (!gt8) {
-      for (uint u = 0; u < U; ++u) {
-        typename F::SuperMeta sm[4];
-        device const uchar *um = cm + ulong(u) * kPmTileRows * F::MB;
+
+  for (uint ct = 0u; ct < COL_TILES; ++ct) {
+    const uint col0 = ((tg.x * COL_TILES + ct) * SG_PER_TG + sg) * 32u;
+    const ulong tileIdx = ulong(expert) * (kPmHidden >> 6) + (col0 >> 6);
+    const uint rowInTile = (col0 & 63u) + coord.y;
+
+    device const uchar *c0 = dp0 + (tileIdx * G * kPmTileRows + rowInTile) * F::P0;
+    device const uchar *c1 = dp1 + (tileIdx * G * kPmTileRows + rowInTile) * F::P1;
+    device const uchar *cm = dm  + (tileIdx * U * kPmTileRows + rowInTile) * F::MB;
+
+    auto acc0 = op.template get_destination_cooperative_tensor<decltype(left), decltype(rA), float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<decltype(left), decltype(rA), float>();
 #pragma unroll
-        for (ushort j = 0; j < 4; ++j) sm[j] = F::loadMeta(um + 8u * j * F::MB);
-        for (uint jg = 0; jg < 8u; ++jg) {
-          const uint g = u * 8u + jg;
-          device const uchar *g0 = c0 + ulong(g) * kPmTileRows * F::P0;
-          device const uchar *g1 = c1 + ulong(g) * kPmTileRows * F::P1;
-#pragma unroll
-          for (ushort j = 0; j < 4; ++j) {
-            half4 lo, hi;
-            F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
-#pragma unroll
-            for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
-          }
-          const uint4 v0 = p00[g * 4u];
-          const bfloat4 a0 = as_type<bfloat4>(v0.xy);
-#pragma unroll
-          for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a0[i];
-          op.run(left, rA, acc0);
-          const bfloat4 b0 = as_type<bfloat4>(v0.zw);
-#pragma unroll
-          for (ushort i = 0; i < 4; ++i) left[i] = b0[i], left[4u + i] = b0[i];
-          op.run(left, rB, acc0);
-        }
-      }
-      const uint r0 = coord.y;
-      if (r0 < nRows) {
-        device bfloat *dst = expOutBf + ulong(expSlots[start + r0]) * kPmHidden + col0 + coord.x;
-        *(device bfloat4 *)dst = bfloat4(bfloat(acc0[0]), bfloat(acc0[1]), bfloat(acc0[2]), bfloat(acc0[3]));
-        *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(acc0[8]), bfloat(acc0[9]), bfloat(acc0[10]), bfloat(acc0[11]));
-      }
-      return;
+    for (ushort e = 0; e < 16; ++e) {
+      acc0[e] = 0.f;
+      if constexpr (HAS_M1) acc1[e] = 0.f;
     }
-  }
-  for (uint u = 0; u < U; ++u) {
-    typename F::SuperMeta sm[4];
-    device const uchar *um = cm + ulong(u) * kPmTileRows * F::MB;
+
+    if constexpr (!HAS_M1) {
+      if (!gt8) {
+        for (uint u = 0; u < U; ++u) {
+          typename F::SuperMeta sm[4];
+          device const uchar *um = cm + ulong(u) * kPmTileRows * F::MB;
 #pragma unroll
-    for (ushort j = 0; j < 4; ++j) sm[j] = F::loadMeta(um + 8u * j * F::MB);
-    for (uint jg = 0; jg < 8u; ++jg) {
-      const uint g = u * 8u + jg;
-      device const uchar *g0 = c0 + ulong(g) * kPmTileRows * F::P0;
-      device const uchar *g1 = c1 + ulong(g) * kPmTileRows * F::P1;
+          for (ushort j = 0; j < 4; ++j) sm[j] = F::loadMeta(um + 8u * j * F::MB);
+          for (uint jg = 0; jg < 8u; ++jg) {
+            const uint g = u * 8u + jg;
+            device const uchar *g0 = c0 + ulong(g) * kPmTileRows * F::P0;
+            device const uchar *g1 = c1 + ulong(g) * kPmTileRows * F::P1;
 #pragma unroll
-      for (ushort j = 0; j < 4; ++j) {
-        half4 lo, hi;
-        F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
+            for (ushort j = 0; j < 4; ++j) {
+              half4 lo, hi;
+              F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
 #pragma unroll
-        for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
+              for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
+            }
+            const uint4 v0 = p00[g * 4u];
+            const bfloat4 a0 = as_type<bfloat4>(v0.xy);
+#pragma unroll
+            for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a0[i];
+            op.run(left, rA, acc0);
+            const bfloat4 b0 = as_type<bfloat4>(v0.zw);
+#pragma unroll
+            for (ushort i = 0; i < 4; ++i) left[i] = b0[i], left[4u + i] = b0[i];
+            op.run(left, rB, acc0);
+          }
+        }
+        const uint r0 = coord.y;
+        if (r0 < nRows) {
+          const uint slot = expSlots[start + r0];
+          if constexpr (Q8_OUT) {
+            storeQ8(slot, col0, float4(acc0[0], acc0[1], acc0[2], acc0[3]),
+                    float4(acc0[8], acc0[9], acc0[10], acc0[11]));
+          } else {
+            device bfloat *dst = expOutBf + ulong(slot) * kPmHidden + col0 + coord.x;
+            *(device bfloat4 *)dst = bfloat4(bfloat(acc0[0]), bfloat(acc0[1]), bfloat(acc0[2]), bfloat(acc0[3]));
+            *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(acc0[8]), bfloat(acc0[9]), bfloat(acc0[10]), bfloat(acc0[11]));
+          }
+        }
+        continue;
       }
-      {
+    }
+    for (uint u = 0; u < U; ++u) {
+      typename F::SuperMeta sm[4];
+      device const uchar *um = cm + ulong(u) * kPmTileRows * F::MB;
+#pragma unroll
+      for (ushort j = 0; j < 4; ++j) sm[j] = F::loadMeta(um + 8u * j * F::MB);
+      for (uint jg = 0; jg < 8u; ++jg) {
+        const uint g = u * 8u + jg;
         const uint4 v0 = p00[g * 4u];
         const uint4 v1 = p01[g * 4u];
-        const bfloat4 a0 = as_type<bfloat4>(v0.xy), a1 = as_type<bfloat4>(v1.xy);
+        device const uchar *g0 = c0 + ulong(g) * kPmTileRows * F::P0;
+        device const uchar *g1 = c1 + ulong(g) * kPmTileRows * F::P1;
 #pragma unroll
-        for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a1[i];
-        op.run(left, rA, acc0);
-        const bfloat4 b0 = as_type<bfloat4>(v0.zw), b1 = as_type<bfloat4>(v1.zw);
+        for (ushort j = 0; j < 4; ++j) {
+          half4 lo, hi;
+          F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
 #pragma unroll
-        for (ushort i = 0; i < 4; ++i) left[i] = b0[i], left[4u + i] = b1[i];
-        op.run(left, rB, acc0);
-      }
-      if constexpr (HAS_M1) {
-        if (hasM1) {
-          const uint4 v0 = p10[g * 4u];
-          const uint4 v1 = gt24 ? p11[g * 4u] : v0;
+          for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
+        }
+        {
           const bfloat4 a0 = as_type<bfloat4>(v0.xy), a1 = as_type<bfloat4>(v1.xy);
 #pragma unroll
           for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a1[i];
-          op.run(left, rA, acc1);
+          op.run(left, rA, acc0);
           const bfloat4 b0 = as_type<bfloat4>(v0.zw), b1 = as_type<bfloat4>(v1.zw);
 #pragma unroll
           for (ushort i = 0; i < 4; ++i) left[i] = b0[i], left[4u + i] = b1[i];
-          op.run(left, rB, acc1);
+          op.run(left, rB, acc0);
+        }
+        if constexpr (HAS_M1) {
+          if (hasM1) {
+            const uint4 v0 = p10[g * 4u];
+            const uint4 v1 = gt24 ? p11[g * 4u] : v0;
+            const bfloat4 a0 = as_type<bfloat4>(v0.xy), a1 = as_type<bfloat4>(v1.xy);
+#pragma unroll
+            for (ushort i = 0; i < 4; ++i) left[i] = a0[i], left[4u + i] = a1[i];
+            op.run(left, rA, acc1);
+            const bfloat4 b0 = as_type<bfloat4>(v0.zw), b1 = as_type<bfloat4>(v1.zw);
+#pragma unroll
+            for (ushort i = 0; i < 4; ++i) left[i] = b0[i], left[4u + i] = b1[i];
+            op.run(left, rB, acc1);
+          }
         }
       }
     }
-  }
 
-  const auto writeHalf = [&](uint rOff, thread const decltype(acc0) &ac) {
-    const uint r0 = rOff + coord.y, r1 = r0 + 8u;
-    if (r0 < nRows) {
-      device bfloat *dst = expOutBf + ulong(expSlots[start + r0]) * kPmHidden + col0 + coord.x;
-      *(device bfloat4 *)dst = bfloat4(bfloat(ac[0]), bfloat(ac[1]), bfloat(ac[2]), bfloat(ac[3]));
-      *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(ac[8]), bfloat(ac[9]), bfloat(ac[10]), bfloat(ac[11]));
-    }
-    if (r1 < nRows) {
-      device bfloat *dst = expOutBf + ulong(expSlots[start + r1]) * kPmHidden + col0 + coord.x;
-      *(device bfloat4 *)dst = bfloat4(bfloat(ac[4]), bfloat(ac[5]), bfloat(ac[6]), bfloat(ac[7]));
-      *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(ac[12]), bfloat(ac[13]), bfloat(ac[14]), bfloat(ac[15]));
-    }
-  };
-  writeHalf(0u, acc0);
-  if constexpr (HAS_M1) if (hasM1) writeHalf(16u, acc1);
+    const auto writeHalf = [&](uint rOff, thread const decltype(acc0) &ac) {
+      const uint r0 = rOff + coord.y, r1 = r0 + 8u;
+      if (r0 < nRows) {
+        const uint slot = expSlots[start + r0];
+        if constexpr (Q8_OUT) {
+          storeQ8(slot, col0, float4(ac[0], ac[1], ac[2], ac[3]), float4(ac[8], ac[9], ac[10], ac[11]));
+        } else {
+          device bfloat *dst = expOutBf + ulong(slot) * kPmHidden + col0 + coord.x;
+          *(device bfloat4 *)dst = bfloat4(bfloat(ac[0]), bfloat(ac[1]), bfloat(ac[2]), bfloat(ac[3]));
+          *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(ac[8]), bfloat(ac[9]), bfloat(ac[10]), bfloat(ac[11]));
+        }
+      }
+      if (r1 < nRows) {
+        const uint slot = expSlots[start + r1];
+        if constexpr (Q8_OUT) {
+          storeQ8(slot, col0, float4(ac[4], ac[5], ac[6], ac[7]), float4(ac[12], ac[13], ac[14], ac[15]));
+        } else {
+          device bfloat *dst = expOutBf + ulong(slot) * kPmHidden + col0 + coord.x;
+          *(device bfloat4 *)dst = bfloat4(bfloat(ac[4]), bfloat(ac[5]), bfloat(ac[6]), bfloat(ac[7]));
+          *(device bfloat4 *)(dst + 16u) = bfloat4(bfloat(ac[12]), bfloat(ac[13]), bfloat(ac[14]), bfloat(ac[15]));
+        }
+      }
+    };
+    writeHalf(0u, acc0);
+    if constexpr (HAS_M1) if (hasM1) writeHalf(16u, acc1);
+  }
 }
 
 template <uint TD>
@@ -640,7 +688,7 @@ kernel void prefill_moe_down(device const uchar *dp0 [[buffer(0)]], device const
                              device bfloat *expOutBf [[buffer(6)]],
                              uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
-  prefill_moe_down_impl<TD, 2u, true>(dp0, dp1, dm, actBf, expSlots, tileBuf, expOutBf, tg, sg, lane);
+  prefill_moe_down_impl<TD, 2u, 4u, true>(dp0, dp1, dm, actBf, expSlots, tileBuf, expOutBf, tg, sg, lane);
 }
 
 template <uint TD>
@@ -650,7 +698,7 @@ kernel void prefill_moe_down_r16(device const uchar *dp0 [[buffer(0)]], device c
                                  device bfloat *expOutBf [[buffer(6)]],
                                  uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
-  prefill_moe_down_impl<TD, 2u, false>(dp0, dp1, dm, actBf, expSlots, tileBuf, expOutBf, tg, sg, lane);
+  prefill_moe_down_impl<TD, 2u, 1u, false>(dp0, dp1, dm, actBf, expSlots, tileBuf, expOutBf, tg, sg, lane);
 }
 
 // 6. Combine routed expert outputs + shared expert output -> branchBf [rows][2048].
@@ -704,3 +752,38 @@ DEF_PMGU(22, 22)
 DEF_PMDN(18)
 DEF_PMDN(21)
 DEF_PMDN(22)
+
+template <uint TD>
+kernel void prefill_moe_down_q8(device const uchar *dp0 [[buffer(0)]], device const uchar *dp1 [[buffer(1)]],
+                                device const uchar *dm [[buffer(2)]], device const bfloat *actBf [[buffer(3)]],
+                                device const uint *expSlots [[buffer(4)]], device const uint *tileBuf [[buffer(5)]],
+                                device char *expOutI8 [[buffer(6)]],
+                                uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+  device float *expOutSc = reinterpret_cast<device float *>(expOutI8 + ulong(2048u) * kPmTopK * kPmHidden);
+  prefill_moe_down_impl<TD, 2u, 4u, true, true>(dp0, dp1, dm, actBf, expSlots, tileBuf, nullptr, tg, sg, lane,
+                                                expOutI8, expOutSc);
+}
+
+template <uint TD>
+kernel void prefill_moe_down_q8_r16(device const uchar *dp0 [[buffer(0)]], device const uchar *dp1 [[buffer(1)]],
+                                    device const uchar *dm [[buffer(2)]], device const bfloat *actBf [[buffer(3)]],
+                                    device const uint *expSlots [[buffer(4)]], device const uint *tileBuf [[buffer(5)]],
+                                    device char *expOutI8 [[buffer(6)]],
+                                    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+  device float *expOutSc = reinterpret_cast<device float *>(expOutI8 + ulong(2048u) * kPmTopK * kPmHidden);
+  prefill_moe_down_impl<TD, 2u, 1u, false, true>(dp0, dp1, dm, actBf, expSlots, tileBuf, nullptr, tg, sg, lane,
+                                                 expOutI8, expOutSc);
+}
+
+#define DEF_PMDN_Q8(TD) \
+  template [[host_name("prefill_moe_down_q8_" #TD)]] kernel void prefill_moe_down_q8<TD>( \
+  device const uchar*, device const uchar*, device const uchar*, \
+  device const bfloat*, device const uint*, device const uint*, device char*, uint2, uint, uint); \
+  template [[host_name("prefill_moe_down_q8_r16_" #TD)]] kernel void prefill_moe_down_q8_r16<TD>( \
+  device const uchar*, device const uchar*, device const uchar*, \
+  device const bfloat*, device const uint*, device const uint*, device char*, uint2, uint, uint);
+DEF_PMDN_Q8(18)
+DEF_PMDN_Q8(21)
+DEF_PMDN_Q8(22)

@@ -83,10 +83,15 @@ using Routes = std::vector<std::array<std::array<uint32_t, 8>, Engine::kLayers>>
 // The last layer keeps its own: it runs for the last token alone, on the kernels that decode.
 uint32_t ingestPinned(Engine &eng, Prefill &pf, const std::vector<uint32_t> &tokens, uint32_t chunkSize,
                       const Routes &routes) {
-  uint32_t pos = 0, layer = 0, others = 0;
+  uint32_t pos = 0, layer = 0, others = 0, chunkRows = 0;
   eng.gpu().afterDispatch = [&](const std::string &kernel, std::initializer_list<BufView> buffers, MTLSize grid) {
+    if (kernel == "prefill_hc_norm_q8_codes" || kernel == "prefill_hc_norm_q8" ||
+        kernel == "prefill_hc_norm_f32" || kernel == "prefill_moe_combine_hc_norm_q8_codes") {
+      chunkRows = uint32_t(grid.width);
+      return;
+    }
     if (kernel != "prefill_moe_route") return;
-    const uint32_t rows = uint32_t(grid.width);
+    const uint32_t rows = chunkRows;
     const auto *logits = reinterpret_cast<const float *>(buffers.begin()[0].host);
     auto *ids = reinterpret_cast<uint32_t *>(buffers.begin()[3].host);
     auto *weights = reinterpret_cast<float *>(buffers.begin()[4].host);

@@ -255,9 +255,98 @@ kernel void prefill_qsa_score(device bfloat *qBf [[buffer(0)]], device const bfl
   }
 }
 
-// 6. Exact deterministic 3-pass MSB radix select for top-512 blocks per row.
-//    Grid: (rows), Group: (256). Output: selected[row][512] uint (ties broken by smaller block index).
-kernel void prefill_qsa_select(device const float *scores [[buffer(0)]], device uint *selected [[buffer(1)]],
+// 6. Fast deterministic 12-bit MSB radix select with parallel prefix threshold search and
+//    threadgroup candidate gather (modelled on Splash's block_indexer_select).
+//    Output: mask[row][maskWords] uint32 bitmap of the exact top-512 complete blocks
+//    (ties broken by smaller block index).
+constant constexpr uint kPqSelectBits = 12u;
+constant constexpr uint kPqSelectThreads = 256u;
+constant constexpr uint kPqCandidates = 1920u;
+
+struct PqThreshold {
+  uint bin;
+  uint wanted;
+  uint all;
+  uint count;
+};
+
+struct PqSelectScratch {
+  atomic_uint hist[1u << kPqSelectBits]; // 16384 B
+  uint2 candidates[kPqCandidates];       // 15360 B
+  atomic_uint candCount;                 // 4 B
+  uint simdCounts[kPqSelectThreads / 32u]; // 32 B
+  PqThreshold threshold;                 // 16 B
+};
+static_assert(sizeof(PqSelectScratch) <= 32768, "PqSelectScratch must fit in 32 KiB TG memory");
+
+inline uint pq_score_bits(float s) { return s > 0.f ? as_type<uint>(s) : 0u; }
+
+inline void pq_threshold(threadgroup PqSelectScratch &x, uint bins, uint wanted, uint tid, uint lane, uint sg) {
+  constexpr uint kRun = (1u << kPqSelectBits) / kPqSelectThreads; // 16
+  uint run[kRun];
+  uint local = 0u;
+  for (uint j = 0u; j < kRun; ++j) {
+    const uint below = tid * kRun + j;
+    run[j] = below < bins ? atomic_load_explicit(&x.hist[bins - 1u - below], memory_order_relaxed) : 0u;
+    local += run[j];
+  }
+  const uint incl = simd_prefix_inclusive_sum(local);
+  if (lane == 31u) x.simdCounts[sg] = incl;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint above = incl - local;
+  for (uint g = 0u; g < sg; ++g) above += x.simdCounts[g];
+  if (above < wanted && above + local >= wanted) {
+    for (uint j = 0u; j < kRun; ++j) {
+      if (above + run[j] >= wanted) {
+        x.threshold = {bins - 1u - (tid * kRun + j), wanted - above, run[j] == wanted - above ? 1u : 0u, run[j]};
+        break;
+      }
+      above += run[j];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline void pq_fast_threshold(threadgroup PqSelectScratch &x, uint bins, uint wanted, uint tid, uint lane, uint sg) {
+  const uint cnt = tid < bins ? atomic_load_explicit(&x.hist[bins - 1u - tid], memory_order_relaxed) : 0u;
+  const uint incl = simd_prefix_inclusive_sum(cnt);
+  if (lane == 31u) x.simdCounts[sg] = incl;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint above = incl - cnt;
+  for (uint g = 0u; g < sg; ++g) above += x.simdCounts[g];
+  if (above < wanted && above + cnt >= wanted)
+    x.threshold = {bins - 1u - tid, wanted - above, cnt == wanted - above ? 1u : 0u, cnt};
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <bool Ties>
+inline void pq_candidate_passes(threadgroup const uint2 *cands, uint count, int high, uint equal, uint equalMask,
+                                thread uint &prefix, thread uint &prefixMask, thread uint &wanted, thread bool &all,
+                                threadgroup PqSelectScratch &x, uint tid, uint lane, uint sg) {
+  constexpr uint kBits = 8u;
+  for (; high >= 0 && !all; high -= int(kBits)) {
+    const uint width = min(kBits, uint(high) + 1u);
+    const uint shift = uint(high) + 1u - width;
+    const uint bins = 1u << width;
+    if (tid < bins) atomic_store_explicit(&x.hist[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < count; i += kPqSelectThreads) {
+      const uint2 c = cands[i];
+      const uint key = Ties ? (0x7FFFFFFFu - c.y) : c.x;
+      if ((c.x & equalMask) == equal && (key & prefixMask) == prefix)
+        atomic_fetch_add_explicit(&x.hist[(key >> shift) & (bins - 1u)], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    pq_fast_threshold(x, bins, wanted, tid, lane, sg);
+    prefix |= x.threshold.bin << shift;
+    prefixMask |= (bins - 1u) << shift;
+    wanted = x.threshold.wanted;
+    all = x.threshold.all != 0u;
+  }
+}
+
+// Grid: (rows), Group: (256).
+kernel void prefill_qsa_select(device const float *scores [[buffer(0)]], device uint *mask [[buffer(1)]],
                                constant PrefillQsaArgs &a [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]]) {
@@ -266,98 +355,436 @@ kernel void prefill_qsa_select(device const float *scores [[buffer(0)]], device 
   if (complete <= kPqTopK) return;
 
   device const float *rowS = scores + ulong(row) * a.scoreStride;
-  device uint *out = selected + ulong(row) * kPqTopK;
+  device uint *outBits = mask + ulong(row) * a.maskWords;
+  const uint words = min(a.maskWords, (complete + 31u) >> 5);
+  constexpr uint kBins = 1u << kPqSelectBits;
+  constexpr uint kShift0 = 31u - kPqSelectBits;
+  constexpr uint kSimdgroups = kPqSelectThreads / 32u;
 
-  threadgroup atomic_uint hist[2048]; // 8 KB
-  threadgroup uint sTot[8], eTot[8];
-  threadgroup uint shNeed;
-  threadgroup uint shPrefix;
+  threadgroup PqSelectScratch x;
+  for (uint i = tid; i < kBins; i += kPqSelectThreads) atomic_store_explicit(&x.hist[i], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  uint prefix = 0u;
-  uint need = kPqTopK;
-  // Pass 0: bits [31..21] (2048 bins); Pass 1: bits [20..10] (2048 bins); Pass 2: bits [9..0] (1024 bins).
-  const uint shifts[3] = {21u, 10u, 0u};
-  const uint nBins[3] = {2048u, 2048u, 1024u};
-  const uint binMasks[3] = {2047u, 2047u, 1023u};
-  const uint pMasks[3] = {0u, 0xFFE00000u, 0xFFFFFC00u};
+  for (uint b = tid; b < complete; b += kPqSelectThreads) {
+    const uint v = pq_score_bits(rowS[b]);
+    atomic_fetch_add_explicit(&x.hist[(v >> kShift0) & (kBins - 1u)], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint pass = 0; pass < 3u; ++pass) {
-    const uint nb = nBins[pass];
-    const uint sh = shifts[pass];
-    const uint bm = binMasks[pass];
-    const uint pm = pMasks[pass];
-    for (uint i = tid; i < nb; i += 256u) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+  pq_threshold(x, kBins, kPqTopK, tid, lane, sg);
+  const PqThreshold th0 = x.threshold;
+  const uint bin0 = th0.bin;
+  uint prefix = bin0 << kShift0;
+  uint prefixMask = (kBins - 1u) << kShift0;
+  uint wanted = th0.wanted;
+  bool all = th0.all != 0u;
+
+  const uint per = (words + kSimdgroups - 1u) / kSimdgroups;
+  const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
+
+  if (all || th0.count <= kPqCandidates) {
+    if (!all && tid == 0u) atomic_store_explicit(&x.candCount, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint b = tid; b < complete; b += 256u) {
-      const float s = rowS[b];
-      const uint bits = s > 0.f ? as_type<uint>(s) : 0u;
-      if ((bits & pm) == prefix) {
-        const uint bin = (bits >> sh) & bm;
-        atomic_fetch_add_explicit(&hist[bin], 1u, memory_order_relaxed);
+    for (uint w = w0; w < w1; ++w) {
+      const uint b = w * 32u + lane;
+      const uint v = b < complete ? pq_score_bits(rowS[b]) : 0u;
+      const uint top = (v >> kShift0) & (kBins - 1u);
+      const bool take = b < complete && (all ? top >= bin0 : top > bin0);
+      const uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
+      if (lane == 0u) outBits[w] = word;
+      if (!all && b < complete && top == bin0) {
+        const uint idx = atomic_fetch_add_explicit(&x.candCount, 1u, memory_order_relaxed);
+        x.candidates[idx] = uint2(v, b);
       }
     }
+    if (all) return;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint count = atomic_load_explicit(&x.candCount, memory_order_relaxed);
+    pq_candidate_passes<false>(x.candidates, count, 30 - int(kPqSelectBits), 0u, 0u, prefix, prefixMask, wanted, all,
+                               x, tid, lane, sg);
+    uint earliest = 0u, earliestMask = 0u;
+    if (!all)
+      pq_candidate_passes<true>(x.candidates, count, 30, prefix, prefixMask, earliest, earliestMask, wanted, all, x,
+                                tid, lane, sg);
+    threadgroup_barrier(mem_flags::mem_device);
+    device atomic_uint *atomicBits = reinterpret_cast<device atomic_uint *>(outBits);
+    for (uint i = tid; i < count; i += kPqSelectThreads) {
+      const uint2 c = x.candidates[i];
+      const uint v = c.x & prefixMask;
+      if (v > prefix || (v == prefix && ((0x7FFFFFFFu - c.y) & earliestMask) >= earliest))
+        atomic_fetch_or_explicit(&atomicBits[c.y >> 5], 1u << (c.y & 31u), memory_order_relaxed);
+    }
+    return;
+  }
 
-    // Single-thread scan from highest bin down to find threshold bin (nb <= 2048 -> ~1 us in L1 TG).
-    if (tid == 0u) {
-      uint acc = 0u;
-      uint chosen = 0u;
-      for (int i = int(nb) - 1; i >= 0; --i) {
-        const uint c = atomic_load_explicit(&hist[i], memory_order_relaxed);
-        if (acc + c >= need) {
-          chosen = uint(i);
-          need -= acc;
-          break;
+  // Fallback when > 1920 scores share the top 12-bit bin (parallel threshold search, zero serial scan).
+  for (int high = 30 - int(kPqSelectBits); high >= 0 && !all; high -= int(kPqSelectBits)) {
+    const uint width = min(kPqSelectBits, uint(high) + 1u);
+    const uint shift = uint(high) + 1u - width;
+    const uint bins = 1u << width;
+    for (uint i = tid; i < bins; i += kPqSelectThreads) atomic_store_explicit(&x.hist[i], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = tid; b < complete; b += kPqSelectThreads) {
+      const uint v = pq_score_bits(rowS[b]);
+      if ((v & prefixMask) == prefix)
+        atomic_fetch_add_explicit(&x.hist[(v >> shift) & (bins - 1u)], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    pq_threshold(x, bins, wanted, tid, lane, sg);
+    prefix |= x.threshold.bin << shift;
+    prefixMask |= (bins - 1u) << shift;
+    wanted = x.threshold.wanted;
+    all = x.threshold.all != 0u;
+  }
+
+  uint before = 0u;
+  if (!all) {
+    uint equal = 0u;
+    for (uint w = w0; w < w1; ++w) {
+      const uint b = w * 32u + lane;
+      equal += (b < complete && (pq_score_bits(rowS[b]) & prefixMask) == prefix) ? 1u : 0u;
+    }
+    equal = simd_sum(equal);
+    if (lane == 0u) x.simdCounts[sg] = equal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint g = 0u; g < sg; ++g) before += x.simdCounts[g];
+  }
+  for (uint w = w0; w < w1; ++w) {
+    const uint b = w * 32u + lane;
+    const uint v = b < complete ? (pq_score_bits(rowS[b]) & prefixMask) : 0u;
+    const bool eq = b < complete && v == prefix;
+    const uint eqMask = uint(static_cast<simd_vote::vote_t>(simd_ballot(eq)));
+    const bool take =
+        (b < complete && v > prefix) || (eq && (all || before + popcount(eqMask & ((1u << lane) - 1u)) < wanted));
+    const uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
+    if (lane == 0u) outBits[w] = word;
+    before += popcount(eqMask);
+  }
+}
+
+// 7. Coded INT8 QSA indexer (modelled on Splash 1.9.3 block_indexer_{code,score_codes,select_codes}):
+//    Quantizes qsaIndex[0..maxComplete-1] and qsaQBf[0..rows*4-1] to INT8 with per-vector scales,
+//    scores via execution_simdgroup int8 matmul2d(16, 64, 128) into half scores, then selects exact
+//    top-512 with BF16 re-scoring of only the uncertain candidates within 4 sigma of the threshold.
+constant constexpr uint kPqCodeGroups = 32u;
+
+inline float2 pq_load_limits(device const float2 *limits, uint lane) {
+  float2 lim = 0.f;
+  for (uint i = lane; i < kPqCodeGroups; i += 32u) lim = max(lim, limits[i]);
+  return simd_max(lim);
+}
+
+inline float pq_code_unit(float2 lim, float4 scales) {
+  return max(64.f * lim.x * dot(scales, 1.f), FLT_MIN);
+}
+
+// Grid: (32), Group: (256 = 8 SGs).
+kernel void prefill_qsa_code(device const bfloat *qBf [[buffer(0)]], device const bfloat *qsaIndex [[buffer(1)]],
+                             device char4 *codes [[buffer(2)]], device float *scales [[buffer(3)]],
+                             device float2 *limits [[buffer(4)]], constant PrefillQsaArgs &a [[buffer(5)]],
+                             uint group [[threadgroup_position_in_grid]], uint groups [[threadgroups_per_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint kSgs = 8u;
+  threadgroup float2 largest[kSgs];
+  const uint blocks = a.maxComplete;
+  const uint entries = blocks + a.rows * kPqHeads;
+  const uint totalSteps = (entries + kSgs - 1u) / kSgs;
+  const uint perGrp = (totalSteps + groups - 1u) / groups;
+  const uint s0 = group * perGrp;
+  const uint s1 = min(s0 + perGrp, totalSteps);
+  float2 lim = 0.f;
+  for (uint at = s0 * kSgs + sg; at < min(s1 * kSgs, entries); at += kSgs) {
+    const bool own = at < blocks;
+    device const bfloat *src = own ? (qsaIndex + ulong(at) * kPqDim) : (qBf + ulong(at - blocks) * kPqDim);
+    const float4 x = float4(reinterpret_cast<device const bfloat4 *>(src)[lane]);
+    const float4 ax = fabs(x);
+    const float m = simd_max(max(max(ax.x, ax.y), max(ax.z, ax.w)));
+    const float inv = m > 0.f ? (127.f / m) : 0.f;
+    const float sc = m > 0.f ? (m / 127.f) : 0.f;
+    const uint to = own ? at : (a.scoreStride + at - blocks);
+    codes[ulong(to) * (kPqDim / 4u) + lane] = char4(clamp(rint(x * inv), -127.f, 127.f));
+    if (lane == 0u) scales[to] = sc;
+    if (own) lim = max(lim, float2(sc, simd_sum(dot(x, x))));
+  }
+  if (lane == 0u) largest[sg] = lim;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg > 0u) return;
+  lim = simd_max(lane < kSgs ? largest[lane] : float2(0.f));
+  if (lane == 0u) limits[group] = lim;
+}
+
+// Grid: (ceil(maxComplete / 128), ceil(rows / 64)), Group: (256 = 8 SGs).
+// Each SG computes 16 rows x 64 blocks (4 row-groups x 2 block-tiles = 64 rows x 128 blocks per TG).
+kernel void prefill_qsa_score_codes(device int8_t *codes [[buffer(0)]], device const float *scales [[buffer(1)]],
+                                    device const float2 *limits [[buffer(2)]], device half *scores [[buffer(3)]],
+                                    constant PrefillQsaArgs &a [[buffer(4)]],
+                                    uint2 tg [[threadgroup_position_in_grid]],
+                                    uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr ushort R = 16u, N = 64u, D = kPqDim, Stride = 16u, Runs = N / Stride;
+  constexpr auto desc = matmul2d_descriptor(R, N, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroup> op;
+  const uint row0 = (tg.y * 4u + (sg & 3u)) * R;
+  const uint block0 = (tg.x * 2u + (sg >> 2)) * N;
+  if (row0 >= a.rows || block0 >= a.maxComplete) return;
+  const uint complete = (a.pos0 + min(row0 + R, a.rows)) / kPqBlock;
+  if (complete <= kPqTopK || block0 >= complete) return;
+
+  const uint head0 = a.scoreStride + row0 * kPqHeads;
+  const ushort2 at = ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
+                             ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
+  const float2 lim = pq_load_limits(limits, lane);
+  float4 heads[2];
+#pragma unroll
+  for (ushort r = 0u; r < 2u; ++r) {
+    const uint rr = row0 + at.y + 8u * r;
+    if (rr < a.rows) {
+      heads[r] = *reinterpret_cast<device const float4 *>(scales + head0 + (at.y + 8u * r) * kPqHeads);
+      heads[r] /= pq_code_unit(lim, heads[r]);
+    } else {
+      heads[r] = float4(0.f);
+    }
+  }
+  auto keys = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
+  keys.load(tensor(codes + ulong(block0) * D, extents<int, D, N>(), array<int, 2>{1, int(D)}));
+  float4 sums[2][Runs];
+#pragma unroll
+  for (ushort r = 0u; r < 2u; ++r)
+#pragma unroll
+    for (ushort j = 0u; j < Runs; ++j) sums[r][j] = float4(0.f);
+
+#pragma clang loop unroll(disable)
+  for (ushort h = 0u; h < kPqHeads; ++h) {
+    auto queries = tensor(codes + ulong(head0 + h) * D, extents<int, D, R>(),
+                          array<int, 2>{1, int(kPqHeads * D)});
+    auto dots = op.template get_destination_cooperative_tensor<decltype(queries), decltype(keys), int>();
+    op.run(queries, keys, dots);
+#pragma unroll
+    for (ushort e = 0u; e < 2u * Runs; ++e) {
+      const ushort r = e / Runs, j = e % Runs;
+      const ushort i = (r / 2u) * (8u * Runs) + j * 8u + (r % 2u) * 4u;
+      sums[r][j] = fma(max(float4(dots[i], dots[i + 1u], dots[i + 2u], dots[i + 3u]), 0.f), heads[r][h], sums[r][j]);
+    }
+  }
+#pragma unroll
+  for (ushort r = 0u; r < 2u; ++r) {
+    if (row0 + at.y + 8u * r >= a.rows) continue;
+#pragma unroll
+    for (ushort j = 0u; j < Runs; ++j) {
+      const uint b = block0 + at.x + Stride * j;
+      if (b < a.scoreStride)
+        *reinterpret_cast<device half4 *>(scores + ulong(row0 + at.y + 8u * r) * a.scoreStride + b) =
+            half4(sums[r][j] * *reinterpret_cast<device const float4 *>(scales + b));
+    }
+  }
+}
+
+// Grid: (rows), Group: (256 = 8 SGs).
+kernel void prefill_qsa_select_codes(device const half *scores [[buffer(0)]], device uint *mask [[buffer(1)]],
+                                     device const bfloat *qBf [[buffer(2)]],
+                                     device const bfloat *qsaIndex [[buffer(3)]],
+                                     device const float *scales [[buffer(4)]],
+                                     device const float2 *limits [[buffer(5)]],
+                                     constant PrefillQsaArgs &a [[buffer(6)]],
+                                     uint row [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+  const uint pos = a.pos0 + row;
+  const uint complete = (pos + 1u) / kPqBlock;
+  if (complete <= kPqTopK) return;
+
+  constexpr uint kBits = 11u;
+  constexpr uint kBins = 1u << kBits;
+  constexpr uint kShift = 15u - kBits;
+  constexpr uint kSgs = kPqSelectThreads / 32u;
+
+  threadgroup PqSelectScratch x;
+  threadgroup atomic_uint certain;
+  device const half *rowS = scores + ulong(row) * a.scoreStride;
+  device uint *outBits = mask + ulong(row) * a.maskWords;
+  const uint words = min(a.maskWords, (complete + 31u) >> 5);
+
+  for (uint i = tid; i < kBins; i += kPqSelectThreads) atomic_store_explicit(&x.hist[i], 0u, memory_order_relaxed);
+  if (tid == 0u) {
+    atomic_store_explicit(&x.candCount, 0u, memory_order_relaxed);
+    atomic_store_explicit(&certain, 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint b = tid * 4u; b < complete; b += kPqSelectThreads * 4u) {
+    const ushort4 bin = (*reinterpret_cast<device const ushort4 *>(rowS + b) >> kShift) & ushort(kBins - 1u);
+#pragma unroll
+    for (uint i = 0u; i < 4u; ++i)
+      if (b + i < complete) atomic_fetch_add_explicit(&x.hist[bin[i]], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  pq_threshold(x, kBins, kPqTopK, tid, lane, sg);
+  const uint bin0 = x.threshold.bin;
+
+  device const bfloat4 *heads = reinterpret_cast<device const bfloat4 *>(qBf + ulong(row) * kPqHeads * kPqDim);
+  const float4 q0 = float4(heads[0u * (kPqDim / 4u) + lane]);
+  const float4 q1 = float4(heads[1u * (kPqDim / 4u) + lane]);
+  const float4 q2 = float4(heads[2u * (kPqDim / 4u) + lane]);
+  const float4 q3 = float4(heads[3u * (kPqDim / 4u) + lane]);
+  const float qLen = dot(q0, q0) + dot(q1, q1) + dot(q2, q2) + dot(q3, q3);
+  const float4 qSc = *reinterpret_cast<device const float4 *>(scales + a.scoreStride + row * kPqHeads);
+  const float2 lim = pq_load_limits(limits, lane);
+  const float unit = pq_code_unit(lim, qSc);
+  const float near = 4.f * sqrt((lim.x * lim.x * simd_sum(qLen) + lim.y * dot(qSc, qSc)) / 12.f) / unit;
+  const float least = float(as_type<half>(ushort(bin0 << kShift))) * (1.f - 0x1p-10f) - near;
+  const ushort hiBits = ushort(min((bin0 + 1u) << kShift, 0x7BFFu));
+  const float most = float(as_type<half>(hiBits)) * (1.f + 0x1p-10f) + near;
+
+  const uint per = (words + kSgs - 1u) / kSgs;
+  const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
+  uint above = 0u;
+  for (uint w = w0; w < w1; ++w) {
+    const uint b = w * 32u + lane;
+    const float v = b < complete ? float(rowS[b]) : -1.f;
+    const uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(b < complete && v > most)));
+    above += popcount(word);
+    if (lane == 0u) outBits[w] = word;
+    if (b >= complete || v < least || v > most) continue;
+    const uint idx = atomic_fetch_add_explicit(&x.candCount, 1u, memory_order_relaxed);
+    if (idx < kPqCandidates) x.candidates[idx].y = b;
+  }
+  if (lane == 0u) atomic_fetch_add_explicit(&certain, above, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint count = atomic_load_explicit(&x.candCount, memory_order_relaxed);
+  const uint aboveTot = atomic_load_explicit(&certain, memory_order_relaxed);
+
+  const auto exactScore = [&](uint blk) -> uint {
+    device const bfloat4 *kPtr = reinterpret_cast<device const bfloat4 *>(qsaIndex + ulong(blk) * kPqDim);
+    const float4 k = float4(kPtr[lane]);
+    const float s = (max(simd_sum(dot(q0, k)), 0.f) + max(simd_sum(dot(q1, k)), 0.f) +
+                     max(simd_sum(dot(q2, k)), 0.f) + max(simd_sum(dot(q3, k)), 0.f)) * kPqInvSqrtDim;
+    return pq_score_bits(s);
+  };
+
+  if (aboveTot < kPqTopK && aboveTot + count >= kPqTopK && count <= kPqCandidates) {
+    // Score 16 candidates per SG per iteration via BF16 matmul2d(8, 16, 32) (2 rows x 4 heads).
+    constexpr ushort M = 2u * kPqHeads, N = 16u, Slice = 32u;
+    constexpr auto desc =
+        matmul2d_descriptor(M, N, Slice, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    const ushort2 to = ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
+                               ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
+    const uint beforeRow = min(row, 1u);
+    const auto twoRows = [&](ushort slice) {
+      return tensor(const_cast<device bfloat *>(qBf + ulong(row - beforeRow) * kPqHeads * kPqDim + slice * Slice),
+                    extents<int, Slice, M>(), array<int, 2>{1, int(kPqDim)});
+    };
+    const float loVal = (least - near) * unit;
+    const float hiVal = (most + near) * unit;
+    const float stretch = float(1u << 24) / max(hiVal - loVal, FLT_MIN);
+    for (uint first = sg * N; first < count; first += kSgs * N) {
+      device const bfloat4 *k0Ptr =
+          reinterpret_cast<device const bfloat4 *>(qsaIndex + ulong(x.candidates[min(first + to.y, count - 1u)].y) * kPqDim);
+      device const bfloat4 *k1Ptr =
+          reinterpret_cast<device const bfloat4 *>(qsaIndex + ulong(x.candidates[min(first + to.y + 8u, count - 1u)].y) * kPqDim);
+      auto keys = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+      auto dots = op.template get_destination_cooperative_tensor<decltype(twoRows(0)), decltype(keys), float>();
+#pragma unroll
+      for (ushort i = 0u; i < 4u; ++i) dots[i] = 0.f;
+#pragma clang loop unroll(disable)
+      for (ushort slice = 0u; slice < kPqDim / Slice; ++slice) {
+#pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) {
+          device const bfloat4 *kp = ((e / 4u) & 1u) ? k1Ptr : k0Ptr;
+          keys[e] = kp[slice * (Slice / 4u) + (e / 8u) * 4u + (to.x / 4u)][e & 3u];
         }
-        acc += c;
+        auto left = twoRows(slice);
+        op.run(left, keys, dots);
       }
-      shPrefix = prefix | (chosen << sh);
-      shNeed = need;
+      float4 sum = max(float4(dots[0], dots[1], dots[2], dots[3]), 0.f);
+      sum += simd_shuffle_xor(sum, 2);
+      sum += simd_shuffle_xor(sum, 4);
+      const uint4 place = uint4(clamp((sum - loVal) * stretch, 0.f, float((1u << 24) - 1u)));
+#pragma unroll
+      for (ushort i = 0u; i < 4u; ++i)
+        if (to.y == beforeRow * kPqHeads && first + to.x + i < count) x.candidates[first + to.x + i].x = place[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    prefix = shPrefix;
-    need = shNeed;
+    uint wanted = kPqTopK - aboveTot;
+    bool all = (count == wanted);
+    uint prefix = 0u, prefixMask = 0u;
+    if (!all)
+      pq_candidate_passes<false>(x.candidates, count, 23, 0u, 0u, prefix, prefixMask, wanted, all, x, tid, lane, sg);
+    uint earliest = 0u, earliestMask = 0u;
+    if (!all)
+      pq_candidate_passes<true>(x.candidates, count, 30, prefix, prefixMask, earliest, earliestMask, wanted, all, x,
+                                tid, lane, sg);
+    threadgroup_barrier(mem_flags::mem_device);
+    device atomic_uint *atomicBits = reinterpret_cast<device atomic_uint *>(outBits);
+    for (uint i = tid; i < count; i += kPqSelectThreads) {
+      const uint2 c = x.candidates[i];
+      const uint v = c.x & prefixMask;
+      if (v > prefix || (v == prefix && ((0x7FFFFFFFu - c.y) & earliestMask) >= earliest))
+        atomic_fetch_or_explicit(&atomicBits[c.y >> 5], 1u << (c.y & 31u), memory_order_relaxed);
+    }
+    return;
   }
 
-  // Exact 32-bit float threshold is `prefix`, and `need` blocks with bits == prefix must be selected.
-  // Count strictly greater blocks (deterministic parallel sum).
-  uint myGt = 0u;
-  for (uint b = tid; b < complete; b += 256u) {
-    const float s = rowS[b];
-    const uint bits = s > 0.f ? as_type<uint>(s) : 0u;
-    if (bits > prefix) ++myGt;
-  }
-  const uint sgGt = simd_sum(myGt);
-  if (lane == 0u) sTot[sg] = sgGt;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint gtTotal = 0u;
-  for (uint i = 0; i < 8u; ++i) gtTotal += sTot[i];
-  const uint eqNeed = kPqTopK - gtTotal;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Deterministic zero-atomic emission in strictly ascending block-index order
-  // (all gtTotal strictly-greater blocks into [0..gtTotal), first eqNeed ties into [gtTotal..512)).
-  uint gtDone = 0u, eqDone = 0u;
-  for (uint base = 0u; base < complete; base += 256u) {
-    const uint b = base + tid;
-    const uint bits = b < complete ? (rowS[b] > 0.f ? as_type<uint>(rowS[b]) : 0u) : 0u;
-    const bool isGt = b < complete && bits > prefix;
-    const bool isEq = b < complete && bits == prefix;
-    const uint gtLoc = simd_prefix_exclusive_sum(isGt ? 1u : 0u);
-    const uint eqLoc = simd_prefix_exclusive_sum(isEq ? 1u : 0u);
-    if (lane == 31u) {
-      sTot[sg] = gtLoc + (isGt ? 1u : 0u);
-      eTot[sg] = eqLoc + (isEq ? 1u : 0u);
+  // Fallback: exact BF16 scoring + radix select over all complete blocks (skipping certain winners/losers).
+  const auto boundedScore = [&](uint blk) -> uint {
+    const float v = float(rowS[blk]);
+    if (v > most) return as_type<uint>(FLT_MAX);
+    if (v < least) return 0u;
+    return exactScore(blk);
+  };
+  uint wanted = kPqTopK;
+  bool all = false;
+  uint prefix = 0u, prefixMask = 0u;
+  for (int high = 30; high >= 0 && !all; high -= int(kPqSelectBits)) {
+    const uint width = min(kPqSelectBits, uint(high) + 1u);
+    const uint shift = uint(high) + 1u - width;
+    const uint bins = 1u << width;
+    for (uint i = tid; i < bins; i += kPqSelectThreads) atomic_store_explicit(&x.hist[i], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = sg; b < complete; b += kSgs) {
+      const uint v = boundedScore(b);
+      if (lane == 0u && (v & prefixMask) == prefix)
+        atomic_fetch_add_explicit(&x.hist[(v >> shift) & (bins - 1u)], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint sVal = lane < 8u ? sTot[lane] : 0u;
-    const uint eVal = lane < 8u ? eTot[lane] : 0u;
-    const uint gtBefore = simd_shuffle(simd_prefix_exclusive_sum(sVal), ushort(sg));
-    const uint eqBefore = simd_shuffle(simd_prefix_exclusive_sum(eVal), ushort(sg));
-    if (isGt) out[gtDone + gtBefore + gtLoc] = b;
-    if (isEq && (eqDone + eqBefore + eqLoc) < eqNeed) out[gtTotal + eqDone + eqBefore + eqLoc] = b;
-    gtDone += simd_sum(sVal);
-    eqDone += simd_sum(eVal);
+    pq_threshold(x, bins, wanted, tid, lane, sg);
+    prefix |= x.threshold.bin << shift;
+    prefixMask |= (bins - 1u) << shift;
+    wanted = x.threshold.wanted;
+    all = x.threshold.all != 0u;
+  }
+  const uint tieRun = (complete + kSgs - 1u) / kSgs;
+  const uint tieFirst = min(sg * tieRun, complete), tieEnd = min(tieFirst + tieRun, complete);
+  uint before = 0u;
+  if (!all) {
+    uint equal = 0u;
+    for (uint b = tieFirst; b < tieEnd; ++b) {
+      const uint v = boundedScore(b) & prefixMask;
+      if (lane == 0u && v == prefix) ++equal;
+    }
+    if (lane == 0u) x.simdCounts[sg] = equal;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      uint run = 0u;
+      for (uint g = 0u; g < kSgs; ++g) {
+        const uint prev = x.simdCounts[g];
+        x.simdCounts[g] = run;
+        run += prev;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    before = x.simdCounts[sg];
+  }
+  for (uint w = 0u; w < words; ++w)
+    if (tid == 0u) outBits[w] = 0u;
+  threadgroup_barrier(mem_flags::mem_device);
+  device atomic_uint *atomicBits = reinterpret_cast<device atomic_uint *>(outBits);
+  for (uint b = tieFirst; b < tieEnd; ++b) {
+    const uint v = boundedScore(b) & prefixMask;
+    if (lane == 0u && (v > prefix || (v == prefix && (all || before++ < wanted))))
+      atomic_fetch_or_explicit(&atomicBits[b >> 5], 1u << (b & 31u), memory_order_relaxed);
   }
 }
