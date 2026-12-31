@@ -105,5 +105,15 @@ int main(int argc, char **argv) {
     check(e, 16, worst);
   }
   report("states along the left-out part", worst);
+
+  Result tiny;
+  for (const float length : {1e-3f, 1e-9f, 1e-18f, 1e-30f, 1e-36f, 0.0f}) {
+    for (uint32_t r = 0; r < 16; ++r) {
+      const std::vector<float> x = leftOut(e.output, rng() % Engine::kVocab, r % 2 ? -length : length);
+      std::memcpy(e.s.xBf16.host + r * kWidth * 2, bf16ProbeBuffer(e.gpu(), x).host, kWidth * 2);
+    }
+    check(e, 16, tiny);
+  }
+  report("tiny states", tiny);
   return failures != 0;
 }

@@ -518,7 +518,8 @@ kernel void head_row_norms(device const bfloat4 *x [[buffer(0)]], device float *
     sum += dot(v, v);
   }
   sum = simd_sum(sum);
-  if (simd_is_first()) norms[row] = sqrt(sum) * 1.00001f;
+  // The squares and products of a tiny state may round to 0. Its bounds are then too high for any tile to be left out.
+  if (simd_is_first()) norms[row] = sum < 1e-12f ? 1e30f : sqrt(sum) * 1.00001f;
 }
 
 template <bool ROW8>
