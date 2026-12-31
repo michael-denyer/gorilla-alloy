@@ -90,7 +90,8 @@ int main() {
     every.rows = some.rows = kMaxVerifyRows - 1;
     every.leastEstimate = 0;
     some.leastEstimate = 0.05 * (i % 8);
-    const VerifyTree all = buildVerify(l, 5, match, acceptance, every), cut = buildVerify(l, 5, match, acceptance, some);
+    const VerifyTree all = buildVerify(l, 5, match, acceptance, every),
+                     cut = buildVerify(l, 5, match, acceptance, some);
     const size_t keep = std::count_if(all.estimates.begin(), all.estimates.end(),
                                       [&](double estimate) { return estimate >= some.leastEstimate; });
     check(all.tokens.size() == kMaxVerifyRows, "a tree without a threshold uses every row");

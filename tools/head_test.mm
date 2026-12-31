@@ -1,6 +1,6 @@
-// Checks the output head that computes no logits (Logits::None) against the full one, for the hidden states of a text and for
-// states parallel to what the head leaves out of a token's weights, where its bound is nearly the logit: both must find the
-// same best tokens, and no logit may be above its tile's bound.
+// Checks the output head that computes no logits (Logits::None) against the full one, for the hidden states of a text
+// and for states parallel to what the head leaves out of a token's weights, where its bound is nearly the logit: both
+// must find the same best tokens, and no logit may be above its tile's bound.
 #include "../src/encoder.hpp"
 #include "../src/engine.hpp"
 #include "../src/kernel_args.h"
@@ -79,8 +79,8 @@ int main(int argc, char **argv) {
   const std::vector<uint32_t> tokens = Tokenizer(e.model()).encode(text.str());
   uint32_t failures = 0;
   const auto report = [&](const char *what, const Result &r) {
-    std::printf("%-32s %4u rows, %8u tiles rescored, at most %.3f of a bound's margin used, %u failures\n", what, r.rows,
-                r.tiles, r.tightest, r.failures);
+    std::printf("%-32s %4u rows, %8u tiles rescored, at most %.3f of a bound's margin used, %u failures\n",
+                what, r.rows, r.tiles, r.tightest, r.failures);
     failures += r.failures + (r.rows == 0);
   };
 

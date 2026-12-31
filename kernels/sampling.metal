@@ -3,7 +3,7 @@
 using namespace metal;
 
 // Exact multi-row vocab-split sampling kernels for temperature / min-p / top-k / top-p.
-// Operated only when temperature > 0; temperature == 0 uses argmax_rows_v4 unchanged.
+// Operated only when temperature > 0.
 //
 // Each row's vocab is partitioned into kSampleSplits (8) contiguous chunks so both single-row
 // plain decoding and multi-row speculative verification execute the exact same reduction order

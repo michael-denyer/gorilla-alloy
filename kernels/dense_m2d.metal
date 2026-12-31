@@ -50,7 +50,8 @@ inline void store_parts(thread const Acc &acc, threadgroup float (&parts)[kSimds
   }
 }
 
-// The products of one tile's columns over one split of K: `own` is the sum of row sg (and of row sg + 8) and column `lane`.
+// The products of one tile's columns over one split of K: `own` is the sum of row sg (and of row sg + 8) and column
+// `lane`.
 template <uint TYPE, bool X_BF16, bool ROW8>
 inline void tile_sums(device const uchar *wBase, ulong p1Off, ulong metaOff, device const bfloat *xBf,
                       device const float *xF32, uint K, uint rows, uint xStride, uint splits, uint tile, uint split,
@@ -505,9 +506,9 @@ INST_M2D_TRIPLE(23, 14, 14)
 //
 // With w a token's weights, u the same weights from the upper 4 bits of their codes and x a row's hidden state,
 //   x.w <= x.u + |x| |w - u|
-// so a token whose right-hand side is below another token's logit isn't the best. head_screen computes both parts of it for
-// each tile of 32 tokens. head_seeds picks each row's tile with the highest x.u and head_rescore computes its logits.
-// head_candidates lists the tiles whose bound reaches them, and head_rescore and head_argmax finish with those.
+// so a token whose right-hand side is below another token's logit isn't the best. head_screen computes both parts of it
+// for each tile of 32 tokens. head_seeds picks each row's tile with the highest x.u and head_rescore computes its
+// logits. head_candidates lists the tiles whose bound reaches them, and head_rescore and head_argmax finish with those.
 kernel void head_row_norms(device const bfloat4 *x [[buffer(0)]], device float *norms [[buffer(1)]],
                            constant DenseM2dArgs &a [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
                            uint lane [[thread_index_in_simdgroup]]) {
@@ -528,8 +529,8 @@ kernel void head_screen(device const uchar *W [[buffer(0)]], device const bfloat
                         uint lane [[thread_index_in_simdgroup]]) {
   threadgroup m2d::FoldBuf<ROW8> fb;
   float own[ROW8 ? 1 : 2];
-  m2d::tile_sums<kQ6Upper, true, ROW8>(W, a.p1Off, a.metaOff, x, nullptr, a.K, a.rows, a.xStride, 1u, tile, 0u, sg, lane,
-                                       fb, own);
+  m2d::tile_sums<kQ6Upper, true, ROW8>(W, a.p1Off, a.metaOff, x, nullptr, a.K, a.rows, a.xStride, 1u, tile, 0u, sg,
+                                       lane, fb, own);
   const float errorNorm = errorNorms[tile * m2d::kCols + lane];
 #pragma unroll
   for (uint o = 0; o < (ROW8 ? 1u : 2u); ++o) {

@@ -36,8 +36,8 @@ struct TreePolicy {
   // best-first priority queue (0 disables prompt lookup). Defaults to the full
   // verify budget so Bayesian LookupAcceptance decides how many rows lookup earns.
   uint32_t lookupRows = kMaxVerifyRows - 1;
-  // The tree ends before a row whose estimate is lower: it would cost more time than it is likely to save. An 8-row step
-  // takes 0.65 ms a row and a cycle yields about 0.27 tokens a millisecond.
+  // The tree ends before a row whose estimate is lower: it would cost more time than it is likely to save. An 8-row
+  // step takes 0.65 ms a row and a cycle yields about 0.27 tokens a millisecond.
   double leastEstimate = 0.15;
 };
 

@@ -113,8 +113,10 @@ inline void decode_chunk<kQ6Upper>(device const uchar *g0, device const uchar *,
   const float sHi = d * float(as_type<char>(uchar(scPair >> 8)));
   // 512 + 4 * code + 1.5 as a half
   const uint4 q = (((uint4(w0) >> uint4(0, 4, 8, 12)) & 0x000F000Fu) << 3) | 0x60036003u;
-  lo = half4(half2(float2(as_type<half2>(q.x) - half2(544.0h)) * sLo), half2(float2(as_type<half2>(q.y) - half2(544.0h)) * sLo));
-  hi = half4(half2(float2(as_type<half2>(q.z) - half2(544.0h)) * sHi), half2(float2(as_type<half2>(q.w) - half2(544.0h)) * sHi));
+  lo = half4(half2(float2(as_type<half2>(q.x) - half2(544.0h)) * sLo),
+             half2(float2(as_type<half2>(q.y) - half2(544.0h)) * sLo));
+  hi = half4(half2(float2(as_type<half2>(q.z) - half2(544.0h)) * sHi),
+             half2(float2(as_type<half2>(q.w) - half2(544.0h)) * sHi));
 }
 
 template <>

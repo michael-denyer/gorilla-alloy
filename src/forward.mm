@@ -485,17 +485,16 @@ void Engine::score(Encoder &enc, uint32_t rows, Logits logits) {
   a.p1Off = output.m2d.p1Off;
   a.metaOff = output.m2d.metaOff;
   const std::string r = rows <= 8 ? "_r8" : "_r16";
-  const auto after = [](BufView v, uint64_t bytes) { return BufView{v.buffer, v.offset + bytes, v.host + bytes}; };
-  const BufView tiles = after(s.headTiles, kMaxRows * sizeof(uint32_t));
-  const BufView scores = after(s.headScores, kMaxRows * kMaxRows * sizeof(HeadScore));
+  const BufView tiles = at(s.headTiles, kMaxRows);
+  const BufView scores = at(s.headScores, kMaxRows * kMaxRows * sizeof(HeadScore) / 4);
   enc.dispatch("head_row_norms", {s.xBf16, s.headNorms}, size(rows), size(32), &a, sizeof a);
   enc.dispatch("head_screen" + r, {output.m2d.buf, s.xBf16, s.headNorms, outputErrors, s.headBounds}, size(kVocab / 32),
                size(256), &a, sizeof a);
   enc.dispatch("head_seeds", {s.headBounds, s.headTiles, s.headGroups}, size(rows), size(1024), &a, sizeof a);
   enc.dispatch("head_rescore" + r, {output.m2d.buf, s.xBf16, s.headTiles, s.headScores}, size(rows), size(256), &a,
                sizeof a);
-  enc.dispatchThreads("head_candidates", {s.headBounds, s.headScores, tiles, s.headGroups}, size(kVocab / 32), size(256),
-                      &a, sizeof a);
+  enc.dispatchThreads("head_candidates", {s.headBounds, s.headScores, tiles, s.headGroups}, size(kVocab / 32),
+                      size(256), &a, sizeof a);
   enc.dispatchIndirect("head_rescore" + r, {output.m2d.buf, s.xBf16, tiles, scores}, s.headGroups, 0, size(256), &a,
                        sizeof a);
   enc.dispatch("head_argmax", {scores, s.headGroups, s.argmax}, size(rows), size(256));

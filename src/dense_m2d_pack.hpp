@@ -210,8 +210,8 @@ inline void denseM2dPackTileRange(uint32_t type, const uint8_t *src, uint8_t *pl
   }
 }
 
-// For rows of Q6_K blocks: a bound on the length of what their codes' upper 4 bits leave out (kernels/dense_m2d.metal, "The
-// output head"). The second term covers the rounding of both sets of decoded weights and of their products with x.
+// For rows of Q6_K blocks: a bound on the length of what their codes' upper 4 bits leave out (kernels/dense_m2d.metal,
+// "The output head"). The second term covers the rounding of both sets of decoded weights and of their products with x.
 inline void q6UpperErrorNorms(const uint8_t *src, uint64_t rowBytes, uint32_t begin, uint32_t end, float *norms) {
   for (uint32_t r = begin; r < end; ++r) {
     double error = 0, length = 0;

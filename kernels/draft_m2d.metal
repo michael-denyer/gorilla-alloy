@@ -689,7 +689,7 @@ kernel void draft_accept(device const uint *argmax [[buffer(0)]], device DraftSt
   start.rows = acceptedPath(tree.rows, tree.most, tree.tokens, tree.parents, argmax, start.path);
   start.position = tree.position;
   const uint next = argmax[start.path[start.rows - 1]];
-  start.anchor = next < tree.vocab ? next : 0; // argmax_rows_v4 writes 0xFFFFFFFF when no logit is a number
+  start.anchor = next < tree.vocab ? next : 0; // the head writes 0xFFFFFFFF when no logit is a number
 }
 
 // The captures that join the context, in order, as BF16. Grid: (2560, rows) threads.

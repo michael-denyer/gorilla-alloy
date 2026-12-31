@@ -128,7 +128,6 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     const auto c0 = Clock::now();
     const DraftModel::Lattice lat = draft_.propose(next);
     const auto c1 = Clock::now();
-    const double draftSec = seconds(c0, c1);
     const LookupMatch match = (policy.lookupRows > 0 && policy.rows > 0)
                                   ? lookup.proposals(std::min(policy.lookupRows, policy.rows))
                                   : LookupMatch{};
@@ -176,7 +175,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     const auto &[path, following] = sampled;
     target_.accept(path);
     draft_.accept(step, path);
-    st.draftTime += draftSec;
+    st.draftTime += seconds(c0, c1);
     st.buildTime += seconds(c1, c2);
     st.verifyTime += seconds(c2, Clock::now());
     st.verifyGpuTime += verifyGpu;
