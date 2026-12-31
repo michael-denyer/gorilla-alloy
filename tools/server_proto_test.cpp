@@ -479,6 +479,7 @@ void testChatRequest() {
     return q4e::parseChatRequest(R"({"messages":[{"role":"user","content":)" + content + "}]" + more + "}", "m");
   };
   check("chat", parse(R"([{"type":"text","text":"a"},{"text":"b"}])").messages.at(0).content == "ab", "text parts");
+  check("chat", parse(R"([{"type":"refusal","refusal":"No."}])").messages.at(0).content == "No.", "a refusal part");
   for (const char *part : {R"({"type":"image_url","image_url":{"url":"data:x"}})", R"({"type":"text"})",
                            R"({"type":"text","text":5})", R"({"type":"input_audio","text":"a"})"})
     check("chat", refusal([&] { parse(std::string("[") + part + "]"); }) == "message content parts must be text", part);
