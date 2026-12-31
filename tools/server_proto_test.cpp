@@ -1,5 +1,6 @@
-// Deterministic randomized property tests for src/json.hpp, src/http.hpp and src/chat_reply.hpp (no model, no GPU, no
-// sockets).
+// Deterministic randomized property tests for src/json.hpp, src/http.hpp, src/chat.hpp and src/chat_reply.hpp (no model,
+// no GPU).
+#include "../src/chat.hpp"
 #include "../src/chat_reply.hpp"
 #include "../src/http.hpp"
 #include "../src/json.hpp"
@@ -11,6 +12,8 @@
 #include <exception>
 #include <random>
 #include <string>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -23,6 +26,16 @@ void fail(const char *area, const std::string &msg) {
 
 void check(const char *area, bool cond, const std::string &msg) {
   if (!cond) fail(area, msg);
+}
+
+// The message of what `read` throws, or "".
+template <class Read> std::string refusal(Read read) {
+  try {
+    read();
+  } catch (const std::exception &e) {
+    return e.what();
+  }
+  return "";
 }
 
 bool isStrictUtf8(const std::string &s) {
@@ -187,15 +200,8 @@ void testUtf8AndJsonEscape(std::mt19937_64 &rng) {
     const q4e::JsonValue v = q4e::parseJson("\"\\uD83D\\uDE80\"");
     check("parseJson", v.isString() && v.str == "\xF0\x9F\x9A\x80", "surrogate pair decode");
   }
-  {
-    bool threw = false;
-    try {
-      (void)q4e::parseJson("\"\\uD83D\"");
-    } catch (const std::exception &) {
-      threw = true;
-    }
-    check("parseJson", threw, "unpaired high surrogate must throw");
-  }
+  for (const char *half : {"\"\\uD83D\"", "\"\\uDE80\""})
+    check("parseJson", refusal([&] { (void)q4e::parseJson(half); }).starts_with("unpaired "), half);
 }
 
 void testCompleteUtf8Prefix(std::mt19937_64 &rng) {
@@ -280,7 +286,9 @@ void testChunkedDecoder(std::mt19937_64 &rng) {
             "request body exceeds maximum size");
   expectErr("chunked:too-large", "1000001\r\n", 413, "request body exceeds maximum size");
   expectErr("chunked:header-too-long", std::string(130, 'a'), 400, "malformed chunk header");
-  expectErr("chunked:empty-size", "\r\n", 400, "empty chunk size");
+  expectErr("chunked:empty-size", "\r\n", 400, "invalid chunk size");
+  expectErr("chunked:long-size-line", "5;" + std::string(127, 'a') + "\r\nhello\r\n0\r\n\r\n", 400,
+            "malformed chunk header");
   expectErr("chunked:non-hex", "xyz\r\n", 400, "invalid chunk size");
   expectErr("chunked:neg-size", "-1\r\n", 400, "invalid chunk size");
   expectErr("chunked:neg-zero", "-0\r\n", 400, "invalid chunk size");
@@ -301,6 +309,22 @@ void testChunkedDecoder(std::mt19937_64 &rng) {
           "pos > raw.size() must return 400");
   }
 
+  // The wire bytes of tiny chunks with long extensions must not pile up.
+  {
+    const std::string chunk = "1;" + std::string(120, 'a') + "\r\nx\r\n";
+    size_t sent = 0, most = 0;
+    const auto readMore = [&](std::string &buf) {
+      buf += sent++ < 10000 ? chunk : "0\r\n\r\n";
+      most = std::max(most, buf.size());
+      return true;
+    };
+    std::string raw, out;
+    q4e::HttpError err{};
+    check("chunked:pile-up", q4e::decodeChunkedBody(raw, 0, out, err, readMore) && out == std::string(10000, 'x'),
+          err.message);
+    check("chunked:pile-up", most < 2 * q4e::kMaxHeaderBytes, std::to_string(most) + " bytes held");
+  }
+
   // A size line that never ends must be refused after 128 bytes, even while the peer keeps sending.
   {
     std::string raw;
@@ -311,7 +335,7 @@ void testChunkedDecoder(std::mt19937_64 &rng) {
       return buf.size() < 1000;
     };
     const bool ok = q4e::decodeChunkedBody(raw, 0, out, err, endless);
-    check("chunked:endless-header", !ok && err.message == "malformed chunk header" && raw.size() == 129, err.message);
+    check("chunked:endless-header", !ok && err.message == "malformed chunk header" && raw.size() == 130, err.message);
   }
 
   // Randomized multi-chunk round-trips fed incrementally (including 1 byte at a time).
@@ -429,6 +453,41 @@ void testMiscHelpers() {
             req.method == "POST" && req.path == "/v1/chat/completions" && req.query == "foo=bar" &&
             req.headers.at("content-type") == "application/json" && req.headers.at("x-a") == "1",
         "header parse");
+
+  // `want` is the body that a request with these headers has, or why it is refused.
+  const auto expectBody = [](const std::string &headers, const std::string &want) {
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) return fail("readHttpRequest", "no socket pair");
+    q4e::HttpRequest got;
+    q4e::HttpError refused{};
+    const bool sent = q4e::sendAll(fds[0], "POST / HTTP/1.1\r\n" + headers + "\r\n\r\nhello");
+    close(fds[0]);
+    const bool ok = sent && q4e::readHttpRequest(fds[1], got, refused);
+    close(fds[1]);
+    const std::string &outcome = ok ? got.body : refused.message;
+    check("readHttpRequest", outcome == want, headers + ": " + outcome);
+  };
+  expectBody("Content-Length: 5", "hello");
+  expectBody("Content-Length: 5\r\nContent-Length: 5", "hello");
+  expectBody("Content-Length: 5\r\nContent-Length: 2", "conflicting Content-Length headers");
+  for (const char *length : {"", "+5", "-0", "-18446744073709551611", "0x5", "5 5"})
+    expectBody(std::string("Content-Length: ") + length, "invalid Content-Length");
+}
+
+void testChatRequest() {
+  const auto parse = [](const std::string &content, const std::string &more = "") {
+    return q4e::parseChatRequest(R"({"messages":[{"role":"user","content":)" + content + "}]" + more + "}", "m");
+  };
+  check("chat", parse(R"([{"type":"text","text":"a"},{"text":"b"}])").messages.at(0).content == "ab", "text parts");
+  check("chat", parse(R"([{"type":"refusal","refusal":"No."}])").messages.at(0).content == "No.", "a refusal part");
+  for (const char *part : {R"({"type":"image_url","image_url":{"url":"data:x"}})", R"({"type":"text"})",
+                           R"({"type":"text","text":5})", R"({"type":"input_audio","text":"a"})"})
+    check("chat", refusal([&] { parse(std::string("[") + part + "]"); }) == "message content parts must be text", part);
+
+  check("chat", parse("\"a\"", R"(,"top_k":4294967297)").sampling.topK == UINT32_MAX, "a huge top_k must not wrap");
+  check("chat", parse("\"a\"", R"(,"top_k":40)").sampling.topK == 40, "top_k");
+  check("chat", refusal([&] { parse("\"a\"", R"(,"max_tokens":2000000)"); }) ==
+                    "max_tokens must be an integer from 0 to 1000000", "the limit of max_tokens");
 }
 
 q4e::ChatRequest chatRequest(bool stream, const std::vector<std::string> &stop = {}, const char *effort = "off") {
@@ -665,6 +724,7 @@ int main() {
   testChunkedDecoder(rng);
   testSendQueue(rng);
   testMiscHelpers();
+  testChatRequest();
   testReplyBytes();
   testReplyText();
   testReplyRandom(rng);

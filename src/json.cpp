@@ -102,6 +102,8 @@ private:
           } else {
             throw std::runtime_error("unpaired high surrogate in JSON");
           }
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+          throw std::runtime_error("unpaired low surrogate in JSON");
         }
         appendUtf8(cp, out);
         break;
