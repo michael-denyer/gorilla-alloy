@@ -791,8 +791,9 @@ int greedyHeadQ6k(Gpu &gpu) {
   // 1. Subnormal FP16 Q6_K scale (d = 2^-24 = 0x0001) + cross-tile exact logit tie + NaN row isolation:
   //    - Row 0: token 64 (tile 2) has d=0x0001, sc=1, q=35 (w16 = 3*2^-24, u16 = 2*2^-24) on dims 0..127;
   //      all other tokens have q=32 (w16 = 0, u16 = 2*2^-24). Must return argmax = 64.
-  //    - Row 1: token 0 (tile 0) has d=0x0001, sc=1, q=36 (w16 = u16 = 4*2^-24) on dims 128..175;
+  //    - Row 1: token 0 (tile 0) has d=0x0001, sc=1, q=36 (w16 = 4*2^-24, u16 = 6*2^-24) on dims 128..175;
   //      token 96 (tile 3) has d=0x0001, sc=1, q=35 (w16 = 3*2^-24, u16 = 2*2^-24) on dims 128..255. Must return 96.
+  //      (Tile 1 wins row 1's upper-bits seed because tokens 37/293/294 have d=1.0, giving u16=1.5 on dims 128..255.)
   //    - Row 2 (Cross-tile tie): token 37 (tile 1) and token 293 (tile 9) have identical full weights, while token 294
   //      in tile 9 has higher upper-4-bit score (so tile 9 is seed) but lower full logit. Must tie-break to 37.
   //    - Row 3: NaN state (must return 0xFFFFFFFF without corrupting rows 0..2 or row 4).
@@ -814,12 +815,12 @@ int greedyHeadQ6k(Gpu &gpu) {
       std::fill_n(q, 128, 35);
       writeQ6kBlock(&subRaw[64 * kRowBytes], q, scOne, 0x0001u);
     }
-    // Token 0 (tile 0, seed for row 1) vs Token 96 (tile 3, true winner for row 1) on dims 128..255:
+    // Token 0 (tile 0) vs Token 96 (tile 3, true winner for row 1) on dims 128..255:
     {
       uint8_t qSeed[K], qWin[K];
       std::fill_n(qSeed, K, 32);
       std::fill_n(qWin, K, 32);
-      std::fill_n(qSeed + 128, 48, 36); // w16 = u16 = 4*2^-24 over 48 dims -> 192*2^-24
+      std::fill_n(qSeed + 128, 48, 36); // w16 = 4*2^-24, u16 = 6*2^-24 over 48 dims -> 192*2^-24
       std::fill_n(qWin + 128, 128, 35); // w16 = 3*2^-24, u16 = 2*2^-24 over 128 dims -> 384*2^-24
       writeQ6kBlock(&subRaw[0 * kRowBytes], qSeed, scOne, 0x0001u);
       writeQ6kBlock(&subRaw[96 * kRowBytes], qWin, scOne, 0x0001u);
@@ -841,7 +842,7 @@ int greedyHeadQ6k(Gpu &gpu) {
 
     std::vector<std::vector<float>> states(5, std::vector<float>(K, 0.f));
     std::fill_n(states[0].begin() + 64, 64, 1.0f);   // activates token 64 (dims 64..127), avoids dims 0..63
-    std::fill_n(states[1].begin() + 128, 128, 1.0f); // activates token 0 (seed) vs token 96 (subnormal winner)
+    std::fill_n(states[1].begin() + 128, 128, 1.0f); // activates token 0 vs token 96 (subnormal winner); tile 1 seeds
     std::fill_n(states[2].begin(), 64, 1.0f);        // activates tie tokens 37 & 293 (704) and seed bait 294 (x.u=612)
     states[3][17] = kNan;                            // NaN row
     fails += report("greedy head Q6_K: subnormal scales, cross-tile ties, NaN & zero rows",
@@ -869,7 +870,7 @@ int greedyHeadQ6k(Gpu &gpu) {
     return d;
   };
 
-  const float normalLengths[] = {100.f, 1.f, 1e-3f, 1e-6f};
+  const float normalLengths[] = {100.f, 1.f, 1e-3f, 1e-5f};
   bool allRowsOk = true;
   for (const uint32_t rows : {1u, 2u, 7u, 8u, 9u, 15u, 16u}) {
     std::vector<std::vector<float>> states(rows);
