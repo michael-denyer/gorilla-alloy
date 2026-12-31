@@ -800,19 +800,17 @@ kernel void prefill_shared_gu_silu_sep(device const uchar *gp0 [[buffer(0)]], de
   }
 }
 
-// Fused HC up projection (K=256, N=8192) + mix, single-SG (zero TG mem, zero barriers).
-// TWO=false: 16x32, grid (2048/32, ceil(rows/16)). TWO=true: 32x32, grid (2048/32, ceil(rows/32)), halves weight reads.
-template <uint TYPE, bool TWO>
-kernel void prefill_hc_up_mix_sg(device const uchar *p0 [[buffer(0)]], device const uchar *p1 [[buffer(1)]],
-                                 device const uchar *meta [[buffer(2)]], device const bfloat *lowBf [[buffer(3)]],
-                                 device const bfloat *nBf [[buffer(4)]], device bfloat *xBf [[buffer(5)]],
-                                 constant PrefillDenseArgs &a [[buffer(6)]],
-                                 uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-  const uint mBase = tg.y * (TWO ? 32u : 16u);
-  if (mBase >= a.rows) return;
+// HC up projection (K=256, N=8192) + mix over the four streams, single-SG (zero TG mem, zero barriers): the sums of
+// one tile of 32 columns for rows [mBase, mBase + 16) in `mix0` and, if TWO, the next 16 in `mix1`.
+// `loadN(row, column, n0, n1)` reads the lane's normalised inputs, at `column` and 16 further.
+template <uint TYPE, bool TWO, class LoadN>
+__attribute__((always_inline)) inline void hc_up_mix(device const uchar *p0, device const uchar *meta,
+                                                     device const bfloat *lowBf, device bfloat *xBf, uint rows, uint2 tg,
+                                                     uint lane, LoadN loadN, thread float (&mix0)[16],
+                                                     thread float (&mix1)[16]) {
   using F = psg::SgFmt<TYPE>;
-  static_assert(F::MG == 1u, "prefill_hc_up_mix_sg requires MG == 1");
-  const uint d0 = tg.x * 32u;
+  static_assert(F::MG == 1u, "hc_up_mix requires MG == 1");
+  const uint mBase = tg.y * (TWO ? 32u : 16u), d0 = tg.x * 32u;
   const ushort2 xy = lane_quad(ushort(lane));
   const ushort c = xy.x >> 2;
   constexpr uint groups = 8u;
@@ -825,48 +823,28 @@ kernel void prefill_hc_up_mix_sg(device const uchar *p0 [[buffer(0)]], device co
   device bfloat *xb0 = const_cast<device bfloat *>(lowBf + ulong(mBase) * 256u);
   device bfloat *xb1 = const_cast<device bfloat *>(lowBf + ulong(mBase + 16u) * 256u);
   auto sampleA = tensor(xb0, extents<int, 16, 16>(), stX);
-  float mix0[16], mix1[16];
+  using Acc = decltype(op.template get_destination_cooperative_tensor<decltype(sampleA), decltype(r0), float>());
 #pragma unroll
   for (ushort e = 0; e < 16; ++e) {
     mix0[e] = 0.f;
     if constexpr (TWO) mix1[e] = 0.f;
   }
-  const bool hasM1 = TWO && (mBase + 16u < a.rows);
-  const bool has0R0 = mBase + xy.y < a.rows;
-  const bool has0R1 = mBase + xy.y + 8u < a.rows;
-  const bool has1R0 = hasM1 && (mBase + 16u + xy.y < a.rows);
-  const bool has1R1 = hasM1 && (mBase + 16u + xy.y + 8u < a.rows);
+  const bool hasM1 = TWO && (mBase + 16u < rows);
   typename F::Meta dummy{0u};
 
-  const auto accumMix = [&](uint rb, bool rLo, bool rHi, uint col0,
-                            thread const decltype(op.template get_destination_cooperative_tensor<decltype(sampleA), decltype(r0), float>()) &acc,
-                            thread float *mix) {
-    if (rLo) {
-      device const bfloat *nr = nBf + ulong(rb + xy.y) * 8192u + col0 + xy.x;
-      const float4 nv0 = float4(*(device const bfloat4 *)nr);
-      const float4 nv1 = float4(*(device const bfloat4 *)(nr + 16u));
-      mix[0] += nv0.x * sigm(float(bfloat(acc[0])));
-      mix[1] += nv0.y * sigm(float(bfloat(acc[1])));
-      mix[2] += nv0.z * sigm(float(bfloat(acc[2])));
-      mix[3] += nv0.w * sigm(float(bfloat(acc[3])));
-      mix[8] += nv1.x * sigm(float(bfloat(acc[8])));
-      mix[9] += nv1.y * sigm(float(bfloat(acc[9])));
-      mix[10] += nv1.z * sigm(float(bfloat(acc[10])));
-      mix[11] += nv1.w * sigm(float(bfloat(acc[11])));
-    }
-    if (rHi) {
-      device const bfloat *nr = nBf + ulong(rb + xy.y + 8u) * 8192u + col0 + xy.x;
-      const float4 nv0 = float4(*(device const bfloat4 *)nr);
-      const float4 nv1 = float4(*(device const bfloat4 *)(nr + 16u));
-      mix[4] += nv0.x * sigm(float(bfloat(acc[4])));
-      mix[5] += nv0.y * sigm(float(bfloat(acc[5])));
-      mix[6] += nv0.z * sigm(float(bfloat(acc[6])));
-      mix[7] += nv0.w * sigm(float(bfloat(acc[7])));
-      mix[12] += nv1.x * sigm(float(bfloat(acc[12])));
-      mix[13] += nv1.y * sigm(float(bfloat(acc[13])));
-      mix[14] += nv1.z * sigm(float(bfloat(acc[14])));
-      mix[15] += nv1.w * sigm(float(bfloat(acc[15])));
-    }
+  // The lane holds two rows of a fragment, row xy.y in elements e = 0 to 3 and e + 8, row xy.y + 8 in e = 4 to 7 and e + 8.
+  const auto accumRow = [&](uint row, uint col, ushort e, thread const Acc &acc, thread float *mix) {
+    if (row >= rows) return;
+    float4 n0, n1;
+    loadN(row, col, n0, n1);
+#pragma unroll
+    for (ushort i = 0; i < 4u; ++i) mix[e + i] += n0[i] * sigm(float(bfloat(acc[e + i])));
+#pragma unroll
+    for (ushort i = 0; i < 4u; ++i) mix[e + 8u + i] += n1[i] * sigm(float(bfloat(acc[e + 8u + i])));
+  };
+  const auto accumMix = [&](uint row, uint col, thread const Acc &acc, thread float *mix) {
+    accumRow(row, col, 0u, acc, mix);
+    accumRow(row + 8u, col, 4u, acc, mix);
   };
 
   for (uint s = 0; s < 4u; ++s) {
@@ -905,31 +883,41 @@ kernel void prefill_hc_up_mix_sg(device const uchar *p0 [[buffer(0)]], device co
         }
       }
     }
-    accumMix(mBase, has0R0, has0R1, col0, acc0, mix0);
+    accumMix(mBase + xy.y, col0 + xy.x, acc0, mix0);
     if constexpr (TWO) {
-      if (hasM1) accumMix(mBase + 16u, has1R0, has1R1, col0, acc1, mix1);
+      if (hasM1) accumMix(mBase + 16u + xy.y, col0 + xy.x, acc1, mix1);
     }
   }
-  const auto storeMix = [&](uint rb, bool rLo, bool rHi, thread const float *mix) {
-    if (rLo) {
-      device bfloat *d = xBf + ulong(rb + xy.y) * 2048u + d0 + xy.x;
-      *(device bfloat4 *)d = bfloat4(bfloat(mix[0] * 0.25f), bfloat(mix[1] * 0.25f),
-                                     bfloat(mix[2] * 0.25f), bfloat(mix[3] * 0.25f));
-      *(device bfloat4 *)(d + 16u) = bfloat4(bfloat(mix[8] * 0.25f), bfloat(mix[9] * 0.25f),
-                                             bfloat(mix[10] * 0.25f), bfloat(mix[11] * 0.25f));
-    }
-    if (rHi) {
-      device bfloat *d = xBf + ulong(rb + xy.y + 8u) * 2048u + d0 + xy.x;
-      *(device bfloat4 *)d = bfloat4(bfloat(mix[4] * 0.25f), bfloat(mix[5] * 0.25f),
-                                     bfloat(mix[6] * 0.25f), bfloat(mix[7] * 0.25f));
-      *(device bfloat4 *)(d + 16u) = bfloat4(bfloat(mix[12] * 0.25f), bfloat(mix[13] * 0.25f),
-                                             bfloat(mix[14] * 0.25f), bfloat(mix[15] * 0.25f));
-    }
+  const auto storeRow = [&](uint row, thread const float *m) {
+    if (row >= rows) return;
+    device bfloat *d = xBf + ulong(row) * 2048u + d0 + xy.x;
+    *(device bfloat4 *)d = bfloat4(bfloat(m[0] * 0.25f), bfloat(m[1] * 0.25f), bfloat(m[2] * 0.25f), bfloat(m[3] * 0.25f));
+    *(device bfloat4 *)(d + 16u) =
+        bfloat4(bfloat(m[8] * 0.25f), bfloat(m[9] * 0.25f), bfloat(m[10] * 0.25f), bfloat(m[11] * 0.25f));
   };
-  storeMix(mBase, has0R0, has0R1, mix0);
+  storeRow(mBase + xy.y, mix0);
+  storeRow(mBase + xy.y + 8u, mix0 + 4);
   if constexpr (TWO) {
-    if (hasM1) storeMix(mBase + 16u, has1R0, has1R1, mix1);
+    storeRow(mBase + xy.y + 16u, mix1);
+    storeRow(mBase + xy.y + 24u, mix1 + 4);
   }
+}
+
+// TWO=false: 16x32, grid (2048/32, ceil(rows/16)). TWO=true: 32x32, grid (2048/32, ceil(rows/32)), halves weight reads.
+template <uint TYPE, bool TWO>
+kernel void prefill_hc_up_mix_sg(device const uchar *p0 [[buffer(0)]], device const uchar *p1 [[buffer(1)]],
+                                 device const uchar *meta [[buffer(2)]], device const bfloat *lowBf [[buffer(3)]],
+                                 device const bfloat *nBf [[buffer(4)]], device bfloat *xBf [[buffer(5)]],
+                                 constant PrefillDenseArgs &a [[buffer(6)]],
+                                 uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  if (tg.y * (TWO ? 32u : 16u) >= a.rows) return;
+  const auto loadN = [&](uint r, uint col, thread float4 &n0, thread float4 &n1) {
+    device const bfloat *nr = nBf + ulong(r) * 8192u + col;
+    n0 = float4(*(device const bfloat4 *)nr);
+    n1 = float4(*(device const bfloat4 *)(nr + 16u));
+  };
+  float mix0[16], mix1[16];
+  hc_up_mix<TYPE, TWO>(p0, meta, lowBf, xBf, a.rows, tg, lane, loadN, mix0, mix1);
 }
 
 #define DEF_PDENSE(T) template [[host_name("prefill_dense_" #T)]] kernel void prefill_dense<T, false>( \
@@ -1149,124 +1137,21 @@ kernel void prefill_hc_up_mix_sg2_i8_8(device const uchar *p0 [[buffer(0)]], dev
   (void)p1;
   const uint mBase = tg.y * 32u;
   if (mBase >= a.rows) return;
-  using F = psg::SgFmt<GGML_Q8_0>;
-  const uint d0 = tg.x * 32u;
-  const ushort2 xy = lane_quad(ushort(lane));
-  const ushort c = xy.x >> 2;
-  constexpr uint groups = 8u;
-  constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
-                                            matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroup> op;
-  auto r0 = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-  auto r1 = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
-  const array<int, 2> stX{1, 256};
-  device bfloat *xb0 = const_cast<device bfloat *>(lowBf + ulong(mBase) * 256u);
-  device bfloat *xb1 = const_cast<device bfloat *>(lowBf + ulong(mBase + 16u) * 256u);
-  auto sampleA = tensor(xb0, extents<int, 16, 16>(), stX);
+  const auto loadN = [&](uint r, uint col, thread float4 &n0, thread float4 &n1) {
+    device const char *nr = nCodes + ulong(r) * 8192u + col;
+    const float sc = nScales[ulong(r) * 256u + (col >> 5)];
+    n0 = float4(*(device const char4 *)nr) * sc;
+    n1 = float4(*(device const char4 *)(nr + 16u)) * sc;
+  };
   float mix0[16], mix1[16];
-#pragma unroll
-  for (ushort e = 0; e < 16; ++e) mix0[e] = 0.f, mix1[e] = 0.f;
-  const bool hasM1 = (mBase + 16u < a.rows);
-  const bool has0R0 = mBase + xy.y < a.rows;
-  const bool has0R1 = mBase + xy.y + 8u < a.rows;
-  const bool has1R0 = hasM1 && (mBase + 16u + xy.y < a.rows);
-  const bool has1R1 = hasM1 && (mBase + 16u + xy.y + 8u < a.rows);
-  typename F::Meta dummy{0u};
-
-  const auto accumMix = [&](uint rb, bool rLo, bool rHi, uint col0,
-                            thread const decltype(op.template get_destination_cooperative_tensor<decltype(sampleA), decltype(r0), float>()) &acc,
-                            thread float *mix) {
-    const uint gIdx = (col0 + xy.x) >> 5;
-    if (rLo) {
-      const uint r = rb + xy.y;
-      device const char *nr = nCodes + ulong(r) * 8192u + col0 + xy.x;
-      const float sc = nScales[ulong(r) * 256u + gIdx];
-      const float4 nv0 = float4(*(device const char4 *)nr) * sc;
-      const float4 nv1 = float4(*(device const char4 *)(nr + 16u)) * sc;
-      mix[0] += nv0.x * sigm(float(bfloat(acc[0])));
-      mix[1] += nv0.y * sigm(float(bfloat(acc[1])));
-      mix[2] += nv0.z * sigm(float(bfloat(acc[2])));
-      mix[3] += nv0.w * sigm(float(bfloat(acc[3])));
-      mix[8] += nv1.x * sigm(float(bfloat(acc[8])));
-      mix[9] += nv1.y * sigm(float(bfloat(acc[9])));
-      mix[10] += nv1.z * sigm(float(bfloat(acc[10])));
-      mix[11] += nv1.w * sigm(float(bfloat(acc[11])));
-    }
-    if (rHi) {
-      const uint r = rb + xy.y + 8u;
-      device const char *nr = nCodes + ulong(r) * 8192u + col0 + xy.x;
-      const float sc = nScales[ulong(r) * 256u + gIdx];
-      const float4 nv0 = float4(*(device const char4 *)nr) * sc;
-      const float4 nv1 = float4(*(device const char4 *)(nr + 16u)) * sc;
-      mix[4] += nv0.x * sigm(float(bfloat(acc[4])));
-      mix[5] += nv0.y * sigm(float(bfloat(acc[5])));
-      mix[6] += nv0.z * sigm(float(bfloat(acc[6])));
-      mix[7] += nv0.w * sigm(float(bfloat(acc[7])));
-      mix[12] += nv1.x * sigm(float(bfloat(acc[12])));
-      mix[13] += nv1.y * sigm(float(bfloat(acc[13])));
-      mix[14] += nv1.z * sigm(float(bfloat(acc[14])));
-      mix[15] += nv1.w * sigm(float(bfloat(acc[15])));
-    }
-  };
-
-  for (uint s = 0; s < 4u; ++s) {
-    const uint col0 = s * 2048u + d0;
-    const uint ptile = col0 >> 6;
-    const uint prow = (col0 & 63u) + xy.y;
-    device const uchar *c0 = p0 + (ulong(ptile) * groups * 64u + prow) * F::P0 + c * F::C0;
-    device const uchar *cm = meta + (ulong(ptile) * groups * 64u + prow) * F::MB;
-    auto acc0 = op.template get_destination_cooperative_tensor<decltype(sampleA), decltype(r0), float>();
-    auto acc1 = op.template get_destination_cooperative_tensor<decltype(sampleA), decltype(r0), float>();
-#pragma unroll
-    for (ushort e = 0; e < 16; ++e) acc0[e] = 0.f, acc1[e] = 0.f;
-    for (uint g = 0; g < groups; ++g) {
-      device const uchar *g0 = c0 + ulong(g) * 64u * F::P0;
-      device const uchar *gm = cm + ulong(g) * 64u * F::MB;
-#pragma unroll
-      for (ushort j = 0; j < 4u; ++j) {
-        half4 lo, hi;
-        F::decode(g0 + 8u * j * F::P0, nullptr, gm + 8u * j * F::MB, dummy, 0u, c, lo, hi);
-#pragma unroll
-        for (ushort i = 0; i < 4u; ++i) r0[4u * j + i] = lo[i], r1[4u * j + i] = hi[i];
-      }
-      auto a0 = tensor(xb0 + g * 32u, extents<int, 16, 16>(), stX);
-      auto b0 = tensor(xb0 + g * 32u + 16u, extents<int, 16, 16>(), stX);
-      op.run(a0, r0, acc0);
-      op.run(b0, r1, acc0);
-      if (hasM1) {
-        auto a1 = tensor(xb1 + g * 32u, extents<int, 16, 16>(), stX);
-        auto b1 = tensor(xb1 + g * 32u + 16u, extents<int, 16, 16>(), stX);
-        op.run(a1, r0, acc1);
-        op.run(b1, r1, acc1);
-      }
-    }
-    accumMix(mBase, has0R0, has0R1, col0, acc0, mix0);
-    if (hasM1) accumMix(mBase + 16u, has1R0, has1R1, col0, acc1, mix1);
-  }
-  const auto storeMix = [&](uint rb, bool rLo, bool rHi, thread const float *mix) {
-    if (rLo) {
-      device bfloat *d = xBf + ulong(rb + xy.y) * 2048u + d0 + xy.x;
-      *(device bfloat4 *)d = bfloat4(bfloat(mix[0] * 0.25f), bfloat(mix[1] * 0.25f),
-                                     bfloat(mix[2] * 0.25f), bfloat(mix[3] * 0.25f));
-      *(device bfloat4 *)(d + 16u) = bfloat4(bfloat(mix[8] * 0.25f), bfloat(mix[9] * 0.25f),
-                                             bfloat(mix[10] * 0.25f), bfloat(mix[11] * 0.25f));
-    }
-    if (rHi) {
-      device bfloat *d = xBf + ulong(rb + xy.y + 8u) * 2048u + d0 + xy.x;
-      *(device bfloat4 *)d = bfloat4(bfloat(mix[4] * 0.25f), bfloat(mix[5] * 0.25f),
-                                     bfloat(mix[6] * 0.25f), bfloat(mix[7] * 0.25f));
-      *(device bfloat4 *)(d + 16u) = bfloat4(bfloat(mix[12] * 0.25f), bfloat(mix[13] * 0.25f),
-                                             bfloat(mix[14] * 0.25f), bfloat(mix[15] * 0.25f));
-    }
-  };
-  storeMix(mBase, has0R0, has0R1, mix0);
-  if (hasM1) storeMix(mBase + 16u, has1R0, has1R1, mix1);
-
+  hc_up_mix<GGML_Q8_0, true>(p0, meta, lowBf, xBf, a.rows, tg, lane, loadN, mix0, mix1);
   // Fuse tiled INT8 quantization directly from mix0/mix1 (zero extra read of xBf, exact lane-quad layout!).
   struct QRow { uint q0, q1; float sc, tm; };
-  const auto quantRow = [&](bool ok, float4 v0, float4 v1) -> QRow {
-    v0 = ok ? (v0 * 0.25f) : float4(0.f);
-    v1 = ok ? (v1 * 0.25f) : float4(0.f);
+  const ushort2 xy = lane_quad(ushort(lane));
+  const auto quantRow = [&](uint row, thread const float *m4) -> QRow {
+    const bool ok = mBase + row + xy.y < a.rows;
+    const float4 v0 = ok ? float4(m4[0], m4[1], m4[2], m4[3]) * 0.25f : float4(0.f);
+    const float4 v1 = ok ? float4(m4[8], m4[9], m4[10], m4[11]) * 0.25f : float4(0.f);
     const float4 a0 = fabs(v0), a1 = fabs(v1);
     float m = max(max(max(a0.x, a0.y), max(a0.z, a0.w)), max(max(a1.x, a1.y), max(a1.z, a1.w)));
     m = max(m, simd_shuffle_xor(m, 1));
@@ -1286,12 +1171,9 @@ kernel void prefill_hc_up_mix_sg2_i8_8(device const uchar *p0 [[buffer(0)]], dev
     return {as_type<uint>(char4(i0)), as_type<uint>(char4(i1)),
             fin ? sc : qnan, fin ? (sc * float(cs)) : qnan};
   };
-  const QRow q0 = quantRow(has0R0, float4(mix0[0], mix0[1], mix0[2], mix0[3]), float4(mix0[8], mix0[9], mix0[10], mix0[11]));
-  const QRow q1 = quantRow(has0R1, float4(mix0[4], mix0[5], mix0[6], mix0[7]), float4(mix0[12], mix0[13], mix0[14], mix0[15]));
-  const QRow q2 = quantRow(has1R0, float4(mix1[0], mix1[1], mix1[2], mix1[3]), float4(mix1[8], mix1[9], mix1[10], mix1[11]));
-  const QRow q3 = quantRow(has1R1, float4(mix1[4], mix1[5], mix1[6], mix1[7]), float4(mix1[12], mix1[13], mix1[14], mix1[15]));
+  const QRow q0 = quantRow(0u, mix0), q1 = quantRow(8u, mix0 + 4), q2 = quantRow(16u, mix1), q3 = quantRow(24u, mix1 + 4);
   const ulong sAt = (ulong(tg.y) * 64u + tg.x) * 8u + xy.y;
-  const ulong cBase = sAt * 8u + ulong(c) * 2u;
+  const ulong cBase = sAt * 8u + ulong(xy.x >> 2) * 2u;
   i8Codes[cBase] = uint4(q0.q0, q1.q0, q2.q0, q3.q0);
   i8Codes[cBase + 1u] = uint4(q0.q1, q1.q1, q2.q1, q3.q1);
   if ((lane & 9u) == 0u) {
