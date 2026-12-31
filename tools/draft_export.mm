@@ -152,6 +152,7 @@ int exportData(const std::string &ggufPath, const std::string &metallibPath, con
 
   EngineOptions eo;
   eo.maxContext = 4096;
+  Safetensors draftSt(draftPath);
   Engine eng(ggufPath, metallibPath, eo);
   Tokenizer tok(eng.model());
 
@@ -165,7 +166,6 @@ int exportData(const std::string &ggufPath, const std::string &metallibPath, con
     tokenized.push_back(std::move(ids));
   }
 
-  Safetensors draftSt(draftPath);
   DraftModel draft(eng.gpu(), draftSt, eng.model(), eng.embedding);
   Prefill prefill(eng);
   TreePolicy policy{};

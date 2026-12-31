@@ -67,6 +67,17 @@ inline bool denseM2dSupported(uint32_t type, uint32_t K, uint32_t N) {
   return L.p0Bytes != 0 && (N % 64 == 0) && (K % 256 == 0);
 }
 
+inline bool hasDensePairKernel(uint32_t t0, uint32_t t1) {
+  return (t0 == GGML_Q5_K && t1 == GGML_Q8_0) || (t0 == GGML_IQ4_XS && t1 == GGML_Q8_0);
+}
+
+inline bool hasDenseTripleKernel(uint32_t t0, uint32_t t1, uint32_t t2) {
+  return (t0 == GGML_Q5_K && t1 == GGML_Q6_K && t2 == GGML_Q8_0) ||
+         (t0 == GGML_IQ4_XS && t1 == GGML_Q6_K && t2 == GGML_Q8_0) ||
+         (t0 == GGML_IQ4_XS && t1 == GGML_Q5_K && t2 == GGML_Q6_K) ||
+         (t0 == GGML_IQ4_XS && t1 == GGML_Q6_K && t2 == GGML_Q6_K);
+}
+
 inline void denseM2dPackTileRange(uint32_t type, const uint8_t *src, uint8_t *plane0, uint8_t *plane1, uint8_t *meta,
                                   uint32_t K, uint64_t rowBytes, uint32_t tBegin, uint32_t tEnd) {
   const uint32_t G = K / 32;
@@ -211,28 +222,30 @@ inline void denseM2dPackTileRange(uint32_t type, const uint8_t *src, uint8_t *pl
 }
 
 // For rows of Q6_K blocks: a bound on the length of what their codes' upper 4 bits leave out (kernels/dense_m2d.metal,
-// "The output head"). The second term covers the rounding of both sets of decoded weights and of their products with x.
+// "The output head"). Decoding both weights to binary16 matches the GPU's half operands (including subnormal scales);
+// the second term covers the float32 dot-product accumulation rounding of both products with x.
 inline void q6UpperErrorNorms(const uint8_t *src, uint64_t rowBytes, uint32_t begin, uint32_t end, float *norms) {
   for (uint32_t r = begin; r < end; ++r) {
     double error = 0, length = 0;
     for (const uint8_t *b = src + r * rowBytes, *last = b + rowBytes; b < last; b += 210) {
-      __fp16 d;
+      _Float16 d;
       std::memcpy(&d, b + 208, 2);
       for (uint32_t s = 0; s < 16; ++s) {
         const uint8_t *lo = b + 64 * (s >> 3) + 32 * ((s >> 1) & 1u) + 16 * (s & 1u);
         const uint8_t *hi = b + 128 + 32 * (s >> 3) + 16 * (s & 1u);
         const uint32_t quarter = (s >> 1) & 3u;
-        float e2 = 0, w2 = 0;
+        const float step = float(d) * float(int8_t(b[192 + s]));
         for (uint32_t i = 0; i < 16; ++i) {
           const uint32_t code = ((lo[i] >> (quarter & 2u ? 4 : 0)) & 15u) | ((hi[i] >> (2 * quarter)) & 3u) << 4;
-          const float e = float(code & 3u) - 1.5f, w = float(code) - 32.0f;
-          e2 += e * e, w2 += w * w;
+          const _Float16 w16 = static_cast<_Float16>((float(code) - 32.0f) * step);
+          const _Float16 u16 = static_cast<_Float16>((float(code & ~3u) - 30.5f) * step);
+          const double diff = double(w16) - double(u16), wf = double(w16), uf = double(u16);
+          error += diff * diff;
+          length += wf * wf + uf * uf;
         }
-        const double step = double(d) * int8_t(b[192 + s]);
-        error += step * step * e2, length += step * step * w2;
       }
     }
-    norms[r] = float(1.0001 * (std::sqrt(error) + std::sqrt(length) / 512));
+    norms[r] = float(1.0001 * (std::sqrt(error) + std::sqrt(length) / 2048));
   }
 }
 

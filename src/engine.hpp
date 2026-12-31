@@ -13,12 +13,15 @@
 
 namespace q4e {
 
-// Lossless plane-of-64 weight view for Metal 4 matmul2d dense kernels.
+// Lossless plane-of-64 weight view [plane0 | plane1 | meta] for Metal 4 matmul2d kernels.
 struct DenseM2d {
-  BufView buf;        // contiguous [plane0 | plane1 | meta]
-  uint64_t p1Off = 0; // byte offset of plane1 within buf
-  uint64_t metaOff = 0;
+  BufView buf;
+  uint64_t p1Off = 0; // 0 when the format has no second plane
+  uint64_t metaOff = 0; // 0 when the format has no metadata plane
   explicit operator bool() const { return buf.buffer != nullptr; }
+  BufView p0() const { return buf.slice(0, p1Off ? p1Off : (metaOff ? metaOff : buf.bytes)); }
+  BufView p1() const { return p1Off ? buf.slice(p1Off, (metaOff ? metaOff : buf.bytes) - p1Off) : p0(); }
+  BufView meta() const { return metaOff ? buf.slice(metaOff, buf.bytes - metaOff) : p0(); }
 };
 
 // A weight matrix in the mmapped GGUF, its row shape and its repacked copy, which the GPU reads.
@@ -54,9 +57,7 @@ struct LayerWeights {
   BufView routerBf16; // BF16 [256][2048]: the router, whose values must all be bf16-exact
   BufView sharedGate; // F32 [2048]
   Weight gateExps, upExps, downExps;
-  MoeNativePlanes gateM2d, upM2d, downM2d;
   Weight gateShared, upShared, downShared;
-  MoeNativePlanes gateSharedM2d, upSharedM2d, downSharedM2d;
   // PLE (layer 1)
   Weight pleKey, pleValue;
   BufView pleKeyNorm, pleQueryNorm, pleConvNorm, pleTaps; // F32
@@ -68,7 +69,7 @@ class RepackCache;
 // Per-layer sequence state.
 struct LayerState {
   BufView S, conv, tape[2];                 // GDN: state, conv history, step tapes (alternating)
-  BufView kCodes, kScales, vCodes, vScales; // attention: INT8 KV cache [maxContext][2][256] / [maxContext][2]
+  BufView kCodes, kScales, vCodes, vScales; // attention: INT8 KV cache [kvCap/4][2][1024] (kv_layout.h) / [maxContext][2]
   BufView qsaIndex;                         // QSA: bfloat[maxQsaBlocks][128] pooled keys of complete blocks
   BufView qsaPending;                       // QSA: bfloat[2][3][128] open-block raw keys (ping-ponged by parity_)
   BufView qsaKeyTape[2];                    // QSA: bfloat[kMaxRows][128] raw keys of the current step's rows
@@ -238,8 +239,6 @@ private:
 };
 
 // The view `floats` floats past v.
-inline BufView at(BufView v, uint64_t floats) {
-  return {v.buffer, v.offset + floats * 4, v.host ? v.host + floats * 4 : nullptr};
-}
+inline BufView at(BufView v, uint64_t floats) { return v.slice(floats * 4); }
 
 } // namespace q4e

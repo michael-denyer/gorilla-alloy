@@ -15,7 +15,13 @@
 
 namespace q4e {
 
-std::string gCorsHeader;
+std::string corsHeadersFor(const std::string &origin) {
+  if (origin.empty()) return "";
+  if (origin.find_first_of("\r\n") != std::string::npos) throw std::runtime_error("invalid --cors-origin");
+  std::string h = "Access-Control-Allow-Origin: " + origin + "\r\n";
+  if (origin != "*") h += "Vary: Origin\r\n";
+  return h;
+}
 
 namespace {
 
@@ -176,25 +182,28 @@ bool clientGone(int fd) {
   return ::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR)) != 0;
 }
 
-std::string jsonResponse(int status, const std::string &body) {
+std::string jsonResponse(int status, const std::string &body, const std::string &extraHeaders) {
   std::ostringstream oss;
   oss << "HTTP/1.1 " << status << " " << statusText(status) << "\r\n"
       << "Content-Type: application/json\r\n"
       << "Content-Length: " << body.size() << "\r\n"
-      << gCorsHeader
+      << extraHeaders
       << "Connection: close\r\n\r\n"
       << body;
   return oss.str();
 }
 
-void sendJson(int fd, int status, const std::string &body) { sendAll(fd, jsonResponse(status, body)); }
+void sendJson(int fd, int status, const std::string &body, const std::string &extraHeaders) {
+  sendAll(fd, jsonResponse(status, body, extraHeaders));
+}
 
 std::string errorBody(const std::string &type, const std::string &message) {
   return "{\"error\":{\"message\":" + jsonEscape(message) + ",\"type\":" + jsonEscape(type) + "}}";
 }
 
-void sendError(int fd, int status, const std::string &type, const std::string &message) {
-  sendJson(fd, status, errorBody(type, message));
+void sendError(int fd, int status, const std::string &type, const std::string &message,
+               const std::string &extraHeaders) {
+  sendJson(fd, status, errorBody(type, message), extraHeaders);
 }
 
 bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {

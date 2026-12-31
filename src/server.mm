@@ -68,6 +68,7 @@ std::string deriveModelId(const std::string &path) {
 
 struct ServerState {
   ServerOptions opts;
+  std::string corsHeaders;
   std::string modelId;
   int64_t createdAt = 0;
 
@@ -75,8 +76,8 @@ struct ServerState {
   std::atomic<bool> loadFailed{false};
 
   std::mutex inferMutex;
-  std::unique_ptr<Engine> engine;
   std::unique_ptr<Safetensors> draftWeights;
+  std::unique_ptr<Engine> engine;
   std::unique_ptr<DraftModel> draft;
   std::unique_ptr<Session> session;
   std::unique_ptr<Tokenizer> tokenizer;
@@ -98,7 +99,7 @@ std::string makeRequestId(uint64_t seq) {
 
 void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) {
   if (!st.ready.load(std::memory_order_acquire)) {
-    sendError(fd, 503, "service_unavailable", "model is still loading");
+    sendError(fd, 503, "service_unavailable", "model is still loading", st.corsHeaders);
     return;
   }
 
@@ -106,7 +107,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
   try {
     req = parseChatRequest(httpReq.body, st.modelId);
   } catch (const std::exception &e) {
-    sendError(fd, 400, "invalid_request_error", e.what());
+    sendError(fd, 400, "invalid_request_error", e.what(), st.corsHeaders);
     return;
   }
 
@@ -114,7 +115,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
   try {
     promptIds = chatPrompt(*st.tokenizer, req);
   } catch (const std::exception &e) {
-    sendError(fd, 400, "invalid_request_error", e.what());
+    sendError(fd, 400, "invalid_request_error", e.what(), st.corsHeaders);
     return;
   }
 
@@ -124,17 +125,18 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     req.sampling.seed = (uint64_t(rd()) << 32) ^ uint64_t(rd());
   }
 
-  ChatReply reply(req, makeRequestId(++st.reqCounter), int64_t(std::time(nullptr)));
+  ChatReply reply(req, makeRequestId(++st.reqCounter), int64_t(std::time(nullptr)), st.corsHeaders);
 
   @autoreleasepool {
     if (promptIds.empty()) {
-      sendError(fd, 400, "invalid_request_error", "encoded prompt is empty");
+      sendError(fd, 400, "invalid_request_error", "encoded prompt is empty", st.corsHeaders);
       return;
     }
     if (promptIds.size() + Engine::kMaxRows > st.engine->maxContext()) {
       sendError(fd, 400, "invalid_request_error",
                 "prompt length (" + std::to_string(promptIds.size()) + ") exceeds max_context (" +
-                    std::to_string(st.engine->maxContext()) + ")");
+                    std::to_string(st.engine->maxContext()) + ")",
+                st.corsHeaders);
       return;
     }
     const uint32_t maxAvail = st.engine->maxContext() - uint32_t(promptIds.size()) - Engine::kMaxRows;
@@ -195,7 +197,7 @@ void handleClient(ServerState &st, int fd) {
   HttpError err{400, "invalid_request_error", "bad request"};
   if (!readHttpRequest(fd, req, err)) {
     if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    sendError(fd, err.status, err.type, err.message);
+    sendError(fd, err.status, err.type, err.message, st.corsHeaders);
     return;
   }
 
@@ -207,14 +209,15 @@ void handleClient(ServerState &st, int fd) {
     const std::string &allowed = st.opts.corsOrigin;
     if (allowed != "*" && allowed != it->second) {
       sendError(fd, 403, "invalid_request_error",
-                "web pages from " + it->second + " may not use this server; start it with --cors-origin to allow them");
+                "web pages from " + it->second + " may not use this server; start it with --cors-origin to allow them",
+                st.corsHeaders);
       return;
     }
   }
 
   if (req.method == "OPTIONS") {
     const std::string cors =
-        "HTTP/1.1 204 No Content\r\n" + gCorsHeader +
+        "HTTP/1.1 204 No Content\r\n" + st.corsHeaders +
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         "Access-Control-Allow-Headers: *, Authorization\r\n" // * does not cover Authorization
         "Connection: close\r\n\r\n";
@@ -224,49 +227,49 @@ void handleClient(ServerState &st, int fd) {
 
   if (req.path == "/health") {
     if (req.method != "GET") {
-      sendError(fd, 405, "invalid_request_error", "method not allowed");
+      sendError(fd, 405, "invalid_request_error", "method not allowed", st.corsHeaders);
     } else {
-      sendJson(fd, 200, "{\"status\":\"ok\"}");
+      sendJson(fd, 200, "{\"status\":\"ok\"}", st.corsHeaders);
     }
     return;
   }
 
   if (req.path == "/ready") {
     if (req.method != "GET") {
-      sendError(fd, 405, "invalid_request_error", "method not allowed");
+      sendError(fd, 405, "invalid_request_error", "method not allowed", st.corsHeaders);
     } else if (st.ready.load(std::memory_order_acquire)) {
-      sendJson(fd, 200, "{\"ready\":true}");
+      sendJson(fd, 200, "{\"ready\":true}", st.corsHeaders);
     } else {
-      sendJson(fd, 503, "{\"ready\":false}");
+      sendJson(fd, 503, "{\"ready\":false}", st.corsHeaders);
     }
     return;
   }
 
   if (req.path == "/v1/models") {
     if (req.method != "GET") {
-      sendError(fd, 405, "invalid_request_error", "method not allowed");
+      sendError(fd, 405, "invalid_request_error", "method not allowed", st.corsHeaders);
     } else if (!st.ready.load(std::memory_order_acquire)) {
-      sendError(fd, 503, "service_unavailable", "model is still loading");
+      sendError(fd, 503, "service_unavailable", "model is still loading", st.corsHeaders);
     } else {
       const std::string body =
           "{\"object\":\"list\",\"data\":[{\"id\":" + jsonEscape(st.modelId) +
           ",\"object\":\"model\",\"created\":" + std::to_string(st.createdAt) +
           ",\"owned_by\":\"gorilla-alloy\"}]}";
-      sendJson(fd, 200, body);
+      sendJson(fd, 200, body, st.corsHeaders);
     }
     return;
   }
 
   if (req.path == "/v1/chat/completions") {
     if (req.method != "POST") {
-      sendError(fd, 405, "invalid_request_error", "method not allowed");
+      sendError(fd, 405, "invalid_request_error", "method not allowed", st.corsHeaders);
     } else {
       handleChatCompletions(st, fd, req);
     }
     return;
   }
 
-  sendError(fd, 404, "invalid_request_error", "not found: " + req.path);
+  sendError(fd, 404, "invalid_request_error", "not found: " + req.path, st.corsHeaders);
 }
 
 } // namespace
@@ -283,11 +286,7 @@ int runServer(const ServerOptions &options) {
 
   ServerState st;
   st.opts = options;
-  gCorsHeader.clear();
-  if (!options.corsOrigin.empty()) {
-    gCorsHeader = "Access-Control-Allow-Origin: " + options.corsOrigin + "\r\n";
-    if (options.corsOrigin != "*") gCorsHeader += "Vary: Origin\r\n";
-  }
+  st.corsHeaders = corsHeadersFor(options.corsOrigin);
   st.modelId = deriveModelId(options.modelPath);
   st.createdAt = int64_t(std::time(nullptr));
 
@@ -301,16 +300,16 @@ int runServer(const ServerOptions &options) {
     @autoreleasepool {
       try {
         const auto t0 = std::chrono::steady_clock::now();
-        auto eng = std::make_unique<Engine>(options.modelPath, options.metallibPath, options.engine);
         auto dw = std::make_unique<Safetensors>(options.draftPath);
+        auto eng = std::make_unique<Engine>(options.modelPath, options.metallibPath, options.engine);
         auto dr = std::make_unique<DraftModel>(eng->gpu(), *dw, eng->model(), eng->embedding);
         auto se = std::make_unique<Session>(*eng, *dr);
         auto tok = std::make_unique<Tokenizer>(eng->model());
         se->warmup(options.policy);
         {
           std::lock_guard<std::mutex> lock(st.inferMutex);
-          st.engine = std::move(eng);
           st.draftWeights = std::move(dw);
+          st.engine = std::move(eng);
           st.draft = std::move(dr);
           st.session = std::move(se);
           st.tokenizer = std::move(tok);

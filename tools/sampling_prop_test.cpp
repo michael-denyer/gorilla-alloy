@@ -71,7 +71,7 @@ FilteredDistribution oracleFilter(const float *logits, uint32_t vocab, const Sam
   out.argmax = all[0].id;
   out.zMax = double(all[0].logit);
 
-  if (p.isGreedy() || p.topK == 1) {
+  if (p.isGreedy()) {
     out.ids = {all[0].id};
     out.weights = {1.0};
     out.totalWeight = 1.0;

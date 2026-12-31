@@ -410,7 +410,7 @@ bool RepackCache::lookup(const std::string &key, BufView &outView, EntryMeta &ou
   for (const MappedSlice &sl : slices_) {
     if (outMeta.byteOffset >= sl.start && outMeta.byteOffset + outMeta.byteSize <= sl.end) {
       const uint64_t rel = outMeta.byteOffset - sl.start;
-      outView = {sl.view.buffer, sl.view.offset + rel, base_ + outMeta.byteOffset};
+      outView = {sl.view.buffer, sl.view.offset + rel, base_ + outMeta.byteOffset, outMeta.byteSize};
       return true;
     }
   }

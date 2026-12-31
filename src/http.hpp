@@ -12,7 +12,8 @@ inline constexpr size_t kMaxHeaderBytes = 64 * 1024;
 inline constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
 inline constexpr int kIoTimeoutSec = 30; // without progress by the client; not applied while generating
 
-extern std::string gCorsHeader; // of every reply; set before the first connection
+// CORS response header lines (each ending in \r\n) for a configured allowed origin.
+std::string corsHeadersFor(const std::string &origin);
 
 struct HttpRequest {
   std::string method;
@@ -99,9 +100,10 @@ struct SendQueue {
 // does after piped input, looks the same.
 bool clientGone(int fd);
 
-std::string jsonResponse(int status, const std::string &body); // with its HTTP head
-void sendJson(int fd, int status, const std::string &body);
+std::string jsonResponse(int status, const std::string &body, const std::string &extraHeaders = ""); // with its HTTP head
+void sendJson(int fd, int status, const std::string &body, const std::string &extraHeaders = "");
 std::string errorBody(const std::string &type, const std::string &message);
-void sendError(int fd, int status, const std::string &type, const std::string &message);
+void sendError(int fd, int status, const std::string &type, const std::string &message,
+               const std::string &extraHeaders = "");
 
 } // namespace q4e

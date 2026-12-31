@@ -85,7 +85,7 @@ private:
 
   Gpu &gpu_;
   const Safetensors &weights_;
-  BufView file_, embedding_;
+  BufView embedding_;
   std::vector<Layer> layers_;
   Af4Mat af4Fc_, af4Sel_, af4CtxKvAll_; // af4CtxKvAll_: every layer's K and V projection, stacked
   BufView headM2d_;                     // AF4G32 super-tile: [kNarrow/32][H/32][640 bytes]

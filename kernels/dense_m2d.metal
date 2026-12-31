@@ -490,10 +490,7 @@ INST_M2D_PAIR(13, 8)
 INST_M2D_PAIR(23, 8)
 
 #define INST_M2D_TRIPLE_(A, B, C, R8, RSUF)                                                                   \
-  template [[host_name("dense_m2d_triple_" #A "_" #B "_" #C "_bf_" RSUF)]] kernel void                        \
-  dense_m2d_triple<A, B, C, R8>(device const uchar *, device float *, device const uchar *, device float *,   \
-                                device const uchar *, device float *, device const bfloat *,                  \
-                                constant MultiM2dArgs &, uint, uint, uint);
+  KERNEL("dense_m2d_triple_" #A "_" #B "_" #C "_bf_" RSUF, dense_m2d_triple<A, B, C, R8>)
 #define INST_M2D_TRIPLE(A, B, C) INST_M2D_TRIPLE_(A, B, C, true, "r8") INST_M2D_TRIPLE_(A, B, C, false, "r16")
 
 // Attn q + k + v
@@ -582,7 +579,7 @@ kernel void head_rescore(device const uchar *W [[buffer(0)]], device const bfloa
     if (row >= a.rows) continue;
     const float top = simd_max(own[o]);
     const uint token = tile * m2d::kCols + simd_min(select(31u, lane, own[o] == top));
-    if (simd_is_first()) scores[slot * 16u + row] = {top, token};
+    if (simd_is_first()) scores[slot * kTreeRows + row] = {top, token};
   }
 }
 
@@ -590,22 +587,28 @@ kernel void head_candidates(device const HeadBound *bounds [[buffer(0)]], device
                             device uint *tiles [[buffer(2)]], device atomic_uint *groups [[buffer(3)]],
                             constant DenseM2dArgs &a [[buffer(4)]], uint tile [[thread_position_in_grid]],
                             uint lane [[thread_index_in_simdgroup]]) {
+  static_assert(kTreeRows <= 32, "head_candidates reduces seeds across one simdgroup");
   const uint count = a.N / m2d::kCols;
   bool open = false;
   for (uint r = 0; r < a.rows; ++r) {
-    const float low = simd_max(lane < a.rows ? seeds[lane * 16u + r].logit : -INFINITY);
+    const float low = simd_max(lane < a.rows ? seeds[lane * kTreeRows + r].logit : -INFINITY);
     open = open || !(bounds[r * count + tile].bound < low);
   }
   if (open) tiles[atomic_fetch_add_explicit(groups, 1u, memory_order_relaxed)] = tile;
 }
 
-kernel void head_argmax(device const HeadScore *scores [[buffer(0)]], device const uint *groups [[buffer(1)]],
-                        device uint *argmax [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+kernel void head_argmax(device const HeadScore *scores [[buffer(0)]], device const HeadScore *seeds [[buffer(1)]],
+                        device const uint *groups [[buffer(2)]], device uint *argmax [[buffer(3)]],
+                        constant DenseM2dArgs &a [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup HeadScore part[8];
   HeadScore best{-INFINITY, 0xFFFFFFFFu};
+  if (tid < a.rows) {
+    const HeadScore sc = seeds[tid * kTreeRows + row];
+    if (sc.logit > best.logit || (sc.logit == best.logit && sc.token < best.token)) best = sc;
+  }
   for (uint s = tid; s < groups[0]; s += 256u) {
-    const HeadScore c = scores[s * 16u + row];
+    const HeadScore c = scores[s * kTreeRows + row];
     if (c.logit > best.logit || (c.logit == best.logit && c.token < best.token)) best = c;
   }
   const float top = simd_max(best.logit);

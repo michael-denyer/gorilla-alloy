@@ -12,7 +12,7 @@
 namespace q4e {
 
 // Persistent, 16 KB page-aligned on-disk cache for lossless target weight repacks
-// (DenseM2d, MoeNativePlanes, routerBf16 and hc_inject).
+// (DenseM2d dense and expert planes, routerBf16, output error norms, and hc_inject).
 // On a cache hit, the file is mmapped (PROT_READ, MAP_SHARED) and wrapped via
 // Gpu::wrap() / newBufferWithBytesNoCopy with zero copy and zero anonymous RAM.
 class RepackCache {

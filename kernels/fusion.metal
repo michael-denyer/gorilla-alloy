@@ -33,167 +33,78 @@ inline void hc_finish_wnew(threadgroup float (&scratch)[5][8], float scale, uint
   }
 }
 
-// One mix's norm, with an optional combine first and optional injection weights:
-//   n[row][c] = bf16(streams * rsqrt(mean sq + eps) * norm[c]), c = s * 2048 + d
-//   wNew[row][j] = 2 sigma((inject[j] . v) / 4), v the unrounded normalized values
-// Grid: (rows, 4), group: (256). One threadgroup per (row, stream) fills the GPU across small batches;
-// issues all loads before the combine store, uses one barrier, and combines the 4 streams' wPart in the last TG.
-kernel void hc_norm_f32_1bwl(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
-                             device const float *inject [[buffer(2)]], device bfloat *n [[buffer(3)]],
-                             device float *wNew [[buffer(4)]], device const float *branch [[buffer(5)]],
-                             device const float *wPrev [[buffer(6)]], device coherent(device) float4 *wPart [[buffer(7)]],
-                             device atomic_uint *done [[buffer(8)]], constant HcNormArgs &a [[buffer(9)]],
-                             uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float scratch[5][8];
-  const uint row = tg.x;
-  const uint s = tg.y;
-  const uint sg = tid >> 5;
-  const uint lane = tid & 31;
-  const uint d0 = tid * 4;
-  const uint d1 = d0 + 1024;
-  const uint c0 = s * kFHidden + d0;
-  const uint c1 = s * kFHidden + d1;
-
-  device float4 *st4 = (device float4 *)(streams + ulong(row) * kFWidth);
-  device const float4 *nm4 = (device const float4 *)norm;
-  device bfloat4 *n4 = (device bfloat4 *)(n + ulong(row) * kFWidth);
-
-  float4 x0 = st4[c0 >> 2];
-  float4 x1 = st4[c1 >> 2];
-  const float4 nm0 = nm4[c0 >> 2];
-  const float4 nm1 = nm4[c1 >> 2];
-  if (a.combine) {
-    device const float4 *br4 = (device const float4 *)(branch + ulong(row) * kFHidden);
-    const float wp = wPrev[row * kFStreams + s];
-    x0 = x0 + br4[d0 >> 2] * wp;
-    x1 = x1 + br4[d1 >> 2] * wp;
+template <bool Q8Inject>
+inline void hc_norm_1bwl_finish(device float4 *st4, device const float4 *nm4, device const void *inject,
+                                device bfloat4 *n4, device float *wNew, device coherent(device) float4 *wPart,
+                                device atomic_uint *done, threadgroup float (&scratch)[5][8], float4 x0, float4 x1,
+                                bool combine, bool hasInject, uint row, uint s, uint c0, uint c1, uint tid) {
+  const uint sg = tid >> 5, lane = tid & 31u;
+  const float4 xn0 = x0 * nm4[c0 >> 2], xn1 = x1 * nm4[c1 >> 2];
+  float p[4] = {};
+  if (hasInject) {
+    if constexpr (Q8Inject) {
+      hc_inject_q8((device const uchar *)inject, c0, c1, xn0, xn1, p);
+    } else {
+      device const float4 *inj4 = (device const float4 *)inject;
+      const uint wq = kFWidth >> 2;
+      for (uint j = 0; j < 4u; ++j)
+        p[j] = dot(xn0, inj4[j * wq + (c0 >> 2)]) + dot(xn1, inj4[j * wq + (c1 >> 2)]);
+    }
   }
-  float4 xn0 = x0 * nm0;
-  float4 xn1 = x1 * nm1;
-  float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
-  if (a.inject) {
-    device const float4 *inj4 = (device const float4 *)inject;
-    const uint wq = kFWidth >> 2;
-    p0 = dot(xn0, inj4[0 * wq + (c0 >> 2)]) + dot(xn1, inj4[0 * wq + (c1 >> 2)]);
-    p1 = dot(xn0, inj4[1 * wq + (c0 >> 2)]) + dot(xn1, inj4[1 * wq + (c1 >> 2)]);
-    p2 = dot(xn0, inj4[2 * wq + (c0 >> 2)]) + dot(xn1, inj4[2 * wq + (c1 >> 2)]);
-    p3 = dot(xn0, inj4[3 * wq + (c0 >> 2)]) + dot(xn1, inj4[3 * wq + (c1 >> 2)]);
-  }
-  if (a.combine) {
-    st4[c0 >> 2] = x0;
-    st4[c1 >> 2] = x1;
-  }
-  float ss = simd_sum(dot(x0, x0) + dot(x1, x1));
-  if (a.inject) p0 = simd_sum(p0), p1 = simd_sum(p1), p2 = simd_sum(p2), p3 = simd_sum(p3);
-  if (lane == 0) {
-    scratch[0][sg] = ss;
-    if (a.inject) scratch[1][sg] = p0, scratch[2][sg] = p1, scratch[3][sg] = p2, scratch[4][sg] = p3;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float ssTot = scratch[0][0] + scratch[0][1] + scratch[0][2] + scratch[0][3] +
-                scratch[0][4] + scratch[0][5] + scratch[0][6] + scratch[0][7];
-  const float scale = rsqrt(ssTot / float(kFHidden) + kFEps);
-  const bfloat4 nb0 = bfloat4(bfloat(xn0.x * scale), bfloat(xn0.y * scale), bfloat(xn0.z * scale), bfloat(xn0.w * scale));
-  const bfloat4 nb1 = bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale));
-  n4[c0 >> 2] = nb0;
-  n4[c1 >> 2] = nb1;
-  if (a.inject && tid == 0) hc_finish_wnew(scratch, scale, row, s, wPart, done, wNew);
-}
-
-// hc_norm_f32_1bwl with the same bits, reading lossless interleaved Q8_0 inject weights:
-// inject layout: uint4 qs[2048] (4 char4s per 4-element group, 32768 B) | half4 scales[256] (2048 B).
-// 3.76x smaller inject bandwidth (34.8 KB vs 128 KB) and 4x fewer inject load instructions.
-kernel void hc_norm_q8_1bwl(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
-                            device const uchar *inject [[buffer(2)]], device bfloat *n [[buffer(3)]],
-                            device float *wNew [[buffer(4)]], device const float *branch [[buffer(5)]],
-                            device const float *wPrev [[buffer(6)]], device coherent(device) float4 *wPart [[buffer(7)]],
-                            device atomic_uint *done [[buffer(8)]], constant HcNormArgs &a [[buffer(9)]],
-                            uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float scratch[5][8];
-  const uint row = tg.x;
-  const uint s = tg.y;
-  const uint sg = tid >> 5;
-  const uint lane = tid & 31;
-  const uint d0 = tid * 4;
-  const uint d1 = d0 + 1024;
-  const uint c0 = s * kFHidden + d0;
-  const uint c1 = s * kFHidden + d1;
-
-  device float4 *st4 = (device float4 *)(streams + ulong(row) * kFWidth);
-  device const float4 *nm4 = (device const float4 *)norm;
-  device bfloat4 *n4 = (device bfloat4 *)(n + ulong(row) * kFWidth);
-
-  float4 x0 = st4[c0 >> 2];
-  float4 x1 = st4[c1 >> 2];
-  const float4 nm0 = nm4[c0 >> 2];
-  const float4 nm1 = nm4[c1 >> 2];
-  if (a.combine) {
-    device const float4 *br4 = (device const float4 *)(branch + ulong(row) * kFHidden);
-    const float wp = wPrev[row * kFStreams + s];
-    x0 = x0 + br4[d0 >> 2] * wp;
-    x1 = x1 + br4[d1 >> 2] * wp;
-  }
-  const float4 xn0 = x0 * nm0;
-  const float4 xn1 = x1 * nm1;
-  float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
-  if (a.inject) {
-    device const uint4 *iq = (device const uint4 *)inject;
-    device const half4 *isc = (device const half4 *)(inject + 32768);
-    const uint4 u0 = iq[c0 >> 2];
-    const uint4 u1 = iq[c1 >> 2];
-    const float4 sc0 = float4(isc[c0 >> 5]);
-    const float4 sc1 = float4(isc[c1 >> 5]);
-    p0 = dot(xn0, float4(as_type<char4>(u0.x)) * sc0.x) + dot(xn1, float4(as_type<char4>(u1.x)) * sc1.x);
-    p1 = dot(xn0, float4(as_type<char4>(u0.y)) * sc0.y) + dot(xn1, float4(as_type<char4>(u1.y)) * sc1.y);
-    p2 = dot(xn0, float4(as_type<char4>(u0.z)) * sc0.z) + dot(xn1, float4(as_type<char4>(u1.z)) * sc1.z);
-    p3 = dot(xn0, float4(as_type<char4>(u0.w)) * sc0.w) + dot(xn1, float4(as_type<char4>(u1.w)) * sc1.w);
-  }
-  if (a.combine) {
-    st4[c0 >> 2] = x0;
-    st4[c1 >> 2] = x1;
-  }
+  if (combine) st4[c0 >> 2] = x0, st4[c1 >> 2] = x1;
   const float ss = simd_sum(dot(x0, x0) + dot(x1, x1));
-  if (a.inject) p0 = simd_sum(p0), p1 = simd_sum(p1), p2 = simd_sum(p2), p3 = simd_sum(p3);
-  if (lane == 0) {
+  if (hasInject)
+    for (uint j = 0; j < 4u; ++j) p[j] = simd_sum(p[j]);
+  if (lane == 0u) {
     scratch[0][sg] = ss;
-    if (a.inject) scratch[1][sg] = p0, scratch[2][sg] = p1, scratch[3][sg] = p2, scratch[4][sg] = p3;
+    if (hasInject)
+      for (uint j = 0; j < 4u; ++j) scratch[1u + j][sg] = p[j];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float ssTot = scratch[0][0] + scratch[0][1] + scratch[0][2] + scratch[0][3] +
                       scratch[0][4] + scratch[0][5] + scratch[0][6] + scratch[0][7];
   const float scale = rsqrt(ssTot / float(kFHidden) + kFEps);
-  const bfloat4 nb0 = bfloat4(bfloat(xn0.x * scale), bfloat(xn0.y * scale), bfloat(xn0.z * scale), bfloat(xn0.w * scale));
-  const bfloat4 nb1 = bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale));
-  n4[c0 >> 2] = nb0;
-  n4[c1 >> 2] = nb1;
-  if (a.inject && tid == 0) hc_finish_wnew(scratch, scale, row, s, wPart, done, wNew);
+  n4[c0 >> 2] = bfloat4(bfloat(xn0.x * scale), bfloat(xn0.y * scale), bfloat(xn0.z * scale), bfloat(xn0.w * scale));
+  n4[c1 >> 2] = bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale));
+  if (hasInject && tid == 0u) hc_finish_wnew(scratch, scale, row, s, wPart, done, wNew);
 }
 
-// Fused moe_combine_bf16 + hc_norm_q8_1bwl: combines the 9 routed+shared BF16 expert outputs directly
-// into streams * wPrev without a separate branch DRAM round-trip (-39 dispatches in decode!).
-// Exact bit-for-bit match to moe_combine_bf16 (bf16-rounded sum) followed by hc_norm_q8_1bwl.
-kernel void moe_combine_hc_norm_q8_1bwl(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
-                                       device const uchar *inject [[buffer(2)]], device bfloat *n [[buffer(3)]],
-                                       device float *wNew [[buffer(4)]], device const bfloat *expOut [[buffer(5)]],
-                                       device const float *routeW [[buffer(6)]], device const float *wPrev [[buffer(7)]],
-                                       device coherent(device) float4 *wPart [[buffer(8)]],
-                                       device atomic_uint *done [[buffer(9)]],
-                                       uint2 tg [[threadgroup_position_in_grid]],
-                                       uint tid [[thread_index_in_threadgroup]]) {
+template <bool Q8Inject>
+kernel void hc_norm_1bwl(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
+                         device const uchar *inject [[buffer(2)]], device bfloat *n [[buffer(3)]],
+                         device float *wNew [[buffer(4)]], device const float *branch [[buffer(5)]],
+                         device const float *wPrev [[buffer(6)]], device coherent(device) float4 *wPart [[buffer(7)]],
+                         device atomic_uint *done [[buffer(8)]], constant HcNormArgs &a [[buffer(9)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float scratch[5][8];
-  const uint row = tg.x;
-  const uint s = tg.y;
-  const uint sg = tid >> 5;
-  const uint lane = tid & 31;
-  const uint d0 = tid * 4;
-  const uint d1 = d0 + 1024;
-  const uint c0 = s * kFHidden + d0;
-  const uint c1 = s * kFHidden + d1;
-
+  const uint row = tg.x, s = tg.y, d0 = tid * 4u, d1 = d0 + 1024u, c0 = s * kFHidden + d0, c1 = s * kFHidden + d1;
   device float4 *st4 = (device float4 *)(streams + ulong(row) * kFWidth);
-  device const float4 *nm4 = (device const float4 *)norm;
-  device bfloat4 *n4 = (device bfloat4 *)(n + ulong(row) * kFWidth);
+  float4 x0 = st4[c0 >> 2], x1 = st4[c1 >> 2];
+  if (a.combine) {
+    device const float4 *br4 = (device const float4 *)(branch + ulong(row) * kFHidden);
+    const float wp = wPrev[row * kFStreams + s];
+    x0 += br4[d0 >> 2] * wp, x1 += br4[d1 >> 2] * wp;
+  }
+  hc_norm_1bwl_finish<Q8Inject>(st4, (device const float4 *)norm, inject,
+                                (device bfloat4 *)(n + ulong(row) * kFWidth), wNew, wPart, done, scratch, x0, x1,
+                                a.combine != 0u, a.inject != 0u, row, s, c0, c1, tid);
+}
 
+KERNEL("hc_norm_f32_1bwl", hc_norm_1bwl<false>)
+KERNEL("hc_norm_q8_1bwl", hc_norm_1bwl<true>)
+
+// Fused moe_combine_bf16 + hc_norm_q8_1bwl: combines the 9 routed+shared BF16 expert outputs directly
+// into streams * wPrev without a separate branch DRAM round-trip.
+kernel void moe_combine_hc_norm_q8_1bwl(device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],
+                                        device const uchar *inject [[buffer(2)]], device bfloat *n [[buffer(3)]],
+                                        device float *wNew [[buffer(4)]], device const bfloat *expOut [[buffer(5)]],
+                                        device const float *routeW [[buffer(6)]], device const float *wPrev [[buffer(7)]],
+                                        device coherent(device) float4 *wPart [[buffer(8)]],
+                                        device atomic_uint *done [[buffer(9)]],
+                                        uint2 tg [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float scratch[5][8];
+  const uint row = tg.x, s = tg.y, d0 = tid * 4u, d1 = d0 + 1024u, c0 = s * kFHidden + d0, c1 = s * kFHidden + d1;
   float4 b0 = float4(0.f), b1 = float4(0.f);
   for (uint r = 0; r < 9u; ++r) {
     const float rw = routeW[row * 9u + r];
@@ -203,38 +114,11 @@ kernel void moe_combine_hc_norm_q8_1bwl(device float *streams [[buffer(0)]], dev
   }
   const float4 br0 = float4(bfloat(b0.x), bfloat(b0.y), bfloat(b0.z), bfloat(b0.w));
   const float4 br1 = float4(bfloat(b1.x), bfloat(b1.y), bfloat(b1.z), bfloat(b1.w));
+  device float4 *st4 = (device float4 *)(streams + ulong(row) * kFWidth);
   const float wp = wPrev[row * kFStreams + s];
-  const float4 x0 = st4[c0 >> 2] + br0 * wp;
-  const float4 x1 = st4[c1 >> 2] + br1 * wp;
-  const float4 xn0 = x0 * nm4[c0 >> 2];
-  const float4 xn1 = x1 * nm4[c1 >> 2];
-
-  device const uint4 *iq = (device const uint4 *)inject;
-  device const half4 *isc = (device const half4 *)(inject + 32768);
-  const uint4 u0 = iq[c0 >> 2];
-  const uint4 u1 = iq[c1 >> 2];
-  const float4 sc0 = float4(isc[c0 >> 5]);
-  const float4 sc1 = float4(isc[c1 >> 5]);
-  float p0 = dot(xn0, float4(as_type<char4>(u0.x)) * sc0.x) + dot(xn1, float4(as_type<char4>(u1.x)) * sc1.x);
-  float p1 = dot(xn0, float4(as_type<char4>(u0.y)) * sc0.y) + dot(xn1, float4(as_type<char4>(u1.y)) * sc1.y);
-  float p2 = dot(xn0, float4(as_type<char4>(u0.z)) * sc0.z) + dot(xn1, float4(as_type<char4>(u1.z)) * sc1.z);
-  float p3 = dot(xn0, float4(as_type<char4>(u0.w)) * sc0.w) + dot(xn1, float4(as_type<char4>(u1.w)) * sc1.w);
-
-  st4[c0 >> 2] = x0;
-  st4[c1 >> 2] = x1;
-  const float ss = simd_sum(dot(x0, x0) + dot(x1, x1));
-  p0 = simd_sum(p0), p1 = simd_sum(p1), p2 = simd_sum(p2), p3 = simd_sum(p3);
-  if (lane == 0) {
-    scratch[0][sg] = ss;
-    scratch[1][sg] = p0, scratch[2][sg] = p1, scratch[3][sg] = p2, scratch[4][sg] = p3;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float ssTot = scratch[0][0] + scratch[0][1] + scratch[0][2] + scratch[0][3] +
-                      scratch[0][4] + scratch[0][5] + scratch[0][6] + scratch[0][7];
-  const float scale = rsqrt(ssTot / float(kFHidden) + kFEps);
-  n4[c0 >> 2] = bfloat4(bfloat(xn0.x * scale), bfloat(xn0.y * scale), bfloat(xn0.z * scale), bfloat(xn0.w * scale));
-  n4[c1 >> 2] = bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale));
-  if (tid == 0) hc_finish_wnew(scratch, scale, row, s, wPart, done, wNew);
+  hc_norm_1bwl_finish<true>(st4, (device const float4 *)norm, inject,
+                            (device bfloat4 *)(n + ulong(row) * kFWidth), wNew, wPart, done, scratch,
+                            st4[c0 >> 2] + br0 * wp, st4[c1 >> 2] + br1 * wp, true, true, row, s, c0, c1, tid);
 }
 
 // Coalesced GQA-8 attention decode: 1 threadgroup = (row r, KV head kh, split s),
@@ -269,7 +153,7 @@ inline void attn_decode_gqa8_impl(device const float *qIn, device const char *kC
     const uint n = min(8u, end + 1 - base);
     if (sg < n) {
       const ulong slot = slotOf(base + sg);
-      const ulong bBase = (ulong(slot >> 2) * 2u + kh) * 1024u + (lane >> 2) * 128u + (lane & 3u) * 4u + (slot & 3u);
+      const ulong bBase = kv_blk_byte(uint(slot), kh, lane * 8u);
       char kv[8], vv[8];
 #pragma unroll
       for (uint y = 0u; y < 8u; ++y) {

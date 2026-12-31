@@ -110,9 +110,7 @@ void packAf4TileRow(const uint16_t *src, uint32_t K, uint32_t col, uint8_t *base
   packAf4TileRowF32(tmp, K, col, base, colTile);
 }
 
-inline BufView atBf16(BufView v, uint64_t elems) {
-  return {v.buffer, v.offset + elems * 2, v.host ? v.host + elems * 2 : nullptr};
-}
+inline BufView atBf16(BufView v, uint64_t elems, uint64_t count = 0) { return v.slice(elems * 2, count * 2); }
 
 void rmsBf16(Encoder &enc, BufView x, BufView w, BufView out, uint32_t rows, uint32_t width) {
   const RmsArgs a{width, kEps};
@@ -200,7 +198,7 @@ BufView DraftModel::f32(const std::string &name, const std::vector<uint64_t> &sh
 }
 
 DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &target, BufView embedding)
-    : gpu_(gpu), weights_(weights), file_(gpu.wrap(weights.base(), weights.size())), embedding_(embedding) {
+    : gpu_(gpu), weights_(weights), embedding_(embedding) {
   checkDraftKernels(gpu);
   const auto loadAf4 = [&](const std::string &name, uint32_t N, uint32_t K) -> Af4Mat {
     const auto &e = weights.tensor(name, {N, K});
@@ -254,8 +252,8 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
     l.gate = loadAf4(b + "mlp.gate_proj.weight", kInter, H);
     l.up = loadAf4(b + "mlp.up_proj.weight", kInter, H);
     l.down = loadAf4(b + "mlp.down_proj.weight", H, kInter);
-    l.ringK = atBf16(ringKAll_, uint64_t(L) * kWindow * kKv);
-    l.ringV = atBf16(ringVAll_, uint64_t(L) * kWindow * kKv);
+    l.ringK = atBf16(ringKAll_, uint64_t(L) * kWindow * kKv, uint64_t(kWindow) * kKv);
+    l.ringV = atBf16(ringVAll_, uint64_t(L) * kWindow * kKv, uint64_t(kWindow) * kKv);
     l.inNorm = f32(b + "input_layernorm.weight", {H});
     l.postNorm = f32(b + "post_attention_layernorm.weight", {H});
     l.qNorm = f32(b + "self_attn.q_norm.weight", {128});
@@ -272,7 +270,7 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
   const auto codebook = [&](const std::string &name) -> BufView {
     const auto &e = weights.tensor(name, {target.tensor("output.weight").dims[1], kSel});
     if (e.offset % 4) throw std::runtime_error(name + " is not 4-byte aligned");
-    return {file_.buffer, e.offset, file_.host + e.offset};
+    return gpu.view(e.data, e.bytes, name.c_str());
   };
   predecessors_ = codebook("candidate_selector.predecessor_codebook");
   successors_ = codebook("candidate_selector.successor_codebook");

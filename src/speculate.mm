@@ -47,7 +47,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   if (prompt.empty()) throw std::runtime_error("an empty prompt");
   if (prefixTokens >= prompt.size()) throw std::runtime_error("prefixTokens must be < prompt.size()");
   sampling.validate();
-  const bool sampleMode = !sampling.isGreedy() && sampling.topK != 1;
+  const bool sampleMode = !sampling.isGreedy();
   const Logits logits = sampleMode ? Logits::All : Logits::None;
   if (sampleMode && !sampler_) sampler_ = std::make_unique<Sampler>(target_.gpu());
   SamplingRng rng(sampling.seed);
@@ -75,7 +75,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
         [&](Encoder &enc, BufView captures, uint32_t rows) {
           draft_.addContext(enc, captures, rows, promptLen - draft_.contextLength() - rows);
         },
-        prefixTokens, beforeChunk);
+        prefixTokens, beforeChunk, logits);
     st.cancelled = !first;
     if (st.cancelled) return st;
     next = *first;
@@ -85,11 +85,12 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
       st.cancelled = beforeChunk && !beforeChunk();
       if (st.cancelled) return st;
       const uint32_t rows = uint32_t(std::min<size_t>(Engine::kMaxRows, prompt.size() - i));
+      const bool isLast = i + rows == prompt.size();
       Encoder enc(target_);
-      target_.encode(enc, prompt.data() + i, rows, nullptr, logits);
+      target_.encode(enc, prompt.data() + i, rows, nullptr, isLast ? logits : Logits::None);
       draft_.addContext(enc, target_.s.captures, rows);
       enc.finish();
-      if (sampleMode && i + rows == prompt.size()) {
+      if (sampleMode && isLast) {
         next = sampler_->sampleRow(target_.s.logits, rows - 1, Engine::kVocab, sampling, rng);
       } else {
         next = reinterpret_cast<const uint32_t *>(target_.s.argmax.host)[rows - 1];
@@ -133,8 +134,8 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
                                   : LookupMatch{};
     // All rows of a step use the same kind of attention. A tree with rows on both sides of the position where plain
     // decoding changes from dense to sparse attention would round its first rows in another way than plain decoding.
-    const uint32_t position = target_.position();
-    const uint32_t deepest = position < kQsaThreshold ? kQsaThreshold - 1 - position : kMaxVerifyRows - 1;
+    static_assert(kVerifyQsaThreshold == kQsaThreshold);
+    const uint32_t deepest = maxVerifyDepth(target_.position());
     const VerifyTree tree = buildVerify(lat, next, match, lookupAcceptance_, policy, deepest, sampleMode);
     const auto c2 = Clock::now();
     const uint32_t rows = uint32_t(tree.tokens.size());

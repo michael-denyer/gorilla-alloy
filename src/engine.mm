@@ -126,19 +126,16 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
       addDenseM2d(*w);
     }
   };
-  const auto addMoeM2d = [&](const Weight &w, MoeNativePlanes &out, bool isShared) {
+  const auto addMoeM2d = [&](Weight &w, bool isShared) {
     const Tensor &t = *w.t;
     if (!(isShared ? isMoeSharedType(t.type) : isMoeNativeType(t.type)))
       throw std::runtime_error(t.name + ": no matmul2d expert layout for type " + typeName(t.type));
     const PlaneShape shape = moeM2dShape(t);
+    const MoePlaneSpec sp = moePlaneSpec(t.type);
     const uint32_t experts = isShared ? 1u : uint32_t(t.dims[2]), perPart = 64;
     repacks.push_back({t.name + ":moe_m2d", shape, uint32_t(t.type),
-                       [&, shape](BufView buf) {
-                         const auto plane = [&](uint64_t offset) {
-                           return BufView{buf.buffer, buf.offset + offset, buf.host + offset};
-                         };
-                         out = {buf, moePlaneSpec(t.type).p1Bytes ? plane(shape.p1Off) : buf, plane(shape.metaOff),
-                                uint32_t(t.type), w.K, w.N};
+                       [&w, shape, sp](BufView buf) {
+                         w.m2d = {buf, sp.p1Bytes ? shape.p1Off : 0, sp.metaBytes ? shape.metaOff : 0};
                        },
                        (experts + perPart - 1) / perPart, [=, &t](uint8_t *to, uint32_t part) {
                          repackMoeNativeRange(t, to, to + shape.p1Off, to + shape.metaOff, part * perPart,
@@ -178,12 +175,12 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
     addHyperM2d(w.ffnHyper);
     for (Weight *pw : {&w.qkvGate, &w.betaAlpha, &w.ssmOut, &w.q, &w.k, &w.v, &w.o, &w.pleKey, &w.pleValue})
       addDenseM2d(*pw);
-    addMoeM2d(w.gateExps, w.gateM2d, false);
-    addMoeM2d(w.upExps, w.upM2d, false);
-    addMoeM2d(w.downExps, w.downM2d, false);
-    addMoeM2d(w.gateShared, w.gateSharedM2d, true);
-    addMoeM2d(w.upShared, w.upSharedM2d, true);
-    addMoeM2d(w.downShared, w.downSharedM2d, true);
+    addMoeM2d(w.gateExps, false);
+    addMoeM2d(w.upExps, false);
+    addMoeM2d(w.downExps, false);
+    addMoeM2d(w.gateShared, true);
+    addMoeM2d(w.upShared, true);
+    addMoeM2d(w.downShared, true);
   }
 
   // Only an engine with the whole model uses the repack cache.
@@ -283,7 +280,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.routerLogits = f(uint64_t(kLayers) * R * 256, "router");
   s.ids = f(uint64_t(kLayers) * R * 9, "ids");
   s.routeWeights = f(R * 9, "route-w");
-  static_assert(kGroupActive == 257 + kMaxRows * 9);
+  static_assert(5120 >= kM2dGroupsWords);
   s.groups = f(5120, "expert-groups");
   s.routeDone = f(1, "route-done");
   s.expActBf16 = gpu_->alloc(uint64_t(R) * 9 * 512 * 2, "exp-act-bf16");
@@ -391,16 +388,7 @@ void Engine::bindLayer(uint32_t L) {
   }
 }
 
-BufView Engine::view(const Tensor &t) {
-  if (t.bytes < (1u << 20)) {
-    BufView out = gpu_->alloc(t.bytes, t.name.c_str());
-    std::memcpy(out.host, t.data, t.bytes);
-    return out;
-  }
-  const uint64_t pad = reinterpret_cast<uintptr_t>(t.data) % Gpu::kPage;
-  const BufView pages = gpu_->wrap(const_cast<uint8_t *>(t.data) - pad, t.bytes + pad);
-  return {pages.buffer, pad, pages.host + pad};
-}
+BufView Engine::view(const Tensor &t) { return gpu_->view(t.data, t.bytes, t.name.c_str()); }
 
 Weight Engine::weight(const std::string &name) {
   const Tensor &t = model_->tensor(name);

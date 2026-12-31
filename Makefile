@@ -39,7 +39,7 @@ $(BUILD)/macos26/%.air: kernels/%.metal $(KERNEL_HEADERS)
 	mkdir -p $(BUILD)/macos26
 	MACOSX_DEPLOYMENT_TARGET=26.0 xcrun metal -std=metal4.0 -O2 -c $< -o $@
 
-CHECKED_KERNELS := dense_m2d moe_m2d draft_m2d prefill_moe prefill_attn prefill_dense
+CHECKED_KERNELS := dense_m2d moe_m2d draft_m2d prefill_moe prefill_attn prefill_dense prefill_hc
 $(BUILD)/macos26/gorilla-alloy.metallib: $(CHECKED_KERNELS:%=$(BUILD)/macos26/%.air)
 	MACOSX_DEPLOYMENT_TARGET=26.0 xcrun metallib $^ -o $@
 

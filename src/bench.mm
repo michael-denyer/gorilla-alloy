@@ -24,11 +24,12 @@ std::vector<Prompt> shortPrompts(const std::string &path) {
   if (!in) throw std::runtime_error("cannot read " + path);
   const JsonValue file = parseJson({std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()});
   const JsonValue *list = file.get("short");
-  if (!list || list->arr.empty()) throw std::runtime_error("no short prompts in " + path);
+  if (!list || !list->isArray() || list->arr.empty()) throw std::runtime_error("no short prompts in " + path);
   std::vector<Prompt> prompts;
   for (const JsonValue &p : list->arr) {
     const JsonValue *category = p.get("category"), *text = p.get("text");
-    if (!category || !text) throw std::runtime_error("a prompt in " + path + " has no category or no text");
+    if (!category || !category->isString() || !text || !text->isString())
+      throw std::runtime_error("a prompt in " + path + " has no string category or text");
     prompts.push_back({category->str, text->str});
   }
   return prompts;

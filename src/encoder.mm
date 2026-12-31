@@ -7,6 +7,7 @@ Encoder::Encoder(Engine &e) : Encoder(e.gpu()) {}
 Encoder::Encoder(Gpu &gpu) : gpu_(gpu) { open(); }
 
 void Encoder::open() {
+  gpu_.ensureResident();
   cb_ = [gpu_.queue() commandBuffer];
   enc_ = [cb_ computeCommandEncoder];
   [enc_ setTexture:gpu_.grids() atIndex:0];
@@ -68,31 +69,20 @@ void Encoder::dispatchIndirect(const std::string &kernel, std::initializer_list<
   profiled(kernel);
 }
 
-void Encoder::moeM2dChained(const MoeNativePlanes &g, const MoeNativePlanes &u, const MoeNativePlanes &d,
-                            const MoeNativePlanes &sg, const MoeNativePlanes &su, const MoeNativePlanes &sd,
+void Encoder::moeM2dChained(const Weight &g, const Weight &u, const Weight &d,
+                            const Weight &sg, const Weight &su, const Weight &sd,
                             BufView xBf16, BufView actBf16, BufView expOutBf16, BufView groups) {
-  const std::string kernel = "moe_m2d_chain_" + std::to_string(g.type) + "_" + std::to_string(u.type) + "_" +
-                             std::to_string(d.type) + "_" + std::to_string(sg.type) + "_" +
-                             std::to_string(su.type) + "_" + std::to_string(sd.type);
+  const auto ty = [](const Weight &w) { return std::to_string(uint32_t(w.t->type)); };
+  const std::string kernel = "moe_m2d_chain_" + ty(g) + "_" + ty(u) + "_" + ty(d) + "_" +
+                             ty(sg) + "_" + ty(su) + "_" + ty(sd);
   [enc_ setComputePipelineState:gpu_.pipeline(kernel)];
-  [enc_ setBuffer:g.p0.buffer offset:g.p0.offset atIndex:0];
-  [enc_ setBuffer:g.p1.buffer offset:g.p1.offset atIndex:1];
-  [enc_ setBuffer:g.meta.buffer offset:g.meta.offset atIndex:2];
-  [enc_ setBuffer:u.p0.buffer offset:u.p0.offset atIndex:3];
-  [enc_ setBuffer:u.p1.buffer offset:u.p1.offset atIndex:4];
-  [enc_ setBuffer:u.meta.buffer offset:u.meta.offset atIndex:5];
-  [enc_ setBuffer:d.p0.buffer offset:d.p0.offset atIndex:6];
-  [enc_ setBuffer:d.p1.buffer offset:d.p1.offset atIndex:7];
-  [enc_ setBuffer:d.meta.buffer offset:d.meta.offset atIndex:8];
-  [enc_ setBuffer:sg.p0.buffer offset:sg.p0.offset atIndex:9];
-  [enc_ setBuffer:sg.p1.buffer offset:sg.p1.offset atIndex:10];
-  [enc_ setBuffer:sg.meta.buffer offset:sg.meta.offset atIndex:11];
-  [enc_ setBuffer:su.p0.buffer offset:su.p0.offset atIndex:12];
-  [enc_ setBuffer:su.p1.buffer offset:su.p1.offset atIndex:13];
-  [enc_ setBuffer:su.meta.buffer offset:su.meta.offset atIndex:14];
-  [enc_ setBuffer:sd.p0.buffer offset:sd.p0.offset atIndex:15];
-  [enc_ setBuffer:sd.p1.buffer offset:sd.p1.offset atIndex:16];
-  [enc_ setBuffer:sd.meta.buffer offset:sd.meta.offset atIndex:17];
+  NSUInteger idx = 0;
+  for (const Weight *w : {&g, &u, &d, &sg, &su, &sd}) {
+    const BufView p0 = w->m2d.p0(), p1 = w->m2d.p1(), meta = w->m2d.meta();
+    [enc_ setBuffer:p0.buffer offset:p0.offset atIndex:idx++];
+    [enc_ setBuffer:p1.buffer offset:p1.offset atIndex:idx++];
+    [enc_ setBuffer:meta.buffer offset:meta.offset atIndex:idx++];
+  }
   [enc_ setBuffer:xBf16.buffer offset:xBf16.offset atIndex:18];
   [enc_ setBuffer:actBf16.buffer offset:actBf16.offset atIndex:19];
   [enc_ setBuffer:expOutBf16.buffer offset:expOutBf16.offset atIndex:20];

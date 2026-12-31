@@ -13,7 +13,7 @@ struct SamplingParams {
   float minP = 0.0f;        // in [0, 1]; 0.0 => disabled
   uint64_t seed = 0;        // deterministic seed
 
-  bool isGreedy() const { return temperature == 0.0f; }
+  bool isGreedy() const { return temperature == 0.0f || topK == 1; }
   void validate() const;
 };
 

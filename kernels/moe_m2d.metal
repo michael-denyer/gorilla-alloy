@@ -15,6 +15,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 #include "common.h"
+#include "dense_decode.h"
 #include "iq_entry.h"
 #include "../src/kernel_args.h"
 #include "../src/quant_tables.h"
@@ -23,96 +24,9 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-constant constexpr uint kM2dTileRows = 64u;
-constant constexpr uint kM2dGuCols = 16u;       // 512 / 32
-constant constexpr uint kM2dDownCols = 32u;     // 2048 / 64
-constant constexpr uint kM2dChainedGridOff = 0u;
-constant constexpr uint kM2dNTilesIdx = 4u;
-constant constexpr uint kM2dTilesOff = 16u;     // 16..402 (up to 129 * 3)
-constant constexpr uint kM2dSlotsOff = 416u;    // 416..559 (up to 16 * 9)
-constant constexpr uint kM2dCountersOff = 576u; // 576..4832 (up to 129 * 33)
-constant constexpr uint kM2dSharedExpert = 256u;
 constant constexpr uint kM2dReady = 1u;
 constant constexpr uint kM2dGivenUp = 2u;
 constant constexpr uint kM2dPolls = 4096u;
-
-inline uint m2d_spread1(uint b) { return (b & 0x55u) | ((b & 0xAAu) << 15); }
-inline uint m2d_spread2(uint u) { return (u & 0x3333u) | ((u & 0xCCCCu) << 14); }
-inline uint4 m2d_nibble_pairs(uint w) { return (uint4(w) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu; }
-
-// ---- Shared expert chunk-order format traits (Q5_K, Q6_K, IQ4_XS) ----
-template <uint TYPE> struct SharedFmtTraits;
-
-template <> struct SharedFmtTraits<GGML_Q5_K> {
-  static constexpr constant uint P0 = 16u, P1 = 4u, MB = 16u;
-  struct SuperMeta { uint4 hdr; };
-  static inline SuperMeta loadMeta(device const uchar *meta) {
-    return {*(device const uint4 *)meta};
-  }
-  template <class Grids>
-  static inline void decodeEntry(Grids, device const uchar *p0, device const uchar *p1, SuperMeta m, uint jg, ushort c, thread half4 &lo, thread half4 &hi) {
-    uint sc, mn;
-    if (jg < 4u) {
-      const uint sh = 8u * jg;
-      sc = (m.hdr.y >> sh) & 63u;
-      mn = (m.hdr.z >> sh) & 63u;
-    } else {
-      const uint sh = 8u * (jg - 4u), w = m.hdr.w >> sh;
-      sc = (w & 0xFu) | (((m.hdr.y >> sh) >> 6) & 3u) << 4;
-      mn = ((w >> 4) & 0xFu) | (((m.hdr.z >> sh) >> 6) & 3u) << 4;
-    }
-    const float d = float(as_type<half>(ushort(m.hdr.x & 0xFFFFu)));
-    const float dm = float(as_type<half>(ushort(m.hdr.x >> 16)));
-    const float s = d * float(sc) * 0x1p24f;
-    const float off = -dm * float(mn);
-    const uint q0 = *(device const uint *)(p0 + 4u * c);
-    const uint q1 = m2d_spread1(uint(p1[c]));
-    const uint4 codes = m2d_nibble_pairs(q0) | (((uint4(q1) >> uint4(0u, 2u, 4u, 6u)) & 0x00010001u) << 4);
-    lo = half4(fma(float4(as_type<half4>(codes.xy)), float4(s), float4(off)));
-    hi = half4(fma(float4(as_type<half4>(codes.zw)), float4(s), float4(off)));
-  }
-};
-
-template <> struct SharedFmtTraits<GGML_Q6_K> {
-  static constexpr constant uint P0 = 16u, P1 = 8u, MB = 20u;
-  struct SuperMeta { uint4 sc; float d; };
-  static inline SuperMeta loadMeta(device const uchar *meta) {
-    const uint4 sc = uint4(*(device const packed_uint4 *)meta);
-    const float d = float(*(device const half *)(meta + 16u));
-    return {sc, d};
-  }
-  template <class Grids>
-  static inline void decodeEntry(Grids, device const uchar *p0, device const uchar *p1, SuperMeta m, uint jg, ushort c, thread half4 &lo, thread half4 &hi) {
-    const uint w = (jg < 2u) ? m.sc.x : (jg < 4u) ? m.sc.y : (jg < 6u) ? m.sc.z : m.sc.w;
-    const uint pair = w >> (16u * (jg & 1u));
-    const float s0 = m.d * float(as_type<char>(uchar(pair & 0xFFu)));
-    const float s1 = m.d * float(as_type<char>(uchar((pair >> 8) & 0xFFu)));
-    const uint q0 = *(device const uint *)(p0 + 4u * c);
-    const uint q1 = m2d_spread2(uint(*(device const ushort *)(p1 + 2u * c)));
-    const uint4 codes = (m2d_nibble_pairs(q0) << 2) | ((uint4(q1) >> uint4(0u, 4u, 8u, 12u)) & 0x00030003u);
-    lo = half4(fma(float4(as_type<half4>(codes.xy)), float4(s0 * 0x1p24f), float4(-32.0f * s0)));
-    hi = half4(fma(float4(as_type<half4>(codes.zw)), float4(s1 * 0x1p24f), float4(-32.0f * s1)));
-  }
-};
-
-template <> struct SharedFmtTraits<GGML_IQ4_XS> {
-  static constexpr constant uint P0 = 16u, P1 = 0u, MB = 8u;
-  struct SuperMeta { float d; uint sh; uint sl; };
-  static inline SuperMeta loadMeta(device const uchar *meta) {
-    const uint2 u = *(device const uint2 *)meta;
-    return {float(as_type<half>(ushort(u.x & 0xFFFFu))), u.x >> 16, u.y};
-  }
-  template <class Grids>
-  static inline void decodeEntry(Grids, device const uchar *p0, device const uchar * /*p1*/, SuperMeta m, uint jg, ushort c, thread half4 &lo, thread half4 &hi) {
-    const int ls = int((m.sl >> (4u * jg)) & 0xFu) | int(((m.sh >> (2u * jg)) & 3u) << 4);
-    const float s = m.d * float(ls - 32);
-    const uchar4 b = as_type<uchar4>(*(device const uint *)(p0 + 4u * c));
-    lo = half4(float4(float(kIQ4NLValues[b.x & 15u]), float(kIQ4NLValues[b.x >> 4]),
-                      float(kIQ4NLValues[b.y & 15u]), float(kIQ4NLValues[b.y >> 4])) * s);
-    hi = half4(float4(float(kIQ4NLValues[b.z & 15u]), float(kIQ4NLValues[b.z >> 4]),
-                      float(kIQ4NLValues[b.w & 15u]), float(kIQ4NLValues[b.w >> 4])) * s);
-  }
-};
 
 // The 8 inputs of group `g` that a lane multiplies, the first 4 for the first 16 columns. A routed expert's planes are in
 // entry order, so its lanes read 16 neighbouring bytes. The shared expert's are in chunk order, two runs of 8 bytes.
@@ -215,13 +129,13 @@ inline void moe_m2d_gu_tile(IqGridTexture grids, device const uchar *gp0, device
     const uint r0 = min(uint(coord.y), nRows - 1u);
     device const uint2 *x0 = (device const uint2 *)(xBf16 + ulong(r0) * 2048u + coord.x);
     if (nRows <= 8u) {
-      if (simd == 0u) moe_m2d_walk<SharedFmtTraits<SH_G>, false>(grids, sgp0, sgp1, sgmeta, x0, x0, 0u, col0, 512u, 2048u, ushort(lane), sums);
-      else            moe_m2d_walk<SharedFmtTraits<SH_U>, false>(grids, sup0, sup1, sumeta, x0, x0, 0u, col0, 512u, 2048u, ushort(lane), sums);
+      if (simd == 0u) moe_m2d_walk<FmtInfo<SH_G>, false>(grids, sgp0, sgp1, sgmeta, x0, x0, 0u, col0, 512u, 2048u, ushort(lane), sums);
+      else            moe_m2d_walk<FmtInfo<SH_U>, false>(grids, sup0, sup1, sumeta, x0, x0, 0u, col0, 512u, 2048u, ushort(lane), sums);
     } else {
       const uint r1 = min(uint(coord.y) + 8u, nRows - 1u);
       device const uint2 *x1 = (device const uint2 *)(xBf16 + ulong(r1) * 2048u + coord.x);
-      if (simd == 0u) moe_m2d_walk<SharedFmtTraits<SH_G>, true>(grids, sgp0, sgp1, sgmeta, x0, x1, 0u, col0, 512u, 2048u, ushort(lane), sums);
-      else            moe_m2d_walk<SharedFmtTraits<SH_U>, true>(grids, sup0, sup1, sumeta, x0, x1, 0u, col0, 512u, 2048u, ushort(lane), sums);
+      if (simd == 0u) moe_m2d_walk<FmtInfo<SH_G>, true>(grids, sgp0, sgp1, sgmeta, x0, x1, 0u, col0, 512u, 2048u, ushort(lane), sums);
+      else            moe_m2d_walk<FmtInfo<SH_U>, true>(grids, sup0, sup1, sumeta, x0, x1, 0u, col0, 512u, 2048u, ushort(lane), sums);
     }
   } else {
     const uint r0 = min(uint(coord.y), nRows - 1u);
@@ -308,11 +222,11 @@ inline void moe_m2d_down_tile(IqGridTexture grids, device const uchar *dp0, devi
     const uint r0 = min(uint(coord.y), nRows - 1u);
     auto x0 = (device coherent(device) const uint2 *)(actBf16 + ulong(firstSlot + r0) * 512u + coord.x);
     if (nRows <= 8u) {
-      moe_m2d_walk<SharedFmtTraits<SH_D>, false>(grids, sdp0, sdp1, sdmeta, x0, x0, 0u, col0, 2048u, 512u, ushort(lane), sums);
+      moe_m2d_walk<FmtInfo<SH_D>, false>(grids, sdp0, sdp1, sdmeta, x0, x0, 0u, col0, 2048u, 512u, ushort(lane), sums);
     } else {
       const uint r1 = min(uint(coord.y) + 8u, nRows - 1u);
       auto x1 = (device coherent(device) const uint2 *)(actBf16 + ulong(firstSlot + r1) * 512u + coord.x);
-      moe_m2d_walk<SharedFmtTraits<SH_D>, true>(grids, sdp0, sdp1, sdmeta, x0, x1, 0u, col0, 2048u, 512u, ushort(lane), sums);
+      moe_m2d_walk<FmtInfo<SH_D>, true>(grids, sdp0, sdp1, sdmeta, x0, x1, 0u, col0, 2048u, 512u, ushort(lane), sums);
     }
   } else {
     const uint r0 = min(uint(coord.y), nRows - 1u);

@@ -3,15 +3,15 @@
 // and the commit of the rows that the previous step accepted. Values splash
 // rounds to bf16 are rounded at the same points and kept in float buffers.
 #include <metal_stdlib>
+#include "common.h"
 #include "kv_layout.h"
 #include "../src/kernel_args.h"
 using namespace metal;
 
 constant constexpr float kEps = 1e-6f;
-inline float bf16r(float x) { return float(bfloat(x)); }
 
 // R rows: q [rows][8192] (head qh: q at qh*512, gate at qh*512+256), k [rows][512], v [rows][512].
-// KV cache per layer: codes [ctx][2][256] int8 for K and V, scales [ctx][2] float for each.
+// KV cache per layer: 4-token transposed int8 blocks [ctx/4][2][1024] (kv_layout.h) for K and V, scales [ctx][2] float.
 
 // q/k RMS norm + NeoX RoPE on the first 64 dims at the row's position (the
 // committed tokens plus its depth); K and raw V stored as INT8 rows at slot
