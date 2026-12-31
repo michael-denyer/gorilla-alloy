@@ -32,7 +32,7 @@ LookupAgreement tokenAgreement(uint32_t token, uint32_t depth, const Lattice &l)
 } // namespace
 
 VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &match,
-                       const LookupAcceptance &acceptance, const TreePolicy &policy, uint32_t deepest) {
+                       const LookupAcceptance &acceptance, const TreePolicy &policy, uint32_t deepest, bool sampled) {
   VerifyTree t{{anchor}, {-1}, {0}, {1.0}, 0};
   const uint32_t draftDepth = std::min(P, deepest);
   double scores[C], q[C];
@@ -142,7 +142,6 @@ VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &mat
     t.parents.push_back(int32_t(e.parent));
     t.fromLookup.push_back(e.fromChain ? 1 : 0);
     t.estimates.push_back(e.estimate);
-    if (e.fromChain) ++t.lookupRows;
 
     if (e.fromChain) {
       if (e.depth + 1 < chainLen)
@@ -151,6 +150,17 @@ VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &mat
       expandDraft(newRow, e.candIndex, e.estimate);
     }
   }
+
+  constexpr size_t kNarrowRows = 8;
+  double wideGain = 0;
+  for (size_t r = kNarrowRows; r < t.tokens.size(); ++r) wideGain += t.estimates[r] - policy.leastEstimate;
+  if (sampled && t.tokens.size() > kNarrowRows && wideGain < policy.leastWideGain) {
+    t.tokens.resize(kNarrowRows);
+    t.parents.resize(kNarrowRows);
+    t.fromLookup.resize(kNarrowRows);
+    t.estimates.resize(kNarrowRows);
+  }
+  t.lookupRows = uint32_t(std::count(t.fromLookup.begin(), t.fromLookup.end(), 1));
   return t;
 }
 

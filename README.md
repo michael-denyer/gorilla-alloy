@@ -68,8 +68,8 @@ Qwen4-35B-A3B has 35 billion parameters and, beside them, an n-gram table of 20 
 
 Writing one token at a time forces the GPU to re-read gigabytes of weights for every single word. **Speculative decoding** breaks that bottleneck without changing the model's answer:
 
-1. **Guess ahead (`1.4 ms`):** A tiny 4-bit **DFlash2** draft model guesses the next tokens, and a **prompt lookup** spots phrases or code that the text has used before. The best guesses of both form a small branching tree of up to **7 candidate next tokens**. At temperature 0, the GPU starts the draft's pass right behind the check before it, without waiting for the CPU.
-2. **Check all guesses at once (`17.9 ms`):** The 35B target model checks **all 8 tree positions**, the last token and the 7 guesses, **in one Metal 4 step**. The step reads the dense weights once instead of eight times, and an expert that several positions need only once.
+1. **Guess ahead (`1.4 ms`):** A tiny 4-bit **DFlash2** draft model guesses the next tokens, and a **prompt lookup** spots phrases or code that the text has used before. The best guesses of both form a small branching tree of up to **15 candidate next tokens**. At temperature 0, the GPU starts the draft's pass right behind the check before it, without waiting for the CPU.
+2. **Check all guesses at once (`17.9 ms`):** The 35B target model checks **every tree position**, the last token and all the guesses, **in one Metal 4 step**. The step reads the dense weights once instead of once for each position, and an expert that several positions need only once.
 3. **Keep every right guess:** The engine walks down the tree and keeps every token that the 35B model agrees with, plus one more that the 35B model adds itself. The six benchmark prompts average between **2.7 and 6.1 tokens per cycle**, and 4.6 over all. The output is the same as that of slow one-token-at-a-time decoding.
 
 When you enable `temperature > 0`, **exact tree sampling** draws every token from the target's own distribution with a deterministic `SplitMix64` RNG, and follows the tree for as long as it holds the drawn tokens. A seed gives the same text with or without speculation.
@@ -124,7 +124,7 @@ The two engines ran on different schedules, so a few tokens per second between t
 
 On average, a decode cycle takes 1.40 ms for the draft and 17.92 ms for the check, **19.3 ms** in all, and writes 4.57 tokens. A cycle of Splash takes 20.60 ms.
 
-The code on `main` is faster than this release. It scores **294.9 tok/s** over five rounds (275.3 to 306.0, with `--nonce-seed 42`). [docs/results.md](docs/results.md#300-toks) says what limits it.
+The code on `main` is faster than this release. It scores **300 tok/s** over 20 rounds (276.0 to 310.6). [docs/results.md](docs/results.md#300-toks) says what limits it.
 
 ### Other measurements
 
@@ -207,8 +207,8 @@ build/gorilla-alloy greedy "Explain why the sky is blue in two sentences." 128
 build/gorilla-alloy greedy "Write a haiku about Metal shaders." 64 \
   --temperature 0.7 --top-k 40 --top-p 0.9 --seed 42
 
-# Speculative decode of 256 tokens, with the defaults of the server: a tree of up to 7 rows, any of which the prompt
-# lookup may fill (`spec PROMPT 256 7 15` in full)
+# Speculative decode of 256 tokens, with the defaults of the server: a tree of up to 15 rows, any of which the prompt
+# lookup may fill (`spec PROMPT 256 15 15` in full)
 build/gorilla-alloy spec "Write a C++20 LRU cache." 256
 
 # Sampled speculative decode (same text as the greedy command with the same flags)
@@ -231,7 +231,7 @@ Start the local server:
 
 ```sh
 build/gorilla-alloy serve --host 127.0.0.1 --port 8123 \
-  --max-context 32768 --rows 7 --lookup-rows 15
+  --max-context 32768 --rows 15 --lookup-rows 15
 ```
 
 Endpoints:

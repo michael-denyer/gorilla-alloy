@@ -93,6 +93,7 @@ int main() {
           "the lookup chain reaches past the draft");
 
   // A tree with a threshold is the start of the same tree without it: the rows that reach the threshold.
+  uint32_t stayed = 0, went = 0, narrow = 0;
   for (int i = 0; i < 200; ++i) {
     const Lattice l = randomLattice(rng, 1.f + float(i % 4));
     TreePolicy every, some;
@@ -108,7 +109,20 @@ int main() {
               std::equal(cut.parents.begin(), cut.parents.end(), all.parents.begin()),
           "a threshold drops the rows below it and no others");
     checkShape(cut, 5, some.rows);
+
+    // In a sampled reply, the rows past the eighth stay together or go together, by what they gain in all.
+    some.leastWideGain = 0.1 * (i % 5);
+    double gain = 0;
+    for (size_t r = 8; r < cut.estimates.size(); ++r) gain += cut.estimates[r] - some.leastEstimate;
+    const size_t full = cut.tokens.size(), want = full > 8 && gain < some.leastWideGain ? 8 : full;
+    const VerifyTree chosen = buildVerify(l, 5, match, acceptance, some, kMaxVerifyRows - 1, true);
+    check(chosen.tokens.size() == want &&
+              std::equal(chosen.tokens.begin(), chosen.tokens.end(), cut.tokens.begin()),
+          "a wide tree gains enough, and a narrow one is its first eight rows");
+    checkShape(chosen, 5, some.rows);
+    ++(full <= 8 ? narrow : want == 8 ? went : stayed);
   }
+  check(stayed && went && narrow, "the trees above include wide, shortened and narrow ones");
 
   wide.rows = kMaxVerifyRows;
   bool refused = false;

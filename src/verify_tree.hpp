@@ -23,9 +23,7 @@ struct Lattice {
 struct TreePolicy {
   // Draft rows verified beside the anchor; at most kMaxVerifyRows - 1. 0 verifies
   // the selector's chain of Lattice::kProposals tokens instead of a tree.
-  // 7 measured fastest: an 8-row step stays under the matrix kernels' padding
-  // to 16 columns (docs/results.md).
-  uint32_t rows = 7;
+  uint32_t rows = kMaxVerifyRows - 1;
   uint32_t children = 4; // candidates a row expands into
   // A draft step's chance from the lattice probability q at proposal position
   // p: sigmoid(slope * logit(q) + intercepts[p]), splash's prior
@@ -36,9 +34,12 @@ struct TreePolicy {
   // best-first priority queue (0 disables prompt lookup). Defaults to the full
   // verify budget so Bayesian LookupAcceptance decides how many rows lookup earns.
   uint32_t lookupRows = kMaxVerifyRows - 1;
-  // The tree ends before a row whose estimate is lower: it would cost more time than it is likely to save. An 8-row
-  // step takes 0.65 ms a row and a cycle yields about 0.27 tokens a millisecond.
+  // The tree ends before a row whose estimate is lower: it would cost more time than it is likely to save. A row
+  // takes 0.6 to 0.7 ms and a cycle yields about 0.27 tokens a millisecond.
   double leastEstimate = 0.15;
+  // Sampled replies accept fewer rows than the estimates say, and a step of more than 8 rows runs the slower kernels for
+  // 16. Their rows past the eighth stay only if the estimates exceed leastEstimate by this much in all.
+  double leastWideGain = 0.5;
 };
 
 // The verify rows of one cycle: row 0 the anchor, every other row's parent before it.
@@ -52,9 +53,10 @@ struct VerifyTree {
 
 // A cycle's verify rows after `anchor`: the best-first tree of the lattice's candidates and of the lookup match, whose
 // chance `acceptance` estimates, or the selector's chain. No row is more than `deepest` tokens after the anchor.
+// `sampled` applies leastWideGain.
 VerifyTree buildVerify(const Lattice &lattice, uint32_t anchor, const LookupMatch &match,
                        const LookupAcceptance &acceptance, const TreePolicy &policy,
-                       uint32_t deepest = kMaxVerifyRows - 1);
+                       uint32_t deepest = kMaxVerifyRows - 1, bool sampled = false);
 
 // Records how a cycle's lookup chain fared against the accepted path for online
 // LookupAcceptance calibration.
