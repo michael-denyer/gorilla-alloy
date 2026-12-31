@@ -92,9 +92,17 @@ def preflight() -> str:
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
                         client.sendall(
-                            b"OPTIONS /v1/chat/completions HTTP/1.1\r\nOrigin: http://localhost:3000\r\n\r\n"
+                            b"OPTIONS /v1/chat/completions HTTP/1.1\r\n"
+                            b"Origin: http://localhost:3000\r\n"
+                            b"Connection: close\r\n\r\n"
                         )
-                        return client.recv(4096).decode()
+                        chunks = []
+                        while True:
+                            part = client.recv(4096)
+                            if not part:
+                                break
+                            chunks.append(part)
+                        return b"".join(chunks).decode()
                 except ConnectionRefusedError:
                     time.sleep(0.1)
             return "no server"
