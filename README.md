@@ -205,7 +205,7 @@ build/gorilla-alloy greedy "Explain why the sky is blue in two sentences." 128
 build/gorilla-alloy greedy "Write a haiku about Metal shaders." 64 \
   --temperature 0.7 --top-k 40 --top-p 0.9 --seed 42
 
-# Speculative decode of 256 tokens, with the defaults of the server: a tree of 7 rows, any of which the prompt
+# Speculative decode of 256 tokens, with the defaults of the server: a tree of up to 7 rows, any of which the prompt
 # lookup may fill (`spec PROMPT 256 7 15` in full)
 build/gorilla-alloy spec "Write a C++20 LRU cache." 256
 

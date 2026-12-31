@@ -73,12 +73,6 @@ template <class T> T number(const std::string &name, const std::string &text) {
   return value;
 }
 
-template <class T> T nonNegative(const std::string &name, const std::string &text) {
-  const T value = number<T>(name, text);
-  if (value < T(0)) throw std::runtime_error(name + ": must not be negative: " + text);
-  return value;
-}
-
 // 0 when neither the flag nor a variable sets it. A variable that is empty or 0 counts as not set.
 uint32_t maxContext() {
   uint32_t length = gMaxContext;
@@ -93,11 +87,6 @@ EngineOptions engineOptions() {
   options.useCache = !gNoCache;
   options.cacheDir = gCacheDir;
   return options;
-}
-
-bool zeroOrOne(const std::string &name, const std::string &text) {
-  if (text != "0" && text != "1") throw std::runtime_error(name + ": not 0 or 1: " + text);
-  return text == "1";
 }
 
 // The value of the flag at argv[i]. Moves i to it.
@@ -141,16 +130,15 @@ int usage() {
                "  gorilla-alloy ref-greedy TEXT [N]    the same on the slow CPU reference\n"
                "  gorilla-alloy ref-spec TEXT [N]      CPU reference with the DFlash2 draft's chains, reporting acceptance\n"
                "  gorilla-alloy spec TEXT [N] [ROWS] [LOOKUP_ROWS] [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
-               "                             speculative decode on the GPU, a tree of ROWS draft rows\n"
+               "                             speculative decode on the GPU, a tree of at most ROWS draft rows\n"
                "                             (default 7; 0: the selector's chain of 7), up to LOOKUP_ROWS of them the\n"
                "                             lookup chain's (default 15)\n"
                "  gorilla-alloy bench [--rounds N] [--rows R] [--max-tokens M] [--prompts PATH] [--out JSONL]\n"
-               "            [--lookup-rows N] [--adaptive-rows 0|1] [--nonce-seed N]\n"
+               "            [--lookup-rows N] [--nonce-seed N]\n"
                "            [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
                "                             decode, prefill and TTFT over the short prompts in PATH\n"
                "                             (default tools/bench_prompts.json); --nonce-seed N repeats the tag\n"
-               "                             before each prompt (unlike --seed, which sets sampling only); with\n"
-               "                             --adaptive-rows 1, repeatable counts also need --online-cost 0\n"
+               "                             before each prompt (unlike --seed, which sets sampling only)\n"
                "  gorilla-alloy serve [--host 127.0.0.1] [--port 8123] [--rows R] [--lookup-rows N]\n"
                "            [--cors-origin ORIGIN]\n"
                "                             OpenAI-compatible HTTP/1.1 server; web pages may use it only from\n"
@@ -174,13 +162,7 @@ int usage() {
                "  gorilla-alloy ref-tree-routes TD TREES\n"
                "                             how many experts the rows of a cycle use; tools/spec_replay.py --emit-trees writes TREES\n"
                "  gorilla-alloy ref-draft-eval TEXT [N]\n"
-               "                             how often the draft proposes the next tokens of the CPU reference\n"
-               "  gorilla-alloy bench [--min-rows N] [--base-cost C] [--row-cost C] [--expert-cost C] [--r16-cost C]\n"
-               "                      [--online-cost 0|1]\n"
-               "                             with --adaptive-rows 1: the fewest draft rows and the costs that set their\n"
-               "                             number, in draft times; --row-cost adds to --expert-cost (use\n"
-               "                             --expert-cost 0 --r16-cost 0 for a linear model); --r16-cost needs --rows\n"
-               "                             above 7; --base-cost fades each cycle unless --online-cost 0\n");
+               "                             how often the draft proposes the next tokens of the CPU reference\n");
   return 2;
 }
 
@@ -643,23 +625,6 @@ int bench(const char *argv0, int argc, char **argv) {
       o.policy.lookupRows = number<uint32_t>(flag, value());
     else if (flag == "--nonce-seed")
       o.nonceSeed = number<uint64_t>(flag, value());
-    else if (flag == "--adaptive-rows")
-      o.policy.cost.adaptive = zeroOrOne(flag, value());
-    else if (flag == "--min-rows") {
-      const uint32_t v = number<uint32_t>(flag, value());
-      if (v >= Engine::kMaxRows)
-        throw std::runtime_error("bench: --min-rows must be at most " + std::to_string(Engine::kMaxRows - 1));
-      o.policy.cost.minRows = v;
-    } else if (flag == "--row-cost")
-      o.policy.cost.rowCostRatio = nonNegative<float>(flag, value());
-    else if (flag == "--base-cost")
-      o.policy.cost.baseCostRatio = nonNegative<float>(flag, value());
-    else if (flag == "--expert-cost")
-      o.policy.cost.expertCostScale = nonNegative<float>(flag, value());
-    else if (flag == "--r16-cost")
-      o.policy.cost.r16CostRatio = nonNegative<float>(flag, value());
-    else if (flag == "--online-cost")
-      o.policy.onlineCost = zeroOrOne(flag, value());
     else
       throw std::runtime_error("bench: unknown flag " + flag);
   }

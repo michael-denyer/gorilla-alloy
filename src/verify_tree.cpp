@@ -31,16 +31,6 @@ LookupAgreement tokenAgreement(uint32_t token, uint32_t depth, const Lattice &l)
 
 } // namespace
 
-void trimTree(VerifyTree &tree, const TreePolicy &policy, double baseCostRatio) {
-  if (tree.estimates.size() != tree.tokens.size()) return; // the selector's chain
-  const uint32_t keep = selectAdaptiveRows(tree.estimates, policy.cost, baseCostRatio);
-  tree.tokens.resize(keep);
-  tree.parents.resize(keep);
-  tree.fromLookup.resize(keep);
-  tree.estimates.resize(keep);
-  tree.lookupRows = uint32_t(std::count(tree.fromLookup.begin(), tree.fromLookup.end(), 1));
-}
-
 VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &match,
                        const LookupAcceptance &acceptance, const TreePolicy &policy) {
   VerifyTree t{{anchor}, {-1}, {0}, {1.0}, 0};
@@ -121,6 +111,7 @@ VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &mat
     for (auto it = entries.begin(); it != entries.end(); ++it)
       if (it->estimate > best->estimate) best = it;
     const Entry e = *best;
+    if (e.estimate < policy.leastEstimate) break;
     entries.erase(best);
 
     // Deduplicate: a lookup token and a draft candidate can propose the same (parent, token).

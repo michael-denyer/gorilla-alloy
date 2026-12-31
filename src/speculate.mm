@@ -119,14 +119,6 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   lookup.append(next);
   st.firstEmission = st.generated;
 
-  double adaptiveBase = double(policy.cost.baseCostRatio);
-  auto observeStepCost = [&](uint32_t T, double verifyGpuSec, double draftSec) {
-    if (!policy.cost.adaptive || !policy.onlineCost) return;
-    bool accepted = false;
-    adaptiveBase = updateAdaptiveBase(adaptiveBase, policy.cost, T, verifyGpuSec, draftSec, &accepted);
-    if (!accepted) ++st.onlineCostRejected;
-  };
-
   // Each cycle verifies a tree of the draft's proposal in one step of the target and commits the
   // path the target agrees with. Greedy decoding and pure temperature/min-p sampling both write
   // target_.s.argmax inside the verify CB so the draft overlaps behind verify via proposeAhead;
@@ -142,8 +134,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     const LookupMatch match = (policy.lookupRows > 0 && policy.rows > 0)
                                   ? lookup.proposals(std::min(policy.lookupRows, policy.rows))
                                   : LookupMatch{};
-    VerifyTree tree = buildVerify(lat, next, match, lookupAcceptance_, policy);
-    trimTree(tree, policy, adaptiveBase);
+    const VerifyTree tree = buildVerify(lat, next, match, lookupAcceptance_, policy);
     const auto c2 = Clock::now();
     const uint32_t rows = uint32_t(tree.tokens.size());
     const uint32_t maxAccept = 1 + std::min(rows - 1, maxTokens - st.generated);
@@ -168,7 +159,6 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
                                       rows};
     if (!sampleMode || batchSample) draft_.proposeAhead(step, maxAccept);
     const double verifyGpu = verifying.wait();
-    observeStepCost(rows, verifyGpu, draftSec);
 
     TreeSampleResult sampled;
     if (!sampleMode || batchSample) {

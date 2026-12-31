@@ -1,7 +1,6 @@
 // Which rows a verify step runs: plain C++, without Metal.
 #pragma once
 
-#include "adaptive_cost.hpp"
 #include "lookup.hpp"
 
 #include <cstdint>
@@ -37,18 +36,9 @@ struct TreePolicy {
   // best-first priority queue (0 disables prompt lookup). Defaults to the full
   // verify budget so Bayesian LookupAcceptance decides how many rows lookup earns.
   uint32_t lookupRows = kMaxVerifyRows - 1;
-  // Adaptive VerifyBudget-style row selection (off by default until proven a
-  // clear clock-normalized win). Prices each verify row T in units of draft time:
-  //   cost(T) = draftOverheadRatio + baseCostRatio + rowCostRatio * T
-  //           + expertCostScale * E(T) + (T > 8 ? r16CostRatio : 0)
-  // Fit to 12 T values in 1..16, scaled to a 16.66 ms T=8 step and a 1.48 ms draft:
-  // fitted base 6.317, RMS 0.137 drafts (linear refit: 0.244). Shipped base 7.08 is
-  // set from the in-place median 11.99 at T=8 (71 cases, builds may differ).
-  // Note: GDN also uses _r16 when the previous step accepted > 8 rows (src/forward.mm:405).
-  AdaptiveCostParams cost;
-  // When true, each reply starts at cost.baseCostRatio and moves it 15% per cycle toward
-  // measured verifyGpu/draft minus the row, expert, and r16 terms.
-  bool onlineCost = true;
+  // The tree ends before a row whose estimate is lower: it would cost more time than it is likely to save. An 8-row step
+  // takes 0.65 ms a row and a cycle yields about 0.27 tokens a millisecond.
+  double leastEstimate = 0.15;
 };
 
 // The verify rows of one cycle: row 0 the anchor, every other row's parent before it.
@@ -59,9 +49,6 @@ struct VerifyTree {
   std::vector<double> estimates;   // expected marginal acceptance prob per row (row 0 = 1.0)
   uint32_t lookupRows = 0;         // count of rows added by the lookup chain
 };
-
-// Cuts the rows that cost more than they are expected to earn, where the policy is adaptive.
-void trimTree(VerifyTree &tree, const TreePolicy &policy, double baseCostRatio);
 
 // A cycle's verify rows after `anchor`: the best-first tree of the lattice's candidates and of the lookup match, whose
 // chance `acceptance` estimates, or the selector's chain.

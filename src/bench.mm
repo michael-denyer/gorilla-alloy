@@ -108,8 +108,6 @@ int runBench(Engine &target, DraftModel &draft, const BenchOptions &options) {
                   st.ttft * 1e3, prefillTps, decodeTps, st.cycles, st.cycles ? double(st.accepted) / st.cycles : 0.0,
                   st.accepted, st.drafted, st.draftTime * perCycle, st.buildTime * perCycle,
                   st.verifyTime * perCycle, st.verifyGpuTime * perCycle);
-      if (options.policy.cost.adaptive && options.policy.onlineCost && st.onlineCostRejected)
-        std::printf(" [%u cost samples rejected]", st.onlineCostRejected);
       std::printf("\n");
       std::fflush(stdout);
       if (out)
