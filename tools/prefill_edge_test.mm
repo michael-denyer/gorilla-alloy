@@ -1,7 +1,9 @@
 // prefill_edge_test METALLIB: prompt kernels on inputs that a real prompt seldom gives them. Needs no model.
 #include "../kernels/prefill_args.h"
+#include "../src/dequant.hpp"
 #include "../src/encoder.hpp"
 #include "../src/gpu.hpp"
+#include "../src/layout_check.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -155,6 +157,81 @@ int nanReachesScales(Gpu &gpu) {
   return fails + check("NaN in one stream: that stream only", scales / 4);
 }
 
+// GDN's 16-row blocks against its recurrence row by row, for part blocks, decays and update rates of exactly 0 and 1, and
+// states and values of extreme sizes.
+int gdnBlocks(Gpu &gpu) {
+  constexpr uint32_t D = 128, kKeyHeads = 16, kHeads = 32, B = 16, C = 8192;
+  struct Case {
+    const char *name;
+    uint32_t rows;
+    float state, value;  // sizes
+    float rate, forget;  // logits of the update rate and of 1 - decay: as is on even rows, negated on odd ones; 0: random
+  };
+  const Case cases[] = {
+      {"GDN: 1 row", 1, 0.1f, 1, 0, 0},
+      {"GDN: 17 rows", 17, 0.1f, 1, 0, 0},
+      {"GDN: 48 rows, decay 0 and 1", 48, 0.1f, 1, 0, 1000},
+      {"GDN: 48 rows, update rate 0 and 1", 48, 0.1f, 1, 1000, 0},
+      {"GDN: 48 rows, huge state", 48, 1e9f, 1, 0, 0},
+      {"GDN: 48 rows, tiny state, huge values", 48, 1e-30f, 1e10f, 0, 0},
+  };
+  const auto sigmoid = [](double x) { return 1 / (1 + std::exp(-x)); };
+  std::mt19937 rng(999);
+  std::uniform_real_distribution<float> any(-1, 1);
+  int fails = 0;
+  for (const Case &c : cases) {
+    const uint32_t blocks = (c.rows + B - 1) / B;
+    std::vector<float> P(c.rows * 12288), BA(c.rows * 64), taps(C * 4), state(kHeads * D * D);
+    for (size_t i = 0; i < P.size(); ++i) P[i] = any(rng) * (i % 12288 < 4096 ? 1 : c.value);
+    for (uint32_t r = 0; r < c.rows; ++r)
+      for (uint32_t h = 0; h < 64; ++h) {
+        const float logit = h < kHeads ? c.rate : c.forget;
+        BA[r * 64 + h] = logit ? (r % 2 ? -logit : logit) : 2 * any(rng);
+      }
+    for (uint32_t i = 0; i < C; ++i) taps[i * 4 + 3] = 1; // no memory of earlier rows
+    for (float &v : state) v = any(rng) * c.state;
+    const BufView S = buffer(gpu, state), kq = gpu.alloc(blocks * kKeyHeads * 2 * B * D * 2);
+    const BufView v = gpu.alloc(c.rows * kHeads * D * 2), out = gpu.alloc(c.rows * kHeads * D * 2);
+    const BufView solutions = gpu.alloc(blocks * kHeads * kPrefillGdnSolBytes), history = gpu.alloc(2 * 3 * C * 2);
+    const PrefillGdnArgs a{c.rows, blocks, 0, 0};
+    Encoder enc(gpu);
+    enc.dispatch("prefill_gdn_conv_prep_solve",
+                 {history, history, bf16ProbeBuffer(gpu, P), bf16ProbeBuffer(gpu, BA), buffer(gpu, taps),
+                  buffer(gpu, std::vector<float>(kHeads, -1)), buffer(gpu, std::vector<float>(kHeads)), kq, v, solutions},
+                 MTLSizeMake(kKeyHeads, blocks, 1), MTLSizeMake(128, 1, 1), &a, sizeof a);
+    enc.dispatch("prefill_gdn_scan_blocks", {S, kq, v, solutions, out}, MTLSizeMake(256, 1, 1), MTLSizeMake(32, 1, 1), &a,
+                 sizeof a);
+    enc.finish();
+
+    const auto bf16 = [](BufView b, size_t i) { return double(bf16ToFloat(reinterpret_cast<const uint16_t *>(b.host)[i])); };
+    double wrong[2] = {}, size[2] = {}; // squared, of the outputs and of the final state
+    const auto compare = [&](int which, double got, double want) {
+      wrong[which] += (got - want) * (got - want);
+      size[which] += want * want;
+    };
+    for (uint32_t h = 0; h < kHeads; ++h) {
+      std::vector<double> m(&state[h * D * D], &state[h * D * D] + D * D);
+      for (uint32_t r = 0; r < c.rows; ++r) {
+        const size_t key = ((r / B * kKeyHeads + h % kKeyHeads) * 2 * B + r % B) * D;
+        const double rate = roundBf16(float(sigmoid(roundBf16(BA[r * 64 + h]))));
+        const double decay = sigmoid(-roundBf16(BA[r * 64 + kHeads + h]));
+        for (uint32_t i = 0; i < D; ++i) {
+          double known = 0, read = 0;
+          for (uint32_t j = 0; j < D; ++j) known += (m[i * D + j] *= decay) * bf16(kq, key + j);
+          const double update = rate * (bf16(v, (r * kHeads + h) * D + i) - known);
+          for (uint32_t j = 0; j < D; ++j) read += (m[i * D + j] += update * bf16(kq, key + j)) * bf16(kq, key + B * D + j);
+          compare(0, bf16(out, (r * kHeads + h) * D + i), read);
+        }
+      }
+      for (uint32_t i = 0; i < D * D; ++i) compare(1, reinterpret_cast<const float *>(S.host)[h * D * D + i], m[i]);
+    }
+    const double off = std::sqrt(std::max(wrong[0] / size[0], wrong[1] / size[1]));
+    std::printf("  relative error %.5f\n", off);
+    fails += report(c.name, off < 0.003); // false for NaN; rounding the outputs to bf16 gives 0.002
+  }
+  return fails;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -164,7 +241,7 @@ int main(int argc, char **argv) {
   }
   try {
     Gpu gpu(argv[1]);
-    return sparseLists(gpu) + tiedScores(gpu) + nanReachesScales(gpu) ? 1 : 0;
+    return sparseLists(gpu) + tiedScores(gpu) + nanReachesScales(gpu) + gdnBlocks(gpu) ? 1 : 0;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "prefill_edge_test: %s\n", e.what());
     return 1;
