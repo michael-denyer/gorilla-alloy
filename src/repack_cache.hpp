@@ -28,7 +28,6 @@ public:
     uint64_t aux0 = 0;
     uint64_t aux1 = 0;
     uint32_t aux2 = 0;
-    uint32_t aux3 = 0;
   };
 
   struct WriteItem {
@@ -38,7 +37,6 @@ public:
     uint64_t aux0 = 0;
     uint64_t aux1 = 0;
     uint32_t aux2 = 0;
-    uint32_t aux3 = 0;
   };
 
   RepackCache() = default;
@@ -87,7 +85,6 @@ public:
 
   bool loaded() const { return base_ != nullptr; }
   const std::string &path() const { return path_; }
-  uint64_t fileSize() const { return fileSize_; }
   size_t entryCount() const { return entries_.size(); }
 
 private:

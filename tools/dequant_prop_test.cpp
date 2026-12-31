@@ -262,7 +262,6 @@ void testDenseM2dPack(std::mt19937_64 &rng) {
 
   for (uint32_t ty : types) {
     if (!denseM2dSupported(ty, K, N)) fail("denseM2dSupported rejected valid shape");
-    const DenseM2dLayout L = denseM2dLayout(ty);
     const BlockShape bs = blockShape(GgmlType(ty));
     const uint64_t dataRow = uint64_t(K / bs.elements) * bs.bytes;
     const uint64_t rowStride = dataRow + 13;
@@ -270,13 +269,7 @@ void testDenseM2dPack(std::mt19937_64 &rng) {
     for (uint32_t r = 0; r < N; ++r)
       for (uint64_t i = 0; i < dataRow; ++i) src[r * rowStride + i] = uint8_t(rng() & 0xFFu);
 
-    const uint64_t p0Bytes = uint64_t(N) * G * L.p0Bytes;
-    const uint64_t p1Bytes = uint64_t(N) * G * L.p1Bytes;
-    const uint64_t metaBytes = uint64_t(N) * (G / L.metaGroups) * L.metaBytes;
-    const uint64_t p1Off = p1Bytes ? alignUp16(p0Bytes) : 0;
-    const uint64_t metaOff = metaBytes ? alignUp16(p1Bytes ? (p1Off + p1Bytes) : p0Bytes) : 0;
-    const uint64_t total = metaBytes ? (metaOff + metaBytes) : (p1Bytes ? (p1Off + p1Bytes) : p0Bytes);
-
+    const auto [total, p1Off, metaOff] = denseM2dShape(ty, K, N);
     std::vector<uint8_t> full(total, 0), split(total, 0);
     denseM2dPackTileRange(ty, src.data(), full.data(), p1Off, metaOff, K, N, rowStride, 0, N / 64);
     denseM2dPackTileRange(ty, src.data(), split.data(), p1Off, metaOff, K, N, rowStride, 0, 1);

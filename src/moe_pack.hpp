@@ -19,6 +19,7 @@
 //   meta: [E][N / 64][U][64][Meta]
 #pragma once
 
+#include "dense_m2d_pack.hpp"
 #include "gguf.hpp"
 #ifdef __OBJC__
 #include "gpu.hpp"
@@ -27,7 +28,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <thread>
 #include <vector>
 
 namespace q4e {
@@ -70,33 +70,16 @@ inline MoePlaneSpec moePlaneSpec(GgmlType t) {
   }
 }
 
-#ifdef __OBJC__
-inline MoeNativePlanes allocMoeNativePlanes(Gpu &gpu, const Tensor &t) {
-  MoeNativePlanes out{};
-  const bool routed = isMoeNativeType(t.type) && t.dims.size() == 3;
-  const bool shared = isMoeSharedType(t.type) && t.dims.size() == 2;
-  if ((!routed && !shared) || (t.dims[0] % 256) != 0 || (t.dims[1] % 64) != 0)
-    return out;
-  const uint32_t K = uint32_t(t.dims[0]), N = uint32_t(t.dims[1]);
-  const uint32_t E = routed ? uint32_t(t.dims[2]) : 1u;
-  const uint32_t G = K / 32, U = K / 256;
+inline PlaneShape moeM2dShape(const Tensor &t) {
+  const uint64_t rows = t.dims[1] * (t.dims.size() == 3 ? t.dims[2] : 1);
   const MoePlaneSpec sp = moePlaneSpec(t.type);
-  const uint64_t p0Bytes = uint64_t(E) * N * G * sp.p0Bytes;
-  const uint64_t p1Bytes = uint64_t(E) * N * G * sp.p1Bytes;
-  const uint64_t metaBytes = uint64_t(E) * N * U * sp.metaBytes;
-  auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
-  const uint64_t p1Off = align256(p0Bytes);
-  const uint64_t metaOff = align256(p1Off + p1Bytes);
-  BufView buf = gpu.alloc(metaOff + metaBytes, (t.name + ".m2d").c_str());
-  out.p0 = {buf.buffer, buf.offset, buf.host};
-  out.p1 = sp.p1Bytes ? BufView{buf.buffer, buf.offset + p1Off, buf.host + p1Off} : out.p0;
-  out.meta = {buf.buffer, buf.offset + metaOff, buf.host + metaOff};
-  out.type = uint32_t(t.type);
-  out.K = K;
-  out.N = N;
-  return out;
+  const auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
+  PlaneShape s;
+  s.p1Off = align256(rows * (t.dims[0] / 32) * sp.p0Bytes);
+  s.metaOff = align256(s.p1Off + rows * (t.dims[0] / 32) * sp.p1Bytes);
+  s.bytes = s.metaOff + rows * (t.dims[0] / 256) * sp.metaBytes;
+  return s;
 }
-#endif
 
 // Element index within a 32-group for chunk c (0..3), position k (0..7):
 // k=0..3 -> 4c..4c+3; k=4..7 -> 16+4c..16+4c+3.
@@ -244,31 +227,5 @@ inline void repackMoeNativeRange(const Tensor &t, uint8_t *p0Base, uint8_t *p1Ba
     }
   }
 }
-
-#ifdef __OBJC__
-inline void repackMoeNativeRange(const Tensor &t, MoeNativePlanes &out, uint32_t eBegin, uint32_t eEnd) {
-  repackMoeNativeRange(t, out.p0.host, out.p1.host, out.meta.host, eBegin, eEnd);
-}
-
-struct MoeNativeRepackJob {
-  const Tensor *t;
-  MoeNativePlanes *out;
-  uint32_t eBegin, eEnd;
-};
-
-inline void repackMoeNativeJobsParallel(const std::vector<MoeNativeRepackJob> &jobs) {
-  if (jobs.empty()) return;
-  const uint32_t nThreads = std::max(1u, std::min<uint32_t>(uint32_t(jobs.size()), std::thread::hardware_concurrency()));
-  std::vector<std::thread> pool;
-  pool.reserve(nThreads);
-  for (uint32_t ti = 0; ti < nThreads; ++ti) {
-    pool.emplace_back([&, ti]() {
-      for (size_t i = ti; i < jobs.size(); i += nThreads)
-        repackMoeNativeRange(*jobs[i].t, *jobs[i].out, jobs[i].eBegin, jobs[i].eEnd);
-    });
-  }
-  for (auto &th : pool) th.join();
-}
-#endif
 
 } // namespace q4e

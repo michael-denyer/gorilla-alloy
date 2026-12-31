@@ -41,31 +41,6 @@ uint64_t currentFootprintBytes() {
   return 0;
 }
 
-uint64_t denseM2dBytes(const Weight &w) {
-  const DenseM2dLayout L = denseM2dLayout(uint32_t(w.t->type));
-  const uint64_t G = w.K / 32;
-  const uint64_t p0Bytes = uint64_t(w.N) * G * L.p0Bytes;
-  const uint64_t p1Bytes = uint64_t(w.N) * G * L.p1Bytes;
-  const uint64_t metaBytes = uint64_t(w.N) * (G / L.metaGroups) * L.metaBytes;
-  const uint64_t p1Off = p1Bytes ? alignUp16(p0Bytes) : 0;
-  const uint64_t metaOff = metaBytes ? alignUp16(p1Bytes ? (p1Off + p1Bytes) : p0Bytes) : 0;
-  return metaBytes ? (metaOff + metaBytes) : (p1Bytes ? (p1Off + p1Bytes) : p0Bytes);
-}
-
-uint64_t moeM2dBytes(const Tensor &t, bool isShared) {
-  const uint32_t K = uint32_t(t.dims[0]), N = uint32_t(t.dims[1]);
-  const uint32_t E = isShared ? 1u : uint32_t(t.dims[2]);
-  const uint32_t G = K / 32, U = K / 256;
-  const MoePlaneSpec sp = moePlaneSpec(t.type);
-  const uint64_t p0Bytes = uint64_t(E) * N * G * sp.p0Bytes;
-  const uint64_t p1Bytes = uint64_t(E) * N * G * sp.p1Bytes;
-  const uint64_t metaBytes = uint64_t(E) * N * U * sp.metaBytes;
-  auto align256 = [](uint64_t x) { return (x + 255ull) & ~255ull; };
-  const uint64_t p1Off = align256(p0Bytes);
-  const uint64_t metaOff = align256(p1Off + p1Bytes);
-  return metaOff + metaBytes;
-}
-
 struct CompareStats {
   uint64_t buffers = 0;
   uint64_t bytes = 0;
@@ -93,10 +68,10 @@ void checkDenseM2d(const char *label, const Weight &a, const Weight &b, CompareS
   if (!a.m2d) return;
   if (a.m2d.p1Off != b.m2d.p1Off || a.m2d.metaOff != b.m2d.metaOff)
     throw std::runtime_error(std::string("m2d offsets mismatch: ") + label);
-  checkBytes(label, a.m2d.buf.host, b.m2d.buf.host, denseM2dBytes(a), st);
+  checkBytes(label, a.m2d.buf.host, b.m2d.buf.host, denseM2dShape(uint32_t(a.t->type), a.K, a.N).bytes, st);
 }
 
-void checkMoeM2d(const char *label, const Weight &wt, const MoeNativePlanes &a, const MoeNativePlanes &b, bool shared,
+void checkMoeM2d(const char *label, const Weight &wt, const MoeNativePlanes &a, const MoeNativePlanes &b,
                  CompareStats &st) {
   if (bool(a) != bool(b)) throw std::runtime_error(std::string("moe_m2d presence mismatch: ") + label);
   if (!a) return;
@@ -108,7 +83,7 @@ void checkMoeM2d(const char *label, const Weight &wt, const MoeNativePlanes &a, 
   const uint64_t metaRelB = uint64_t(b.meta.host - b.p0.host);
   if (p1RelA != p1RelB || metaRelA != metaRelB)
     throw std::runtime_error(std::string("moe_m2d plane offsets mismatch: ") + label);
-  checkBytes(label, a.p0.host, b.p0.host, moeM2dBytes(*wt.t, shared), st);
+  checkBytes(label, a.p0.host, b.p0.host, moeM2dShape(*wt.t).bytes, st);
 }
 
 CompareStats compareAllRepackedBuffers(const Engine &ref, const Engine &cached) {
@@ -158,12 +133,12 @@ CompareStats compareAllRepackedBuffers(const Engine &ref, const Engine &cached) 
     checkDenseM2d((p + "downShared").c_str(), a.downShared, b.downShared, st);
 
     // MoeNativePlanes
-    checkMoeM2d((p + "gateM2d").c_str(), a.gateExps, a.gateM2d, b.gateM2d, false, st);
-    checkMoeM2d((p + "upM2d").c_str(), a.upExps, a.upM2d, b.upM2d, false, st);
-    checkMoeM2d((p + "downM2d").c_str(), a.downExps, a.downM2d, b.downM2d, false, st);
-    checkMoeM2d((p + "gateSharedM2d").c_str(), a.gateShared, a.gateSharedM2d, b.gateSharedM2d, true, st);
-    checkMoeM2d((p + "upSharedM2d").c_str(), a.upShared, a.upSharedM2d, b.upSharedM2d, true, st);
-    checkMoeM2d((p + "downSharedM2d").c_str(), a.downShared, a.downSharedM2d, b.downSharedM2d, true, st);
+    checkMoeM2d((p + "gateM2d").c_str(), a.gateExps, a.gateM2d, b.gateM2d, st);
+    checkMoeM2d((p + "upM2d").c_str(), a.upExps, a.upM2d, b.upM2d, st);
+    checkMoeM2d((p + "downM2d").c_str(), a.downExps, a.downM2d, b.downM2d, st);
+    checkMoeM2d((p + "gateSharedM2d").c_str(), a.gateShared, a.gateSharedM2d, b.gateSharedM2d, st);
+    checkMoeM2d((p + "upSharedM2d").c_str(), a.upShared, a.upSharedM2d, b.upSharedM2d, st);
+    checkMoeM2d((p + "downSharedM2d").c_str(), a.downShared, a.downSharedM2d, b.downSharedM2d, st);
   }
   return st;
 }

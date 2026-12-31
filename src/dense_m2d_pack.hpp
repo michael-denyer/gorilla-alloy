@@ -13,17 +13,11 @@
 // matching matmul2d(16, 32, 16) right-operand cooperative tensor lane ownership on Apple10+.
 #pragma once
 
-#ifdef __OBJC__
-#include "engine.hpp"
-#endif
 #include "types.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <thread>
-#include <vector>
 
 namespace q4e {
 
@@ -46,6 +40,26 @@ inline DenseM2dLayout denseM2dLayout(uint32_t type) {
 }
 
 inline uint64_t alignUp16(uint64_t x) { return (x + 15u) & ~uint64_t(15u); }
+
+// A repacked matrix's size, and where its second plane and its metadata start.
+struct PlaneShape {
+  uint64_t bytes = 0, p1Off = 0, metaOff = 0;
+};
+
+inline PlaneShape denseM2dShape(uint32_t type, uint32_t K, uint32_t N) {
+  const DenseM2dLayout L = denseM2dLayout(type);
+  const uint64_t groups = uint64_t(N) * (K / 32);
+  PlaneShape s{groups * L.p0Bytes};
+  if (L.p1Bytes) {
+    s.p1Off = alignUp16(s.bytes);
+    s.bytes = s.p1Off + groups * L.p1Bytes;
+  }
+  if (L.metaBytes) {
+    s.metaOff = alignUp16(s.bytes);
+    s.bytes = s.metaOff + groups / L.metaGroups * L.metaBytes;
+  }
+  return s;
+}
 
 inline bool denseM2dSupported(uint32_t type, uint32_t K, uint32_t N) {
   const DenseM2dLayout L = denseM2dLayout(type);
@@ -200,66 +214,5 @@ inline void denseM2dPackTileRange(uint32_t type, const uint8_t *src, uint8_t *ds
     }
   }
 }
-
-#ifdef __OBJC__
-struct DenseM2dJob {
-  const Weight *w = nullptr;
-  DenseM2d *out = nullptr;
-  uint32_t tBegin = 0;
-  uint32_t tEnd = 0;
-};
-
-inline DenseM2d allocDenseM2d(Gpu &gpu, const Weight &w) {
-  if (!w.t) return {};
-  const uint32_t type = uint32_t(w.t->type);
-  if (!denseM2dSupported(type, w.K, w.N)) return {};
-  const DenseM2dLayout L = denseM2dLayout(type);
-  const uint64_t G = w.K / 32;
-  const uint64_t p0Bytes = uint64_t(w.N) * G * L.p0Bytes;
-  const uint64_t p1Bytes = uint64_t(w.N) * G * L.p1Bytes;
-  const uint64_t metaBytes = uint64_t(w.N) * (G / L.metaGroups) * L.metaBytes;
-  const uint64_t p1Off = p1Bytes ? alignUp16(p0Bytes) : 0;
-  const uint64_t metaOff = metaBytes ? alignUp16(p1Bytes ? (p1Off + p1Bytes) : p0Bytes) : 0;
-  const uint64_t total = metaBytes ? (metaOff + metaBytes) : (p1Bytes ? (p1Off + p1Bytes) : p0Bytes);
-  DenseM2d out;
-  out.buf = gpu.alloc(total, "dense-m2d");
-  out.p1Off = p1Off;
-  out.metaOff = metaOff;
-  return out;
-}
-
-inline void enqueueDenseM2dJobs(Gpu &gpu, Weight &w, std::vector<DenseM2dJob> &jobs) {
-  if (!w.t) return;
-  DenseM2d m = allocDenseM2d(gpu, w);
-  if (!m) return;
-  w.m2d = m;
-  const uint32_t tiles = w.N / 64;
-  const uint32_t chunk = std::max(1u, std::min(64u, (tiles + 7u) / 8u));
-  for (uint32_t t0 = 0; t0 < tiles; t0 += chunk)
-    jobs.push_back({&w, &w.m2d, t0, std::min(tiles, t0 + chunk)});
-}
-
-inline void runDenseM2dJobsParallel(const std::vector<DenseM2dJob> &jobs) {
-  if (jobs.empty()) return;
-  const uint32_t hw = std::max(1u, std::thread::hardware_concurrency());
-  const uint32_t nThreads = std::min<uint32_t>(hw, uint32_t(jobs.size()));
-  std::atomic<size_t> next{0};
-  auto worker = [&]() {
-    for (;;) {
-      const size_t i = next.fetch_add(1, std::memory_order_relaxed);
-      if (i >= jobs.size()) break;
-      const DenseM2dJob &j = jobs[i];
-      const uint8_t *src = reinterpret_cast<const uint8_t *>(j.w->t->data);
-      denseM2dPackTileRange(uint32_t(j.w->t->type), src, j.out->buf.host, j.out->p1Off, j.out->metaOff, j.w->K, j.w->N,
-                            j.w->rowBytes, j.tBegin, j.tEnd);
-    }
-  };
-  std::vector<std::thread> threads;
-  threads.reserve(nThreads > 0 ? nThreads - 1 : 0);
-  for (uint32_t t = 1; t < nThreads; ++t) threads.emplace_back(worker);
-  worker();
-  for (auto &th : threads) th.join();
-}
-#endif
 
 } // namespace q4e

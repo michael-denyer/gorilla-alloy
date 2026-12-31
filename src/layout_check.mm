@@ -131,7 +131,7 @@ MoeProbeMatrix moeProbeMatrix(Gpu &gpu, GgmlType type, uint32_t K, uint32_t N, P
   m.planes.N = N;
   const std::vector<uint8_t> blocks = syntheticRows(type, kProbeRows, kProbeInputs, rng);
   const Tensor t{"layout probe", {kProbeInputs, kProbeRows}, type, 0, 0, blocks.size(), blocks.data()};
-  repackMoeNativeRange(t, m.planes, 0, 1);
+  repackMoeNativeRange(t, m.planes.p0.host, m.planes.p1.host, m.planes.meta.host, 0, 1);
   m.w = dequantized(type, blocks, kProbeRows, kProbeInputs);
   return m;
 }
@@ -145,15 +145,10 @@ struct DenseProbeMatrix {
 DenseProbeMatrix denseProbeMatrix(Gpu &gpu, GgmlType type, uint32_t K, uint32_t N, ProbeRng &rng) {
   const std::vector<uint8_t> blocks = syntheticRows(type, N, K, rng);
   const Tensor t{"layout probe", {K, N}, type, 0, 0, blocks.size(), blocks.data()};
-  Weight w;
-  w.t = &t;
-  w.K = K;
-  w.N = N;
-  w.rowBytes = t.rowBytes();
-  DenseProbeMatrix d{allocDenseM2d(gpu, w), dequantized(type, blocks, N, K)};
-  denseM2dPackTileRange(uint32_t(type), blocks.data(), d.m2d.buf.host, d.m2d.p1Off, d.m2d.metaOff, K, N, w.rowBytes,
-                        0, N / 64);
-  return d;
+  const PlaneShape s = denseM2dShape(uint32_t(type), K, N);
+  const DenseM2d m2d{probeBuffer(gpu, s.bytes), s.p1Off, s.metaOff};
+  denseM2dPackTileRange(uint32_t(type), blocks.data(), m2d.buf.host, s.p1Off, s.metaOff, K, N, t.rowBytes(), 0, N / 64);
+  return {m2d, dequantized(type, blocks, N, K)};
 }
 
 // dense_m2d for 8 rows as decoding runs it: X as bf16 through matmul2d(8, 32, 16), and
