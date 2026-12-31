@@ -920,76 +920,40 @@ kernel void prefill_hc_up_mix_sg(device const uchar *p0 [[buffer(0)]], device co
   hc_up_mix<TYPE, TWO>(p0, meta, lowBf, xBf, a.rows, tg, lane, loadN, mix0, mix1);
 }
 
-#define DEF_PDENSE(T) template [[host_name("prefill_dense_" #T)]] kernel void prefill_dense<T, false>( \
-  device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device bfloat*, \
-  constant PrefillDenseArgs&, uint2, uint); \
-  template [[host_name("prefill_dense_sg2_" #T)]] kernel void prefill_dense_sg2<T>( \
-  device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device bfloat*, \
-  constant PrefillDenseArgs&, uint2, uint);
+#define DEF_PDENSE(T) KERNEL("prefill_dense_" #T, prefill_dense<T, false>) \
+  KERNEL("prefill_dense_sg2_" #T, prefill_dense_sg2<T>)
 DEF_PDENSE(13)
 DEF_PDENSE(14)
 DEF_PDENSE(30)
 
-#define DEF_PHC_DOWN(T) template [[host_name("prefill_hc_down_low_" #T)]] kernel void prefill_dense<T, true>( \
-  device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device bfloat*, \
-  constant PrefillDenseArgs&, uint2, uint);
+#define DEF_PHC_DOWN(T) KERNEL("prefill_hc_down_low_" #T, prefill_dense<T, true>)
 DEF_PHC_DOWN(30)
 
-#define DEF_PHC_DOWN_KSPLIT(T) template [[host_name("prefill_hc_down_ksplit_" #T)]] kernel void prefill_hc_down_ksplit<T>( \
-  device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device bfloat*, \
-  constant PrefillDenseArgs&, uint2, uint, uint); \
-  template [[host_name("prefill_hc_down_ksplit_m2_" #T)]] kernel void prefill_hc_down_ksplit_m2<T>( \
-  device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device bfloat*, \
-  constant PrefillDenseArgs&, uint2, uint, uint); \
-  template [[host_name("prefill_hc_down_n256_ks_" #T)]] kernel void prefill_hc_down_n256_ks<T>( \
-  device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device coherent(device) float*, \
-  device atomic_uint*, device bfloat*, constant PrefillDenseArgs&, uint2, uint, uint);
+#define DEF_PHC_DOWN_KSPLIT(T) KERNEL("prefill_hc_down_ksplit_" #T, prefill_hc_down_ksplit<T>) \
+  KERNEL("prefill_hc_down_ksplit_m2_" #T, prefill_hc_down_ksplit_m2<T>) \
+  KERNEL("prefill_hc_down_n256_ks_" #T, prefill_hc_down_n256_ks<T>)
 DEF_PHC_DOWN_KSPLIT(8)
 DEF_PHC_DOWN_KSPLIT(30)
 
-#define DEF_PHC_UP(T) template [[host_name("prefill_hc_up_mix_sg1_" #T)]] kernel void prefill_hc_up_mix_sg<T, false>( \
-  device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device const bfloat*, \
-  device bfloat*, constant PrefillDenseArgs&, uint2, uint); \
-  template [[host_name("prefill_hc_up_mix_sg2_" #T)]] kernel void prefill_hc_up_mix_sg<T, true>( \
-  device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device const bfloat*, \
-  device bfloat*, constant PrefillDenseArgs&, uint2, uint);
+#define DEF_PHC_UP(T) KERNEL("prefill_hc_up_mix_sg1_" #T, prefill_hc_up_mix_sg<T, false>) \
+  KERNEL("prefill_hc_up_mix_sg2_" #T, prefill_hc_up_mix_sg<T, true>)
 DEF_PHC_UP(8)
 DEF_PHC_UP(30)
 
-#define DEF_PPAIR(T0, T1) template [[host_name("prefill_dense_pair_" #T0 "_" #T1)]] kernel void prefill_dense_pair<T0, T1>( \
-  device const uchar*, device const uchar*, device const uchar*, device bfloat*, \
-  device const uchar*, device const uchar*, device const uchar*, device bfloat*, \
-  device const bfloat*, constant PrefillMultiDenseArgs&, uint2, uint); \
-  template [[host_name("prefill_dense_pair_sg2_" #T0 "_" #T1)]] kernel void prefill_dense_pair_sg2<T0, T1>( \
-  device const uchar*, device const uchar*, device const uchar*, device bfloat*, \
-  device const uchar*, device const uchar*, device const uchar*, device bfloat*, \
-  device const bfloat*, constant PrefillMultiDenseArgs&, uint2, uint);
+#define DEF_PPAIR(T0, T1) KERNEL("prefill_dense_pair_" #T0 "_" #T1, prefill_dense_pair<T0, T1>) \
+  KERNEL("prefill_dense_pair_sg2_" #T0 "_" #T1, prefill_dense_pair_sg2<T0, T1>)
 DEF_PPAIR(13, 8)
 DEF_PPAIR(23, 8)
 
-#define DEF_PTRIPLE(T0, T1, T2) template [[host_name("prefill_dense_triple_" #T0 "_" #T1 "_" #T2)]] kernel void prefill_dense_triple<T0, T1, T2>( \
-  device const uchar*, device const uchar*, device const uchar*, device bfloat*, \
-  device const uchar*, device const uchar*, device const uchar*, device bfloat*, \
-  device const uchar*, device const uchar*, device const uchar*, device bfloat*, \
-  device const bfloat*, constant PrefillMultiDenseArgs&, uint2, uint); \
-  template [[host_name("prefill_dense_triple_sg2_" #T0 "_" #T1 "_" #T2)]] kernel void prefill_dense_triple_sg2<T0, T1, T2>( \
-  device const uchar*, device const uchar*, device const uchar*, device bfloat*, \
-  device const uchar*, device const uchar*, device const uchar*, device bfloat*, \
-  device const uchar*, device const uchar*, device const uchar*, device bfloat*, \
-  device const bfloat*, constant PrefillMultiDenseArgs&, uint2, uint);
+#define DEF_PTRIPLE(T0, T1, T2) KERNEL("prefill_dense_triple_" #T0 "_" #T1 "_" #T2, prefill_dense_triple<T0, T1, T2>) \
+  KERNEL("prefill_dense_triple_sg2_" #T0 "_" #T1 "_" #T2, prefill_dense_triple_sg2<T0, T1, T2>)
 DEF_PTRIPLE(13, 14, 8)
 DEF_PTRIPLE(23, 14, 8)
 DEF_PTRIPLE(23, 13, 14)
 DEF_PTRIPLE(23, 14, 14)
 
-#define DEF_PSHGU(TG, TU) template [[host_name("prefill_shared_gu_silu_sep16_" #TG "_" #TU)]] kernel void prefill_shared_gu_silu_sep<TG, TU, false>( \
-  device const uchar*, device const uchar*, device const uchar*, \
-  device const uchar*, device const uchar*, device const uchar*, \
-  device const bfloat*, device bfloat*, constant PrefillDenseArgs&, uint2, uint, uint); \
-  template [[host_name("prefill_shared_gu_silu_sep32_" #TG "_" #TU)]] kernel void prefill_shared_gu_silu_sep<TG, TU, true>( \
-  device const uchar*, device const uchar*, device const uchar*, \
-  device const uchar*, device const uchar*, device const uchar*, \
-  device const bfloat*, device bfloat*, constant PrefillDenseArgs&, uint2, uint, uint);
+#define DEF_PSHGU(TG, TU) KERNEL("prefill_shared_gu_silu_sep16_" #TG "_" #TU, prefill_shared_gu_silu_sep<TG, TU, false>) \
+  KERNEL("prefill_shared_gu_silu_sep32_" #TG "_" #TU, prefill_shared_gu_silu_sep<TG, TU, true>)
 DEF_PSHGU(13, 13)
 DEF_PSHGU(13, 23)
 DEF_PSHGU(14, 13)

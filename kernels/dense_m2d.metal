@@ -452,27 +452,19 @@ kernel void dense_m2d_hc_up_mix(device const uchar *W [[buffer(0)]], device cons
 }
 
 #define INST_M2D_HC_(T, R8, RSUF)                                                                             \
-  template [[host_name("dense_m2d_hc_down_low_" #T "_" RSUF)]] kernel void dense_m2d_hc_down_low<T, R8>(      \
-      device const uchar *, device const bfloat *, device bfloat *,                                           \
-      device coherent(device) float *, device atomic_uint *, constant DenseM2dArgs &, uint2, uint, uint);     \
-  template [[host_name("dense_m2d_hc_up_mix_" #T "_" RSUF)]] kernel void dense_m2d_hc_up_mix<T, R8>(          \
-      device const uchar *, device const bfloat *, device const bfloat *, device bfloat *,                    \
-      constant DenseM2dArgs &, uint, uint, uint);
+  KERNEL("dense_m2d_hc_down_low_" #T "_" RSUF, dense_m2d_hc_down_low<T, R8>) \
+  KERNEL("dense_m2d_hc_up_mix_" #T "_" RSUF, dense_m2d_hc_up_mix<T, R8>)
 #define INST_M2D_HC(T) INST_M2D_HC_(T, true, "r8") INST_M2D_HC_(T, false, "r16")
 
 INST_M2D_HC(8)
 INST_M2D_HC(30)
 
 #define INST_M2D_BF_(T, R8, RSUF)                                                                             \
-  template [[host_name("dense_m2d_" #T "_bf_" RSUF)]] kernel void dense_m2d_bf<T, R8>(                        \
-      device const uchar *, device const bfloat *, device float *,                                            \
-      device coherent(device) float *, device atomic_uint *, constant DenseM2dArgs &, uint2, uint, uint);
+  KERNEL("dense_m2d_" #T "_bf_" RSUF, dense_m2d_bf<T, R8>)
 #define INST_M2D_BF(T) INST_M2D_BF_(T, true, "r8") INST_M2D_BF_(T, false, "r16")
 
 #define INST_M2D_F32_(T, R8, RSUF)                                                                            \
-  template [[host_name("dense_m2d_" #T "_f32_" RSUF)]] kernel void dense_m2d_f32<T, R8>(                      \
-      device const uchar *, device const float *, device float *,                                             \
-      device coherent(device) float *, device atomic_uint *, constant DenseM2dArgs &, uint2, uint, uint);
+  KERNEL("dense_m2d_" #T "_f32_" RSUF, dense_m2d_f32<T, R8>)
 #define INST_M2D_F32(T) INST_M2D_F32_(T, true, "r8") INST_M2D_F32_(T, false, "r16")
 
 INST_M2D_BF(13)
@@ -480,9 +472,7 @@ INST_M2D_BF(14)
 INST_M2D_F32(30)
 
 #define INST_M2D_PAIR_(A, B, R8, RSUF)                                                                        \
-  template [[host_name("dense_m2d_pair_" #A "_" #B "_bf_" RSUF)]] kernel void dense_m2d_pair<A, B, R8>(       \
-      device const uchar *, device float *, device const uchar *, device float *, device const bfloat *,      \
-      constant MultiM2dArgs &, uint, uint, uint);
+  KERNEL("dense_m2d_pair_" #A "_" #B "_bf_" RSUF, dense_m2d_pair<A, B, R8>)
 #define INST_M2D_PAIR(A, B) INST_M2D_PAIR_(A, B, true, "r8") INST_M2D_PAIR_(A, B, false, "r16")
 
 // GDN qkvGate + betaAlpha

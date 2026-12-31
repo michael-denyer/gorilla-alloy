@@ -4,6 +4,7 @@
 // sub-blocks and reduce with simd shuffles. Each weight sub-block is decoded
 // once and applied to all B vectors, so a verify step of B tokens reads every
 // weight once.
+#include "common.h"
 #include "quant.h"
 #include "../src/kernel_args.h"
 
@@ -73,8 +74,7 @@ kernel void matmul(device const uchar *W [[buffer(0)]], device const float *X [[
 }
 
 #define INSTANTIATE_B(T, B) \
-  template [[host_name("matmul_" #T "_" #B)]] kernel void matmul<T, B>( \
-      device const uchar *, device const float *, device float *, constant MatmulArgs &, uint, uint, uint, uint);
+  KERNEL("matmul_" #T "_" #B, matmul<T, B>)
 #define INSTANTIATE(T) \
   INSTANTIATE_B(T, 1) INSTANTIATE_B(T, 2) INSTANTIATE_B(T, 4) INSTANTIATE_B(T, 8) INSTANTIATE_B(T, 16)
 

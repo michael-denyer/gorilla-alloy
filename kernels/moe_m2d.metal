@@ -696,14 +696,8 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
   for (uint i = tid; i < counterWords; i += 256u) groups[kM2dCountersOff + i] = 0u;
 }
 
-template [[host_name("moe_router_route_group_m2d_r8")]] kernel void moe_router_route_group_m2d<1u>(
-    device const bfloat *, device const float *, device coherent(device) float *,
-    device uint *, device float *, device const bfloat *, device uint *, device atomic_uint *, constant uint &,
-    uint, uint, uint, uint);
-template [[host_name("moe_router_route_group_m2d_r16")]] kernel void moe_router_route_group_m2d<2u>(
-    device const bfloat *, device const float *, device coherent(device) float *,
-    device uint *, device float *, device const bfloat *, device uint *, device atomic_uint *, constant uint &,
-    uint, uint, uint, uint);
+KERNEL("moe_router_route_group_m2d_r8", moe_router_route_group_m2d<1u>)
+KERNEL("moe_router_route_group_m2d_r16", moe_router_route_group_m2d<2u>)
 
 // Single-dispatch chained routed + shared MoE: gate/up + SwiGLU + down in 1 indirect dispatch.
 template <uint TYPE_G, uint TYPE_U, uint TYPE_D, uint SH_G, uint SH_U, uint SH_D>
@@ -790,16 +784,7 @@ kernel void moe_combine_bf16(device const bfloat *out [[buffer(0)]], device cons
 }
 
 #define INST_M2D_CHAIN(TG, TU, TD, SG, SU, SD) \
-  template [[host_name("moe_m2d_chain_" #TG "_" #TU "_" #TD "_" #SG "_" #SU "_" #SD)]] \
-  kernel void moe_m2d_chained<TG, TU, TD, SG, SU, SD>( \
-      device const uchar *, device const uchar *, device const uchar *, \
-      device const uchar *, device const uchar *, device const uchar *, \
-      device const uchar *, device const uchar *, device const uchar *, \
-      device const uchar *, device const uchar *, device const uchar *, \
-      device const uchar *, device const uchar *, device const uchar *, \
-      device const uchar *, device const uchar *, device const uchar *, \
-      device const bfloat *, device coherent(device) bfloat *, device bfloat *, device uint *, texture2d<half, access::read>, \
-      uint, uint, uint, uint);
+  KERNEL("moe_m2d_chain_" #TG "_" #TU "_" #TD "_" #SG "_" #SU "_" #SD, moe_m2d_chained<TG, TU, TD, SG, SU, SD>)
 #define INST_M2D_CHAIN_H(TG, TU, TD, SG, SU, SD) INST_M2D_CHAIN(TG, TU, TD, SG, SU, SD)
 
 // All 10 (routed g/u/d, shared g/u/d) 6-tuples across the 40 layers of Qwen4-35B-A3B-Ora-3.5bpw:

@@ -2,6 +2,7 @@
 // the matrix unit's and plain FMA's peak rates, weight decode alone, and the
 // word decoders checked against the byte decoders they replaced.
 #include <metal_stdlib>
+#include "common.h"
 #include "iq_entry.h"
 #include "quant.h"
 #include "../src/kernel_args.h"
@@ -69,8 +70,7 @@ kernel void decode_probe(device const uchar *W [[buffer(0)]], device float *out 
 }
 
 #define INSTANTIATE_DECODE_(T)                                                                       \
-  template [[host_name("decode_probe_" #T)]] kernel void decode_probe<T>(                           \
-      device const uchar *, device float *, constant MatmulArgs &, uint, uint, uint);
+  KERNEL("decode_probe_" #T, decode_probe<T>)
 #define INSTANTIATE_DECODE(T) INSTANTIATE_DECODE_(T) // expands T to its number first
 INSTANTIATE_DECODE(GGML_F32)
 INSTANTIATE_DECODE(GGML_BF16)
@@ -131,9 +131,7 @@ kernel void decode_diff(device const uchar *W [[buffer(0)]], device atomic_uint 
 }
 
 #define INSTANTIATE_DIFF_(T)                                                                         \
-  template [[host_name("decode_diff_" #T)]] kernel void decode_diff<T>(device const uchar *,         \
-                                                                       device atomic_uint *,         \
-                                                                       constant MatmulArgs &, uint);
+  KERNEL("decode_diff_" #T, decode_diff<T>)
 #define INSTANTIATE_DIFF(T) INSTANTIATE_DIFF_(T)
 INSTANTIATE_DIFF(GGML_Q5_K)
 INSTANTIATE_DIFF(GGML_Q6_K)
@@ -175,9 +173,7 @@ kernel void moe_m2d_decode_probe(device const uchar *p0 [[buffer(0)]], device co
 }
 
 #define INST_M2D_DEC_PROBE_(T)                                                                    \
-  template [[host_name("moe_m2d_decode_probe_" #T)]] kernel void moe_m2d_decode_probe<T>(         \
-      device const uchar *, device const uchar *, device const uchar *, device half *,            \
-      constant uint4 &, texture2d<half, access::read>, uint2, uint);
+  KERNEL("moe_m2d_decode_probe_" #T, moe_m2d_decode_probe<T>)
 #define INST_M2D_DEC_PROBE(T) INST_M2D_DEC_PROBE_(T)
 
 INST_M2D_DEC_PROBE(GGML_IQ2_XS)
