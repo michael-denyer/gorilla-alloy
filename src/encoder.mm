@@ -4,9 +4,12 @@ namespace q4e {
 
 Encoder::Encoder(Engine &e) : Encoder(e.gpu()) {}
 
-Encoder::Encoder(Gpu &gpu) : gpu_(gpu) {
-  cb_ = [gpu.queue() commandBuffer];
+Encoder::Encoder(Gpu &gpu) : gpu_(gpu) { open(); }
+
+void Encoder::open() {
+  cb_ = [gpu_.queue() commandBuffer];
   enc_ = [cb_ computeCommandEncoder];
+  [enc_ setTexture:gpu_.grids() atIndex:0];
 }
 
 Encoder::~Encoder() {
@@ -32,8 +35,7 @@ void Encoder::profiled(const std::string &key) {
   Gpu::KernelTime &t = gpu_.kernelTimes[key];
   ++t.calls;
   t.seconds += cb_.GPUEndTime - cb_.GPUStartTime;
-  cb_ = [gpu_.queue() commandBuffer];
-  enc_ = [cb_ computeCommandEncoder];
+  open();
 }
 
 void Encoder::dispatch(const std::string &kernel, std::initializer_list<BufView> buffers, MTLSize grid, MTLSize group,
@@ -106,8 +108,7 @@ void Encoder::flush() {
   [enc_ endEncoding];
   [cb_ commit];
   committed_.push_back(cb_);
-  cb_ = [gpu_.queue() commandBuffer];
-  enc_ = [cb_ computeCommandEncoder];
+  open();
 }
 
 double Encoder::AsyncTicket::wait() const {

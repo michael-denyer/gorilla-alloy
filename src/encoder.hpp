@@ -52,6 +52,7 @@ public:
   id<MTLCommandBuffer> commandBuffer() const { return cb_; }
 
 private:
+  void open(); // starts a command buffer
   void bind(const std::string &kernel, std::initializer_list<BufView> buffers, const void *bytes, size_t byteCount);
   // After each dispatch: while the Gpu profiles, runs it alone and records its time.
   void profiled(const std::string &key);

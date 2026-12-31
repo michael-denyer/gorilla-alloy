@@ -311,7 +311,7 @@ inline void prefill_moe_gu_silu_impl(device const uchar *gp0, device const uchar
 #pragma unroll
         for (ushort j = 0; j < 4; ++j) {
           half4 lo, hi;
-          F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
+          F::decodeEntry(IqGridTables{}, g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
 #pragma unroll
           for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
         }
@@ -347,7 +347,7 @@ inline void prefill_moe_gu_silu_impl(device const uchar *gp0, device const uchar
 #pragma unroll
         for (ushort j = 0; j < 4; ++j) {
           half4 lo, hi;
-          F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
+          F::decodeEntry(IqGridTables{}, g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
 #pragma unroll
           for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
         }
@@ -578,7 +578,7 @@ inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *d
 #pragma unroll
             for (ushort j = 0; j < 4; ++j) {
               half4 lo, hi;
-              F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
+              F::decodeEntry(IqGridTables{}, g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
 #pragma unroll
               for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
             }
@@ -622,7 +622,7 @@ inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *d
 #pragma unroll
         for (ushort j = 0; j < 4; ++j) {
           half4 lo, hi;
-          F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
+          F::decodeEntry(IqGridTables{}, g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
 #pragma unroll
           for (ushort i = 0; i < 4; ++i) rA[4u * j + i] = lo[i], rB[4u * j + i] = hi[i];
         }

@@ -27,6 +27,14 @@ struct MatmulArgs {
 // groups[kGroupActive] experts have slots, listed in order from groups[kGroupActive + 1].
 #define kGroupActive (257 + 16 * 9)
 
+// The routed experts' IQ grids in one RGBA16Float texture, four values a texel, kIqGridWidth texels a row.
+#define kIqGridWidth 64
+#define kIqGridIq2S 0
+#define kIqGridIq2Xs 2048
+#define kIqGridIq3S 3072
+#define kIqGridIq3Xxs 3584
+#define kIqGridTexels 3840
+
 // Bytes of a GDN step tape for 16 rows; gdn_fused.metal has its layout.
 #define kGdnTapeBytes 461824
 

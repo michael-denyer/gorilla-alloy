@@ -145,6 +145,7 @@ template <uint TYPE>
 kernel void moe_m2d_decode_probe(device const uchar *p0 [[buffer(0)]], device const uchar *p1 [[buffer(1)]],
                                  device const uchar *meta [[buffer(2)]], device half *out [[buffer(3)]],
                                  constant uint4 &dims [[buffer(4)]], // x=N, y=K, z=expert, w=0
+                                 texture2d<half, access::read> grids [[texture(0)]],
                                  uint2 tg [[threadgroup_position_in_grid]],
                                  uint tid [[thread_index_in_threadgroup]]) {
   using F = IqFmtTraits<TYPE>;
@@ -159,7 +160,7 @@ kernel void moe_m2d_decode_probe(device const uchar *p0 [[buffer(0)]], device co
   const uint g = u * 8u + jg;
   const typename F::SuperMeta sm = F::loadMeta(meta + (tileIdx * U * kIqTileRows + rowInTile + u * kIqTileRows) * F::MB);
   half4 lo, hi;
-  F::decodeEntry(p0 + (tileIdx * G * kIqTileRows + g * kIqTileRows + rowInTile) * F::P0,
+  F::decodeEntry(IqGridTexture{grids}, p0 + (tileIdx * G * kIqTileRows + g * kIqTileRows + rowInTile) * F::P0,
                  p1 + (tileIdx * G * kIqTileRows + g * kIqTileRows + rowInTile) * F::P1,
                  sm, jg, l, lo, hi);
   device half *dst = out + ulong(row) * K + ulong(g) * 32u + ulong(l) * 8u;
@@ -176,7 +177,7 @@ kernel void moe_m2d_decode_probe(device const uchar *p0 [[buffer(0)]], device co
 #define INST_M2D_DEC_PROBE_(T)                                                                    \
   template [[host_name("moe_m2d_decode_probe_" #T)]] kernel void moe_m2d_decode_probe<T>(         \
       device const uchar *, device const uchar *, device const uchar *, device half *,            \
-      constant uint4 &, uint2, uint);
+      constant uint4 &, texture2d<half, access::read>, uint2, uint);
 #define INST_M2D_DEC_PROBE(T) INST_M2D_DEC_PROBE_(T)
 
 INST_M2D_DEC_PROBE(GGML_IQ2_XS)

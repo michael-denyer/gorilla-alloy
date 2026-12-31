@@ -34,6 +34,7 @@ public:
   id pipeline(const std::string &name); // id<MTLComputePipelineState>
   id device() const { return device_; }
   id queue() const { return queue_; }
+  id grids() const { return grids_; } // id<MTLTexture>, laid out as in kernel_args.h
   uint64_t allocatedBytes() const { return allocated_; }
 
   // While profiling, every Encoder dispatch runs in a command buffer of its
@@ -51,6 +52,7 @@ private:
   id device_ = nullptr;
   id queue_ = nullptr;
   id library_ = nullptr;
+  id grids_ = nullptr;
   std::unordered_map<std::string, id> pipelines_;
   std::vector<id> owned_;
   uint64_t allocated_ = 0;

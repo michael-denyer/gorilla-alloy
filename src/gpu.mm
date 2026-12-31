@@ -1,8 +1,40 @@
 #include "gpu.hpp"
 
+#include "kernel_args.h"
+#include "quant_tables.h"
+
 #include <stdexcept>
 
 namespace q4e {
+
+// The IQ grids as a texture: at eight rows the routed experts take 232 us a layer with constant tables, 202 with this.
+static id<MTLTexture> makeGrids(id<MTLDevice> device) {
+  std::vector<__fp16> values(kIqGridTexels * 4);
+  const auto put = [&](uint32_t texel, const auto &grid) {
+    const auto *bytes = reinterpret_cast<const uint8_t *>(grid);
+    std::copy(bytes, bytes + sizeof grid, values.begin() + texel * 4);
+  };
+  static_assert(kIqGridIq2Xs * 4 == sizeof kIQ2SGrid && (kIqGridIq3S - kIqGridIq2Xs) * 4 == sizeof kIQ2XSGrid &&
+                (kIqGridIq3Xxs - kIqGridIq3S) * 4 == sizeof kIQ3SGrid &&
+                (kIqGridTexels - kIqGridIq3Xxs) * 4 == sizeof kIQ3XXSGrid);
+  put(kIqGridIq2S, kIQ2SGrid);
+  put(kIqGridIq2Xs, kIQ2XSGrid);
+  put(kIqGridIq3S, kIQ3SGrid);
+  put(kIqGridIq3Xxs, kIQ3XXSGrid);
+  constexpr NSUInteger rows = kIqGridTexels / kIqGridWidth;
+  MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                               width:kIqGridWidth
+                                                                              height:rows
+                                                                           mipmapped:NO];
+  d.storageMode = MTLStorageModeShared;
+  id<MTLTexture> t = [device newTextureWithDescriptor:d];
+  if (!t) throw std::runtime_error("grid texture allocation failed");
+  [t replaceRegion:MTLRegionMake2D(0, 0, kIqGridWidth, rows)
+       mipmapLevel:0
+         withBytes:values.data()
+       bytesPerRow:kIqGridWidth * 4 * sizeof(__fp16)];
+  return t;
+}
 
 Gpu::Gpu(const std::string &metallibPath) {
   device_ = MTLCreateSystemDefaultDevice();
@@ -12,6 +44,7 @@ Gpu::Gpu(const std::string &metallibPath) {
   NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallibPath.c_str()]];
   library_ = [device_ newLibraryWithURL:url error:&err];
   if (!library_) throw std::runtime_error("cannot load " + metallibPath + ": " + err.localizedDescription.UTF8String);
+  grids_ = makeGrids(device_);
 }
 
 Gpu::~Gpu() = default;
