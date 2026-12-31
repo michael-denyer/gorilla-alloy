@@ -24,8 +24,11 @@ constant constexpr uint kQsaCandidates = 1920;
 // Grid: (20, 4) = 80 TGs (4 TGs/core on M5 Pro); writes deterministic partials
 // part[split][row][640] (0..511 Q, 512..639 K), reduced directly in qsa_prep_commit_s4.
 template <ushort M>
-inline void qsa_proj_qk_m2d_s4_impl(device bfloat *Wq, device bfloat *Wk, device bfloat *xBf, device float *part,
-                                    uint rows, uint2 tg, uint tid, threadgroup float *outTile) {
+kernel void qsa_proj_qk_m2d_s4(device bfloat *Wq [[buffer(0)]], device bfloat *Wk [[buffer(1)]],
+                               device bfloat *xBf [[buffer(2)]], device float *part [[buffer(3)]],
+                               constant uint &rows [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float outTile[M * 32];
   constexpr ushort kN = 32;
   constexpr ushort kK = 2048;
   constexpr ushort kChunk = 512;
@@ -57,22 +60,8 @@ inline void qsa_proj_qk_m2d_s4_impl(device bfloat *Wq, device bfloat *Wk, device
     if (r < rows) dstSplit[ulong(r) * kStrideOut + colBase + c] = outTile[i];
   }
 }
-
-kernel void qsa_proj_qk_m2d_s4_r8(device bfloat *Wq [[buffer(0)]], device bfloat *Wk [[buffer(1)]],
-                                  device bfloat *xBf [[buffer(2)]], device float *part [[buffer(3)]],
-                                  constant uint &rows [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
-                                  uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float outTile[8 * 32];
-  qsa_proj_qk_m2d_s4_impl<8>(Wq, Wk, xBf, part, rows, tg, tid, outTile);
-}
-
-kernel void qsa_proj_qk_m2d_s4_r16(device bfloat *Wq [[buffer(0)]], device bfloat *Wk [[buffer(1)]],
-                                   device bfloat *xBf [[buffer(2)]], device float *part [[buffer(3)]],
-                                   constant uint &rows [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
-                                   uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float outTile[16 * 32];
-  qsa_proj_qk_m2d_s4_impl<16>(Wq, Wk, xBf, part, rows, tg, tid, outTile);
-}
+KERNEL("qsa_proj_qk_m2d_s4_r8", qsa_proj_qk_m2d_s4<8>)
+KERNEL("qsa_proj_qk_m2d_s4_r16", qsa_proj_qk_m2d_s4<16>)
 
 // RMSNorm (128 dims, unrounded before RoPE), NeoX half-split RoPE on first 64 dims,
 // then round to bfloat16 (docs/spec/gdn_attention.md §4).
@@ -100,16 +89,11 @@ inline void qsa_norm_rope_store(float val, device const float *normW, device con
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// Commit previous step's accepted raw keys into qsaPending/qsaIndex, for a flush
-// that no step follows. Threadgroup: 128 threads (one per dim).
-kernel void qsa_commit_dense(device const bfloat *pendingIn [[buffer(0)]], device bfloat *pendingOut [[buffer(1)]],
-                             device const bfloat *prevTape [[buffer(2)]], device bfloat *qsaIndex [[buffer(3)]],
-                             device const float *kNorm [[buffer(4)]], device const float *invFreq [[buffer(5)]],
-                             constant StepTree &step [[buffer(6)]], uint tid [[thread_index_in_threadgroup]],
-                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float sgSums[4];
-  threadgroup float rot[kQsaDim];
-  float pend[4];
+// Commits the previous step's accepted raw keys into qsaPending/qsaIndex. `pend` ends as the open block's keys.
+inline void qsa_commit_fold(device const bfloat *pendingIn, device bfloat *pendingOut, device const bfloat *prevTape,
+                            device bfloat *qsaIndex, device const float *kNorm, device const float *invFreq,
+                            constant StepTree &step, threadgroup float *sgSums, threadgroup float *rot, uint tid,
+                            uint sg, uint lane, thread float (&pend)[4]) {
   for (uint s = 0; s < kQsaPending; ++s) pend[s] = float(pendingIn[s * kQsaDim + tid]);
   pend[3] = 0.f;
   const uint start = step.position - step.fold;
@@ -129,6 +113,19 @@ kernel void qsa_commit_dense(device const bfloat *pendingIn [[buffer(0)]], devic
     pendingOut[s * kQsaDim + tid] = s < openLen ? bfloat(pend[s]) : bfloat(0.f);
 }
 
+// Commit previous step's accepted raw keys into qsaPending/qsaIndex, for a flush
+// that no step follows. Threadgroup: 128 threads (one per dim).
+kernel void qsa_commit_dense(device const bfloat *pendingIn [[buffer(0)]], device bfloat *pendingOut [[buffer(1)]],
+                             device const bfloat *prevTape [[buffer(2)]], device bfloat *qsaIndex [[buffer(3)]],
+                             device const float *kNorm [[buffer(4)]], device const float *invFreq [[buffer(5)]],
+                             constant StepTree &step [[buffer(6)]], uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float sgSums[4];
+  threadgroup float rot[kQsaDim];
+  float pend[4];
+  qsa_commit_fold(pendingIn, pendingOut, prevTape, qsaIndex, kNorm, invFreq, step, sgSums, rot, tid, sg, lane, pend);
+}
+
 // Single-dispatch fused 8-way K-split exact BF16->FP32 K-only projection + previous-step commit.
 // Grid: (33, 1), Threadgroup: 128 (4 simdgroups).
 // tg 0..31: nTile = tg & 3, split = tg >> 2; full N=32 matmul2d tiles writing partials
@@ -136,32 +133,22 @@ kernel void qsa_commit_dense(device const bfloat *pendingIn [[buffer(0)]], devic
 // tg 32: commits step.fold previous-step keys from prevTape + pendingIn into qsaIndex/pendingOut
 //        in parallel with the 32 matmul2d TGs (disjoint buffers: prevTape != curTape).
 template <ushort M>
-inline void qsa_proj_k_commit_s8_impl(device bfloat *Wk, device bfloat *xBf, device float *part,
-                                      device atomic_uint *counters, device const bfloat *pendingIn,
-                                      device bfloat *pendingOut, device const bfloat *prevTape,
-                                      device bfloat *curTape, device bfloat *qsaIndex, device const float *kNorm,
-                                      device const float *invFreq, constant StepTree &step, uint tg, uint tid, uint sg,
-                                      uint lane, threadgroup float *outTile, threadgroup uint &arrival,
-                                      threadgroup float *sgSums, threadgroup float *rot) {
+kernel void qsa_proj_k_commit_s8(device bfloat *Wk [[buffer(0)]], device bfloat *xBf [[buffer(1)]],
+                                 device float *part [[buffer(2)]], device atomic_uint *counters [[buffer(3)]],
+                                 device const bfloat *pendingIn [[buffer(4)]], device bfloat *pendingOut [[buffer(5)]],
+                                 device const bfloat *prevTape [[buffer(6)]], device bfloat *curTape [[buffer(7)]],
+                                 device bfloat *qsaIndex [[buffer(8)]], device const float *kNorm [[buffer(9)]],
+                                 device const float *invFreq [[buffer(10)]], constant StepTree &step [[buffer(11)]],
+                                 uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float outTile[M * 32];
+  threadgroup uint arrival[1];
+  threadgroup float sgSums[4];
+  threadgroup float rot[kQsaDim];
   if (tg == 32u) {
     float pend[4];
-    for (uint s = 0; s < kQsaPending; ++s) pend[s] = float(pendingIn[s * kQsaDim + tid]);
-    pend[3] = 0.f;
-    const uint start = step.position - step.fold;
-    for (uint f = 0; f < step.fold; ++f) {
-      const uint pos = start + f;
-      const uint slot = pos % kQsaBlock;
-      pend[slot] = float(prevTape[ulong(step.folded[f]) * kQsaDim + tid]);
-      if (slot == kQsaBlock - 1) {
-        const float mean = (((pend[0] + pend[1]) + pend[2]) + pend[3]) * 0.25f;
-        qsa_norm_rope_store(mean, kNorm, invFreq, pos - 3, qsaIndex + ulong(pos / kQsaBlock) * kQsaDim, sgSums, rot,
-                            tid, sg, lane);
-        pend[0] = pend[1] = pend[2] = pend[3] = 0.f;
-      }
-    }
-    const uint openLen = step.position % kQsaBlock;
-    for (uint s = 0; s < kQsaPending; ++s)
-      pendingOut[s * kQsaDim + tid] = s < openLen ? bfloat(pend[s]) : bfloat(0.f);
+    qsa_commit_fold(pendingIn, pendingOut, prevTape, qsaIndex, kNorm, invFreq, step, sgSums, rot, tid, sg, lane, pend);
     return;
   }
 
@@ -198,9 +185,9 @@ inline void qsa_proj_k_commit_s8_impl(device bfloat *Wk, device bfloat *xBf, dev
   device atomic_uint *counter = counters + nTile;
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) arrival = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+  if (tid == 0) arrival[0] = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (arrival != 7u) return;
+  if (arrival[0] != 7u) return;
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
 
   for (uint i = tid; i < uint(M) * uint(kN); i += 128u) {
@@ -216,72 +203,27 @@ inline void qsa_proj_k_commit_s8_impl(device bfloat *Wk, device bfloat *xBf, dev
   }
   if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 }
-
-kernel void qsa_proj_k_commit_s8_r8(device bfloat *Wk [[buffer(0)]], device bfloat *xBf [[buffer(1)]],
-                                    device float *part [[buffer(2)]], device atomic_uint *counters [[buffer(3)]],
-                                    device const bfloat *pendingIn [[buffer(4)]], device bfloat *pendingOut [[buffer(5)]],
-                                    device const bfloat *prevTape [[buffer(6)]], device bfloat *curTape [[buffer(7)]],
-                                    device bfloat *qsaIndex [[buffer(8)]], device const float *kNorm [[buffer(9)]],
-                                    device const float *invFreq [[buffer(10)]], constant StepTree &step [[buffer(11)]],
-                                    uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                                    uint sg [[simdgroup_index_in_threadgroup]],
-                                    uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float outTile[8 * 32];
-  threadgroup uint arrival;
-  threadgroup float sgSums[4];
-  threadgroup float rot[kQsaDim];
-  qsa_proj_k_commit_s8_impl<8>(Wk, xBf, part, counters, pendingIn, pendingOut, prevTape, curTape, qsaIndex, kNorm,
-                               invFreq, step, tg, tid, sg, lane, outTile, arrival, sgSums, rot);
-}
-
-kernel void qsa_proj_k_commit_s8_r16(device bfloat *Wk [[buffer(0)]], device bfloat *xBf [[buffer(1)]],
-                                     device float *part [[buffer(2)]], device atomic_uint *counters [[buffer(3)]],
-                                     device const bfloat *pendingIn [[buffer(4)]],
-                                     device bfloat *pendingOut [[buffer(5)]],
-                                     device const bfloat *prevTape [[buffer(6)]], device bfloat *curTape [[buffer(7)]],
-                                     device bfloat *qsaIndex [[buffer(8)]], device const float *kNorm [[buffer(9)]],
-                                     device const float *invFreq [[buffer(10)]], constant StepTree &step [[buffer(11)]],
-                                     uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                                     uint sg [[simdgroup_index_in_threadgroup]],
-                                     uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float outTile[16 * 32];
-  threadgroup uint arrival;
-  threadgroup float sgSums[4];
-  threadgroup float rot[kQsaDim];
-  qsa_proj_k_commit_s8_impl<16>(Wk, xBf, part, counters, pendingIn, pendingOut, prevTape, curTape, qsaIndex, kNorm,
-                                invFreq, step, tg, tid, sg, lane, outTile, arrival, sgSums, rot);
-}
+KERNEL("qsa_proj_k_commit_s8_r8", qsa_proj_k_commit_s8<8>)
+KERNEL("qsa_proj_k_commit_s8_r16", qsa_proj_k_commit_s8<16>)
 
 // Sparse-step commit + tape + path-completed block keys + Q norm/RoPE reducing
 // qsa_proj_qk_m2d_s4 partials [4][MaxRows][640] directly (0 extra dispatches).
 template <uint MaxRows>
-inline void qsa_prep_commit_s4_impl(device const bfloat *pendingIn, device bfloat *pendingOut,
-                                    device const bfloat *prevTape, device bfloat *curTape, device const float *part,
-                                    device bfloat *qsaIndex, device bfloat *blockKeys, device bfloat *qBfOut,
-                                    device const float *kNorm, device const float *qNorm, device const float *invFreq,
-                                    constant StepTree &step, uint tg, uint tid, uint sg, uint lane,
-                                    threadgroup float *sgSums, threadgroup float *rot) {
+kernel void qsa_prep_commit_s4(device const bfloat *pendingIn [[buffer(0)]], device bfloat *pendingOut [[buffer(1)]],
+                               device const bfloat *prevTape [[buffer(2)]], device bfloat *curTape [[buffer(3)]],
+                               device const float *part [[buffer(4)]], device bfloat *qsaIndex [[buffer(5)]],
+                               device bfloat *blockKeys [[buffer(6)]], device bfloat *qBfOut [[buffer(7)]],
+                               device const float *kNorm [[buffer(8)]], device const float *qNorm [[buffer(9)]],
+                               device const float *invFreq [[buffer(10)]], constant StepTree &step [[buffer(11)]],
+                               uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float sgSums[4];
+  threadgroup float rot[kQsaDim];
   constexpr uint kStrideOut = 640u;
   const uint splitStride = MaxRows * kStrideOut;
   if (tg == 0) {
     float pend[4];
-    for (uint s = 0; s < kQsaPending; ++s) pend[s] = float(pendingIn[s * kQsaDim + tid]);
-    pend[3] = 0.f;
-    const uint start = step.position - step.fold;
-    for (uint f = 0; f < step.fold; ++f) {
-      const uint pos = start + f;
-      const uint slot = pos % kQsaBlock;
-      pend[slot] = float(prevTape[ulong(step.folded[f]) * kQsaDim + tid]);
-      if (slot == kQsaBlock - 1) {
-        const float mean = (((pend[0] + pend[1]) + pend[2]) + pend[3]) * 0.25f;
-        qsa_norm_rope_store(mean, kNorm, invFreq, pos - 3, qsaIndex + ulong(pos / kQsaBlock) * kQsaDim, sgSums, rot,
-                            tid, sg, lane);
-        pend[0] = pend[1] = pend[2] = pend[3] = 0.f;
-      }
-    }
-    const uint openLen = step.position % kQsaBlock;
-    for (uint s = 0; s < kQsaPending; ++s)
-      pendingOut[s * kQsaDim + tid] = s < openLen ? bfloat(pend[s]) : bfloat(0.f);
+    qsa_commit_fold(pendingIn, pendingOut, prevTape, qsaIndex, kNorm, invFreq, step, sgSums, rot, tid, sg, lane, pend);
     bfloat kBf[MaxRows];
     for (uint r = 0; r < step.rows; ++r) {
       const ulong off = ulong(r) * kStrideOut + 512u + tid;
@@ -315,34 +257,8 @@ inline void qsa_prep_commit_s4_impl(device const bfloat *pendingIn, device bfloa
   qsa_norm_rope_store(val, qNorm, invFreq, pos, qBfOut + (ulong(r) * kQsaHeads + h) * kQsaDim, sgSums, rot, tid, sg,
                       lane);
 }
-
-kernel void qsa_prep_commit_s4_r8(device const bfloat *pendingIn [[buffer(0)]], device bfloat *pendingOut [[buffer(1)]],
-                                  device const bfloat *prevTape [[buffer(2)]], device bfloat *curTape [[buffer(3)]],
-                                  device const float *part [[buffer(4)]], device bfloat *qsaIndex [[buffer(5)]],
-                                  device bfloat *blockKeys [[buffer(6)]], device bfloat *qBfOut [[buffer(7)]],
-                                  device const float *kNorm [[buffer(8)]], device const float *qNorm [[buffer(9)]],
-                                  device const float *invFreq [[buffer(10)]], constant StepTree &step [[buffer(11)]],
-                                  uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float sgSums[4];
-  threadgroup float rot[kQsaDim];
-  qsa_prep_commit_s4_impl<8>(pendingIn, pendingOut, prevTape, curTape, part, qsaIndex, blockKeys, qBfOut, kNorm, qNorm,
-                             invFreq, step, tg, tid, sg, lane, sgSums, rot);
-}
-
-kernel void qsa_prep_commit_s4_r16(device const bfloat *pendingIn [[buffer(0)]], device bfloat *pendingOut [[buffer(1)]],
-                                   device const bfloat *prevTape [[buffer(2)]], device bfloat *curTape [[buffer(3)]],
-                                   device const float *part [[buffer(4)]], device bfloat *qsaIndex [[buffer(5)]],
-                                   device bfloat *blockKeys [[buffer(6)]], device bfloat *qBfOut [[buffer(7)]],
-                                   device const float *kNorm [[buffer(8)]], device const float *qNorm [[buffer(9)]],
-                                   device const float *invFreq [[buffer(10)]], constant StepTree &step [[buffer(11)]],
-                                   uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float sgSums[4];
-  threadgroup float rot[kQsaDim];
-  qsa_prep_commit_s4_impl<16>(pendingIn, pendingOut, prevTape, curTape, part, qsaIndex, blockKeys, qBfOut, kNorm,
-                              qNorm, invFreq, step, tg, tid, sg, lane, sgSums, rot);
-}
+KERNEL("qsa_prep_commit_s4_r8", qsa_prep_commit_s4<8>)
+KERNEL("qsa_prep_commit_s4_r16", qsa_prep_commit_s4<16>)
 
 // MPP matmul2d block scoring over committed qsaIndex blocks + own-path blocks.
 // Each threadgroup handles one tile of kQsaScoreBlocks (64) history blocks; the
@@ -351,9 +267,14 @@ kernel void qsa_prep_commit_s4_r16(device const bfloat *pendingIn [[buffer(0)]],
 // For M <= 8 rows: single 32x64x128 matmul2d. For M <= 16 rows: two 32x64x128 halves
 // reusing the staged tile_k (24 KB TG memory total).
 template <uint MaxRows>
-inline void qsa_score_impl(device bfloat *qBf, device const bfloat *qsaIndex, device const bfloat *blockKeys,
-                           device float *scores, constant StepTree &step, constant QsaArgs &qa, uint tg, uint tid,
-                           threadgroup bfloat *tileK, threadgroup float *products) {
+kernel void qsa_score(device bfloat *qBf [[buffer(0)]], device const bfloat *qsaIndex [[buffer(1)]],
+                      device const bfloat *blockKeys [[buffer(2)]], device float *scores [[buffer(3)]],
+                      constant QsaStepArgs &sa [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup bfloat tileK[kQsaScoreBlocks * kQsaDim];
+  threadgroup float products[8 * kQsaHeads * kQsaScoreBlocks];
+  constant StepTree &step = sa.step;
+  constant QsaArgs &qa = sa.qa;
   constexpr uint kHalfRows = 8;
   constexpr uint kM = kHalfRows * kQsaHeads; // 32
   constexpr uint kN = kQsaScoreBlocks;       // 64
@@ -447,24 +368,8 @@ inline void qsa_score_impl(device bfloat *qBf, device const bfloat *qsaIndex, de
     if (part + 1 < kParts) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
-
-kernel void qsa_score_r8(device bfloat *qBf [[buffer(0)]], device const bfloat *qsaIndex [[buffer(1)]],
-                         device const bfloat *blockKeys [[buffer(2)]], device float *scores [[buffer(3)]],
-                         constant QsaStepArgs &sa [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
-                         uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup bfloat tileK[kQsaScoreBlocks * kQsaDim];
-  threadgroup float products[8 * kQsaHeads * kQsaScoreBlocks];
-  qsa_score_impl<8>(qBf, qsaIndex, blockKeys, scores, sa.step, sa.qa, tg, tid, tileK, products);
-}
-
-kernel void qsa_score_r16(device bfloat *qBf [[buffer(0)]], device const bfloat *qsaIndex [[buffer(1)]],
-                          device const bfloat *blockKeys [[buffer(2)]], device float *scores [[buffer(3)]],
-                          constant QsaStepArgs &sa [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
-                          uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup bfloat tileK[kQsaScoreBlocks * kQsaDim];
-  threadgroup float products[8 * kQsaHeads * kQsaScoreBlocks];
-  qsa_score_impl<16>(qBf, qsaIndex, blockKeys, scores, sa.step, sa.qa, tg, tid, tileK, products);
-}
+KERNEL("qsa_score_r8", qsa_score<8>)
+KERNEL("qsa_score_r16", qsa_score<16>)
 
 // Radix-select scratch: 31,796 bytes (fits 32 KiB threadgroup memory).
 struct QsaThreshold {

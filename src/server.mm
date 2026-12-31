@@ -301,9 +301,7 @@ int runServer(const ServerOptions &options) {
     @autoreleasepool {
       try {
         const auto t0 = std::chrono::steady_clock::now();
-        EngineOptions eo;
-        eo.maxContext = options.maxContext;
-        auto eng = std::make_unique<Engine>(options.modelPath, options.metallibPath, eo);
+        auto eng = std::make_unique<Engine>(options.modelPath, options.metallibPath, options.engine);
         auto dw = std::make_unique<Safetensors>(options.draftPath);
         auto dr = std::make_unique<DraftModel>(eng->gpu(), *dw, eng->model(), eng->embedding);
         auto se = std::make_unique<Session>(*eng, *dr);

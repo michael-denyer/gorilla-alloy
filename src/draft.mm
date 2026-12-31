@@ -144,19 +144,6 @@ void convBf16(Encoder &enc, BufView in, BufView dyn, BufView base, BufView res, 
   enc.dispatchThreads("draft_bf16_conv", {in, dyn, base, res.buffer ? res : in, out}, MTLSizeMake(rows * 512u, 1, 1),
                       MTLSizeMake(256, 1, 1), &a, sizeof a);
 }
-
-void copyRings(Gpu &gpu, BufView k, BufView v, BufView toK, BufView toV, uint64_t bytes) {
-  @autoreleasepool {
-    id<MTLCommandBuffer> cb = [gpu.queue() commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    [blit copyFromBuffer:k.buffer sourceOffset:k.offset toBuffer:toK.buffer destinationOffset:toK.offset size:bytes];
-    [blit copyFromBuffer:v.buffer sourceOffset:v.offset toBuffer:toV.buffer destinationOffset:toV.offset size:bytes];
-    [blit endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    throwIfFailed(cb);
-  }
-}
 } // namespace
 
 // draft_m2d for 8 and 16 rows (sg8/sg16 bf16 and sg16 f32). Every 64-weight group holds the codes 0 and 15, so the
@@ -485,17 +472,14 @@ void DraftModel::finish() {
 }
 
 void DraftModel::saveSnapshot(Snapshot &snap) const {
-  if (!snap.ringK.buffer) {
-    snap.ringK = gpu_.allocScratch(kRingBytes, "draft-snap");
-    snap.ringV = gpu_.allocScratch(kRingBytes, "draft-snap");
-  }
-  copyRings(gpu_, ringKAll_, ringVAll_, snap.ringK, snap.ringV, kRingBytes);
+  if (snap.rings.empty()) snap.rings = gpu_.allocLike({ringKAll_, ringVAll_}, "draft-snap");
+  gpu_.copy({ringKAll_, ringVAll_}, snap.rings);
   snap.length = length_;
 }
 
 void DraftModel::restoreSnapshot(const Snapshot &snap) {
   reset();
-  copyRings(gpu_, snap.ringK, snap.ringV, ringKAll_, ringVAll_, kRingBytes);
+  gpu_.copy(snap.rings, {ringKAll_, ringVAll_});
   length_ = snap.length;
 }
 

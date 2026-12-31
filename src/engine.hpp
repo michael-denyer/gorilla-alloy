@@ -134,11 +134,11 @@ public:
   // Commits a path of the last forward's rows: row 0, then each row's child.
   void accept(const std::vector<uint32_t> &path);
   const StepTree &step() const { return step_; }
-  uint32_t position() const { return position_; }
+  uint32_t position() const { return uint32_t(history_.size()); }
   uint32_t maxContext() const { return maxContext_; }
   uint32_t maxQsaBlocks() const { return maxQsaBlocks_; }
   uint32_t parity() const { return parity_; }
-  uint32_t fold() const { return fold_; }
+  uint32_t fold() const { return uint32_t(folded_.size()); }
   const std::vector<uint32_t> &history() const { return history_; }
   // Updates host tracking after chunked prefill writes tokens startPos..count-1 directly into state/KV/QSA.
   void setPrefillPosition(const uint32_t *tokens, uint32_t count, bool flipParity = false);
@@ -148,10 +148,7 @@ public:
   struct Snapshot {
     std::vector<uint32_t> tokens;
     uint32_t parity = 0;
-    std::vector<BufView> S;          // 30 GDN layers
-    std::vector<BufView> conv;       // 30 GDN layers (both halves)
-    std::vector<BufView> qsaPending; // 10 attention layers (both halves)
-    BufView pleHist;                 // 9 * 8192 * 4 bytes
+    std::vector<BufView> state; // copies of recurrentState()
     bool valid() const { return !tokens.empty(); }
     void clear() { tokens.clear(); }
   };
@@ -213,9 +210,17 @@ private:
   // ends before the file is unmapped.
   std::jthread readAhead_;
   EngineOptions options_;
-  std::vector<uint32_t> history_, pending_, folded_;
+  // The buffers, beside the keys and values, that hold what the committed tokens left behind.
+  std::vector<BufView> recurrentState() const;
+  // Makes `tokens` the committed sequence, with nothing left to fold.
+  void setHistory(std::vector<uint32_t> tokens, uint32_t parity);
+  // A step after the committed tokens, which folds in the rows that the last one committed.
+  StepTree nextStep(uint32_t rows) const;
+  std::vector<uint32_t> history_; // the committed tokens
+  std::vector<uint32_t> pending_; // the open step's tokens
+  std::vector<uint32_t> folded_;  // the last step's rows that were committed, which the next step folds into the state
   uint32_t maxContext_ = kDefaultMaxContext, maxQsaBlocks_ = 0, maxQsaMaskWords_ = 0;
-  uint32_t position_ = 0, fold_ = 0, parity_ = 0;
+  uint32_t parity_ = 0;
   StepTree step_{};
   bool open_ = false;
   double gpuSeconds_ = 0, encodeSeconds_ = 0;

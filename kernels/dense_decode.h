@@ -106,3 +106,33 @@ inline void decode_chunk<GGML_BF16>(device const uchar *g0, device const uchar *
   lo = half4(float4(as_type<bfloat4>(q.xy)));
   hi = half4(float4(as_type<bfloat4>(q.zw)));
 }
+
+// What one lane reads of 32 columns of a weight tile. Its operands of matmul2d(16, 32, 16) are the first and the
+// last 16 weights of a group.
+template <uint TYPE> struct LaneWeights {
+  using FI = FmtInfo<TYPE>;
+  device const uchar *p0, *p1, *pm;
+
+  LaneWeights(device const uchar *plane0, device const uchar *plane1, device const uchar *meta, uint col0, uint groups,
+              ushort2 xy) {
+    const uint tile = col0 >> 6, row = (col0 & 63u) + xy.y, chunk = xy.x >> 2;
+    p0 = plane0 + (ulong(tile) * groups * 64u + row) * FI::P0 + chunk * FI::C0;
+    p1 = plane1 + (ulong(tile) * groups * 64u + row) * FI::P1 + chunk * FI::C1;
+    pm = meta + (ulong(tile) * (groups / FI::MG) * 64u + row) * FI::MB;
+  }
+
+  // `jg`: g & 7, which some callers know outside their loop over the groups.
+  template <class R>
+  __attribute__((always_inline)) void load(uint g, ushort jg, thread R &r0, thread R &r1) const {
+    device const uchar *g0 = p0 + ulong(g) * (64u * FI::P0);
+    device const uchar *g1 = p1 + ulong(g) * (64u * FI::P1);
+    device const uchar *gm = pm + ulong(g / FI::MG) * (64u * FI::MB);
+#pragma unroll
+    for (ushort j = 0; j < 4u; ++j) {
+      half4 lo, hi;
+      decode_chunk<TYPE>(g0, g1, gm, jg, j, nullptr, lo, hi);
+#pragma unroll
+      for (ushort i = 0; i < 4u; ++i) r0[4u * j + i] = lo[i], r1[4u * j + i] = hi[i];
+    }
+  }
+};

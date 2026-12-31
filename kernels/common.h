@@ -3,6 +3,9 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Instantiates a kernel template under a name: KERNEL("scale_f32", scale<float>).
+#define KERNEL(name, ...) template [[host_name(name)]] kernel decltype(__VA_ARGS__) __VA_ARGS__;
+
 constant constexpr float kLog2e = 1.44269504089f;
 
 inline float bf16r(float x) { return float(bfloat(x)); }

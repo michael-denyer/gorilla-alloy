@@ -262,7 +262,6 @@ void testDenseM2dPack(std::mt19937_64 &rng) {
 
   for (uint32_t ty : types) {
     if (!denseM2dSupported(ty, K, N)) fail("denseM2dSupported rejected valid shape");
-    const DenseM2dLayout L = denseM2dLayout(ty);
     const BlockShape bs = blockShape(GgmlType(ty));
     const uint64_t dataRow = uint64_t(K / bs.elements) * bs.bytes;
     const uint64_t rowStride = dataRow + 13;
@@ -270,17 +269,14 @@ void testDenseM2dPack(std::mt19937_64 &rng) {
     for (uint32_t r = 0; r < N; ++r)
       for (uint64_t i = 0; i < dataRow; ++i) src[r * rowStride + i] = uint8_t(rng() & 0xFFu);
 
-    const uint64_t p0Bytes = uint64_t(N) * G * L.p0Bytes;
-    const uint64_t p1Bytes = uint64_t(N) * G * L.p1Bytes;
-    const uint64_t metaBytes = uint64_t(N) * (G / L.metaGroups) * L.metaBytes;
-    const uint64_t p1Off = p1Bytes ? alignUp16(p0Bytes) : 0;
-    const uint64_t metaOff = metaBytes ? alignUp16(p1Bytes ? (p1Off + p1Bytes) : p0Bytes) : 0;
-    const uint64_t total = metaBytes ? (metaOff + metaBytes) : (p1Bytes ? (p1Off + p1Bytes) : p0Bytes);
-
+    const auto [total, p1Off, metaOff] = denseM2dShape(ty, K, N);
     std::vector<uint8_t> full(total, 0), split(total, 0);
-    denseM2dPackTileRange(ty, src.data(), full.data(), p1Off, metaOff, K, N, rowStride, 0, N / 64);
-    denseM2dPackTileRange(ty, src.data(), split.data(), p1Off, metaOff, K, N, rowStride, 0, 1);
-    denseM2dPackTileRange(ty, src.data(), split.data(), p1Off, metaOff, K, N, rowStride, 1, N / 64);
+    denseM2dPackTileRange(ty, src.data(), full.data(), full.data() + p1Off, full.data() + metaOff, K,
+                          rowStride, 0, N / 64);
+    denseM2dPackTileRange(ty, src.data(), split.data(), split.data() + p1Off, split.data() + metaOff, K,
+                          rowStride, 0, 1);
+    denseM2dPackTileRange(ty, src.data(), split.data(), split.data() + p1Off, split.data() + metaOff, K,
+                          rowStride, 1, N / 64);
     if (full != split) fail("denseM2dPackTileRange split != full", typeName(GgmlType(ty)));
 
     // Exact inverse unpack.
@@ -391,14 +387,6 @@ void testDenseM2dPack(std::mt19937_64 &rng) {
 }
 
 void testMoeNativePack(std::mt19937_64 &rng) {
-  bool seen[32]{};
-  for (uint32_t c = 0; c < 4; ++c)
-    for (uint32_t k = 0; k < 8; ++k) {
-      const uint32_t e = moeChunkElem(c, k);
-      if (e >= 32 || seen[e]) fail("moeChunkElem not a bijection");
-      seen[e] = true;
-    }
-
   const GgmlType types[] = {GgmlType::IQ2_XS, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ3_S,
                             GgmlType::Q5_K,   GgmlType::Q6_K,  GgmlType::IQ4_XS};
   for (GgmlType ty : types) {
@@ -433,6 +421,18 @@ void testMoeNativePack(std::mt19937_64 &rng) {
     if (E > 1) repackMoeNativeRange(t, p0b.data(), p1PtrB, metaB.data(), 1, E);
     if (p0a != p0b || p1a != p1b || metaA != metaB)
       fail("repackMoeNativeRange split != full", typeName(ty));
+
+    if (shared) { // the dense planes, which testDenseM2dPack unpacks
+      const PlaneShape shape = denseM2dShape(uint32_t(ty), K, N);
+      std::vector<uint8_t> dense(shape.bytes);
+      denseM2dPackTileRange(uint32_t(ty), src.data(), dense.data(), dense.data() + shape.p1Off,
+                            dense.data() + shape.metaOff, K, rowBytes, 0, N / 64);
+      if (!std::equal(p0a.begin(), p0a.end(), dense.begin()) ||
+          !std::equal(p1a.begin(), p1a.end(), dense.begin() + shape.p1Off) ||
+          !std::equal(metaA.begin(), metaA.end(), dense.begin() + shape.metaOff))
+        fail("repackMoeNativeRange differs from the dense planes", typeName(ty));
+      continue;
+    }
 
     // Exact inverse unpack.
     std::vector<uint8_t> recon(src.size(), 0);
@@ -476,7 +476,7 @@ void testMoeNativePack(std::mt19937_64 &rng) {
                 std::memcpy(b + 2 + 8 * j, p0Tile + gr * 8, 8);
                 std::memcpy(b + 66 + 4 * j, p1Tile + gr * 4, 4);
               }
-            } else if (ty == GgmlType::IQ3_S) {
+            } else { // IQ3_S
               uint8_t *b = row + 110ull * u;
               std::memcpy(b, md, 2);
               std::memcpy(b + 106, md + 2, 4);
@@ -486,67 +486,6 @@ void testMoeNativePack(std::mt19937_64 &rng) {
                 std::memcpy(b + 2 + 8 * j, d0, 8);
                 std::memcpy(b + 74 + 4 * j, d0 + 8, 4);
                 b[66 + j] = p1Tile[gr];
-              }
-            } else if (ty == GgmlType::Q5_K) {
-              uint8_t *b = row + 176ull * u;
-              std::memcpy(b, md, 16);
-              uint8_t *qh = b + 16;
-              for (uint32_t j = 0; j < 8; ++j) {
-                const uint64_t gr = uint64_t(u * 8 + j) * 64 + lr;
-                uint8_t *qs = b + 48 + (j >> 1) * 32;
-                const uint32_t nibShift = 4u * (j & 1u);
-                const auto *w0 = reinterpret_cast<const uint32_t *>(p0Tile + gr * 16);
-                const uint8_t *w1 = p1Tile + gr * 4;
-                for (uint32_t c = 0; c < 4; ++c) {
-                  for (uint32_t p = 0; p < 4; ++p) {
-                    const uint32_t e0 = moeChunkElem(c, 2 * p), e1 = moeChunkElem(c, 2 * p + 1);
-                    qs[e0] |= uint8_t(((w0[c] >> (4 * p)) & 0xFu) << nibShift);
-                    qs[e1] |= uint8_t(((w0[c] >> (16 + 4 * p)) & 0xFu) << nibShift);
-                    qh[e0] |= uint8_t(((w1[c] >> (2 * p)) & 1u) << j);
-                    qh[e1] |= uint8_t(((w1[c] >> (2 * p + 1)) & 1u) << j);
-                  }
-                }
-              }
-            } else if (ty == GgmlType::Q6_K) {
-              uint8_t *b = row + 210ull * u;
-              if (md[18] != 0 || md[19] != 0) fail("Q6_K moe_pack padding bytes non-zero");
-              std::memcpy(b + 192, md, 16);
-              b[208] = md[16];
-              b[209] = md[17];
-              for (uint32_t j = 0; j < 8; ++j) {
-                const uint64_t gr = uint64_t(u * 8 + j) * 64 + lr;
-                const uint32_t hb = j >> 2, qtr = j & 3u;
-                uint8_t *ql = b + 64 * hb + 32 * (qtr & 1u);
-                uint8_t *qh = b + 128 + 32 * hb;
-                const uint32_t lShift = 4u * (qtr >> 1), hShift = 2u * qtr;
-                const auto *w0 = reinterpret_cast<const uint32_t *>(p0Tile + gr * 16);
-                const auto *w1 = reinterpret_cast<const uint16_t *>(p1Tile + gr * 8);
-                for (uint32_t c = 0; c < 4; ++c) {
-                  for (uint32_t p = 0; p < 4; ++p) {
-                    const uint32_t e0 = moeChunkElem(c, 2 * p), e1 = moeChunkElem(c, 2 * p + 1);
-                    ql[e0] |= uint8_t(((w0[c] >> (4 * p)) & 0xFu) << lShift);
-                    ql[e1] |= uint8_t(((w0[c] >> (16 + 4 * p)) & 0xFu) << lShift);
-                    qh[e0] |= uint8_t(((w1[c] >> (4 * p)) & 3u) << hShift);
-                    qh[e1] |= uint8_t(((w1[c] >> (4 * p + 2)) & 3u) << hShift);
-                  }
-                }
-              }
-            } else { // IQ4_XS
-              uint8_t *b = row + 136ull * u;
-              std::memcpy(b, md, 8);
-              for (uint32_t j = 0; j < 8; ++j) {
-                const uint64_t gr = uint64_t(u * 8 + j) * 64 + lr;
-                uint8_t *qs = b + 8 + 16 * j;
-                const uint8_t *w0 = p0Tile + gr * 16;
-                auto putIdx = [qs](uint32_t e, uint8_t v) {
-                  if (e < 16u) qs[e] |= uint8_t(v & 0xFu);
-                  else qs[e - 16u] |= uint8_t((v & 0xFu) << 4);
-                };
-                for (uint32_t c = 0; c < 4; ++c)
-                  for (uint32_t p = 0; p < 4; ++p) {
-                    putIdx(moeChunkElem(c, 2 * p), w0[4 * c + p] & 0xFu);
-                    putIdx(moeChunkElem(c, 2 * p + 1), w0[4 * c + p] >> 4);
-                  }
               }
             }
           }

@@ -82,21 +82,20 @@ void shaUpdatePackers(CC_SHA256_CTX &ctx) {
   Tensor t{};
   t.dims = {K, N, E};
   t.data = src.data();
-  const BufView planes[3] = {{nil, 0, dst.data()}, {nil, 0, dst.data() + kPlane}, {nil, 0, dst.data() + 2 * kPlane}};
   auto update = [&] {
     CC_SHA256_Update(&ctx, dst.data(), CC_LONG(dst.size()));
     std::fill(dst.begin(), dst.end(), 0);
   };
   for (GgmlType ty : {GgmlType::Q8_0, GgmlType::IQ4_XS, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::BF16}) {
     t.type = ty;
-    denseM2dPackTileRange(uint32_t(ty), src.data(), dst.data(), kPlane, 2 * kPlane, K, N, t.rowBytes(), 0, N / 64);
+    denseM2dPackTileRange(uint32_t(ty), src.data(), dst.data(), dst.data() + kPlane, dst.data() + 2 * kPlane, K,
+                          t.rowBytes(), 0, N / 64);
     update();
   }
   for (GgmlType ty : {GgmlType::IQ2_XS, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::Q5_K,
                       GgmlType::Q6_K, GgmlType::IQ4_XS}) {
     t.type = ty;
-    MoeNativePlanes out{planes[0], planes[1], planes[2]};
-    repackMoeNativeRange(t, out, 0, E);
+    repackMoeNativeRange(t, dst.data(), dst.data() + kPlane, dst.data() + 2 * kPlane, 0, E);
     update();
   }
   packHcInjectQ8(src.data(), 256 * 34, dst.data());
@@ -314,7 +313,7 @@ bool RepackCache::openAndValidate(const std::string &path, const std::array<uint
       }
     }
     const Key128 k{de.keyLo, de.keyHi};
-    EntryMeta em{de.byteOffset, de.byteSize, de.aux0, de.aux1, de.aux2, de.aux3};
+    EntryMeta em{de.byteOffset, de.byteSize, de.aux0, de.aux1, de.aux2};
     if (!entries_.emplace(k, em).second) {
       close();
       return false;
@@ -439,7 +438,6 @@ bool RepackCache::saveAtomic(const std::string &path, const std::array<uint8_t, 
     de.aux0 = it.aux0;
     de.aux1 = it.aux1;
     de.aux2 = it.aux2;
-    de.aux3 = it.aux3;
     if (it.byteSize > 0) {
       de.byteOffset = cursor;
       cursor = alignUpPage(cursor + it.byteSize);

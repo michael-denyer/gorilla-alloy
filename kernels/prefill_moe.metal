@@ -710,14 +710,8 @@ kernel void prefill_moe_combine(device const bfloat *expOutBf [[buffer(0)]], dev
 }
 
 #define DEF_PMGU(TG, TU) \
-  template [[host_name("prefill_moe_gu_silu_" #TG "_" #TU)]] kernel void prefill_moe_gu_silu<TG, TU>( \
-  device const uchar*, device const uchar*, device const uchar*, \
-  device const uchar*, device const uchar*, device const uchar*, \
-  device const bfloat*, device const uint*, device const uint*, device bfloat*, uint2, uint, uint); \
-  template [[host_name("prefill_moe_gu_silu_r16_" #TG "_" #TU)]] kernel void prefill_moe_gu_silu_r16<TG, TU>( \
-  device const uchar*, device const uchar*, device const uchar*, \
-  device const uchar*, device const uchar*, device const uchar*, \
-  device const bfloat*, device const uint*, device const uint*, device bfloat*, uint2, uint, uint);
+  KERNEL("prefill_moe_gu_silu_" #TG "_" #TU, prefill_moe_gu_silu<TG, TU>) \
+  KERNEL("prefill_moe_gu_silu_r16_" #TG "_" #TU, prefill_moe_gu_silu_r16<TG, TU>)
 DEF_PMGU(17, 17)
 DEF_PMGU(17, 22)
 DEF_PMGU(18, 21)
@@ -727,12 +721,8 @@ DEF_PMGU(22, 18)
 DEF_PMGU(22, 22)
 
 #define DEF_PMDN(TD) \
-  template [[host_name("prefill_moe_down_" #TD)]] kernel void prefill_moe_down<TD>( \
-  device const uchar*, device const uchar*, device const uchar*, \
-  device const bfloat*, device const uint*, device const uint*, device bfloat*, uint2, uint, uint); \
-  template [[host_name("prefill_moe_down_r16_" #TD)]] kernel void prefill_moe_down_r16<TD>( \
-  device const uchar*, device const uchar*, device const uchar*, \
-  device const bfloat*, device const uint*, device const uint*, device bfloat*, uint2, uint, uint);
+  KERNEL("prefill_moe_down_" #TD, prefill_moe_down<TD>) \
+  KERNEL("prefill_moe_down_r16_" #TD, prefill_moe_down_r16<TD>)
 DEF_PMDN(18)
 DEF_PMDN(21)
 DEF_PMDN(22)
@@ -762,12 +752,8 @@ kernel void prefill_moe_down_q8_r16(device const uchar *dp0 [[buffer(0)]], devic
 }
 
 #define DEF_PMDN_Q8(TD) \
-  template [[host_name("prefill_moe_down_q8_" #TD)]] kernel void prefill_moe_down_q8<TD>( \
-  device const uchar*, device const uchar*, device const uchar*, \
-  device const bfloat*, device const uint*, device const uint*, device char*, uint2, uint, uint); \
-  template [[host_name("prefill_moe_down_q8_r16_" #TD)]] kernel void prefill_moe_down_q8_r16<TD>( \
-  device const uchar*, device const uchar*, device const uchar*, \
-  device const bfloat*, device const uint*, device const uint*, device char*, uint2, uint, uint);
+  KERNEL("prefill_moe_down_q8_" #TD, prefill_moe_down_q8<TD>) \
+  KERNEL("prefill_moe_down_q8_r16_" #TD, prefill_moe_down_q8_r16<TD>)
 DEF_PMDN_Q8(18)
 DEF_PMDN_Q8(21)
 DEF_PMDN_Q8(22)

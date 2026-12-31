@@ -32,6 +32,13 @@ public:
   // A new shared-storage buffer without CPU zero-fill (for scratch overwritten before read).
   BufView allocScratch(uint64_t bytes, const char *label = nullptr);
 
+  // On the GPU, after all the work committed before: copies each `from` to the `to` at its place, or zeroes each `to`,
+  // up to the end of the buffer. Waits.
+  void copy(const std::vector<BufView> &from, const std::vector<BufView> &to);
+  void zero(const std::vector<BufView> &to);
+  // New buffers of the sizes of `views`.
+  std::vector<BufView> allocLike(const std::vector<BufView> &views, const char *label);
+
   id pipeline(const std::string &name); // id<MTLComputePipelineState>
   id device() const { return device_; }
   id queue() const { return queue_; }
@@ -51,6 +58,7 @@ public:
 
 private:
   id own(id buffer); // throws if nil
+  void blit(const std::function<void(id<MTLBlitCommandEncoder>)> &encode);
   id device_ = nullptr;
   id queue_ = nullptr;
   id library_ = nullptr;

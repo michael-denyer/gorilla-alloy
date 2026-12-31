@@ -8,6 +8,7 @@
 // X tiles are loaded to match, T tiles of 8 vectors: a lane's X positions
 // are 16 consecutive floats a vector, loaded four at a time.
 #include <metal_stdlib>
+#include "common.h"
 #include "quant.h"
 #include "../src/kernel_args.h"
 using namespace metal;
@@ -104,8 +105,7 @@ kernel void mma(device const uchar *W [[buffer(0)]], device const float *X [[buf
 }
 
 #define INSTANTIATE_MMA(T, NT) \
-  template [[host_name("mma_" #T "_" #NT)]] kernel void mma<T, NT>( \
-      device const uchar *, device const float *, device float *, constant MatmulArgs &, uint2, uint, uint);
+  KERNEL("mma_" #T "_" #NT, mma<T, NT>)
 #define INSTANTIATE(T) INSTANTIATE_MMA(T, 1) INSTANTIATE_MMA(T, 2)
 
 INSTANTIATE(GGML_F32)

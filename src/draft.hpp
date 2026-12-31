@@ -3,6 +3,7 @@
 #include "encoder.hpp"
 #include "engine.hpp"
 #include "safetensors.hpp"
+#include "verify_tree.hpp"
 
 #include <vector>
 
@@ -14,14 +15,10 @@ namespace q4e {
 // it: a poor proposal costs only time.
 class DraftModel {
 public:
-  static constexpr uint32_t kProposals = 7, kCandidates = 16, kCaptureWidth = 5 * 2048;
+  static constexpr uint32_t kProposals = Lattice::kProposals, kCandidates = Lattice::kCandidates;
+  static constexpr uint32_t kCaptureWidth = 5 * 2048;
 
-  struct Lattice {
-    uint32_t ids[kProposals][kCandidates];
-    float logits[kProposals][kCandidates];
-    // [position][predecessor][candidate]; position 0's predecessor 0 is the anchor.
-    float edges[kProposals][kCandidates][kCandidates];
-  };
+  using Lattice = q4e::Lattice;
 
   // One verify step of the target: the tree it ran, and for each of its rows the target's next token and its
   // captures, [rows][kCaptureWidth] F32.
@@ -41,7 +38,7 @@ public:
   // Empties the context, and drops the outcome of work that is still running.
   void reset();
   struct Snapshot {
-    BufView ringK, ringV;
+    std::vector<BufView> rings; // copies of ringKAll_ and ringVAll_
     uint32_t length = 0;
   };
   void saveSnapshot(Snapshot &snap) const;

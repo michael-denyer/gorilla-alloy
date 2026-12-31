@@ -80,35 +80,26 @@ bool movesRows(const StepTree &t) {
 }
 } // namespace
 
-void Engine::reset() {
-  history_.clear();
-  pending_.clear();
+std::vector<BufView> Engine::recurrentState() const {
+  std::vector<BufView> views{s.pleHist};
+  for (const LayerState &st : state)
+    for (const BufView &v : {st.S, st.conv, st.qsaPending})
+      if (v.buffer) views.push_back(v);
+  return views;
+}
+
+void Engine::setHistory(std::vector<uint32_t> tokens, uint32_t parity) {
+  history_ = std::move(tokens);
   folded_.clear();
-  position_ = fold_ = 0;
+  parity_ = parity;
   open_ = false;
-  @autoreleasepool {
-    id<MTLCommandBuffer> cb = [gpu_->queue() commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    auto zeroBuf = [&](BufView v, NSUInteger len = 0) {
-      if (!v.buffer) return;
-      id<MTLBuffer> b = (id<MTLBuffer>)v.buffer;
-      const NSUInteger n = len ? len : (b.length - v.offset);
-      if (n > 0) [blit fillBuffer:b range:NSMakeRange(v.offset, n) value:0];
-    };
-    for (LayerState &st : state) {
-      zeroBuf(st.S);
-      zeroBuf(st.conv);
-      zeroBuf(st.qsaPending);
-    }
-    zeroBuf(s.pleHist, 9 * 8192 * 4);
-    zeroBuf(s.hcDone);
-    zeroBuf(s.routeDone);
-    zeroBuf(s.m2dCounters);
-    [blit endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    throwIfFailed(cb);
-  }
+}
+
+void Engine::reset() {
+  std::vector<BufView> views = recurrentState();
+  views.insert(views.end(), {s.hcDone, s.routeDone, s.m2dCounters});
+  gpu_->zero(views);
+  setHistory({}, parity_);
 }
 
 void Engine::setPrefillPosition(const uint32_t *tokens, uint32_t count, bool flipParity) {
@@ -116,24 +107,22 @@ void Engine::setPrefillPosition(const uint32_t *tokens, uint32_t count, bool fli
   if (count > maxContext_)
     throw std::runtime_error("prefill count " + std::to_string(count) + " exceeds maxContext " +
                              std::to_string(maxContext_));
-  history_.assign(tokens, tokens + count);
-  pending_.clear();
-  folded_.clear();
-  position_ = count;
-  fold_ = 0;
-  if (flipParity) parity_ ^= 1;
-  open_ = false;
+  setHistory({tokens, tokens + count}, parity_ ^ uint32_t(flipParity));
+}
+
+StepTree Engine::nextStep(uint32_t rows) const {
+  StepTree t{};
+  t.rows = rows;
+  t.position = position();
+  t.fold = fold();
+  std::copy(folded_.begin(), folded_.end(), t.folded);
+  return t;
 }
 
 void Engine::flushPending() {
   if (open_) throw std::runtime_error("flushPending() with an open step");
-  if (fold_ == 0) return;
-  StepTree t{};
-  t.rows = 0;
-  t.position = position_;
-  t.fold = fold_;
-  for (uint32_t d = 0; d < fold_; ++d) t.folded[d] = folded_[d];
-
+  if (folded_.empty()) return;
+  const StepTree t = nextStep(0);
   constexpr uint64_t kConvHalfBytes = 3ull * 8192 * 2;
   constexpr uint64_t kQsaPendHalfBytes = uint64_t(kQsaPending) * kQsaDim * 2;
   Encoder enc(*this);
@@ -165,45 +154,15 @@ void Engine::flushPending() {
   }
   enc.finish();
   parity_ ^= 1;
-  fold_ = 0;
   folded_.clear();
 }
 
 void Engine::saveSnapshot(Snapshot &snap) {
   if (open_) throw std::runtime_error("saveSnapshot() with an open step");
-  if (fold_ > 0) flushPending();
-  if (snap.S.empty()) {
-    for (const LayerState &st : state) {
-      if (st.S.buffer) snap.S.push_back(gpu_->allocScratch([(id<MTLBuffer>)st.S.buffer length] - st.S.offset, "snap-S"));
-      if (st.conv.buffer)
-        snap.conv.push_back(gpu_->allocScratch([(id<MTLBuffer>)st.conv.buffer length] - st.conv.offset, "snap-conv"));
-      if (st.qsaPending.buffer)
-        snap.qsaPending.push_back(
-            gpu_->allocScratch([(id<MTLBuffer>)st.qsaPending.buffer length] - st.qsaPending.offset, "snap-qsa-pend"));
-    }
-    snap.pleHist = gpu_->allocScratch(9 * 8192 * 4, "snap-ple-hist");
-  }
-  @autoreleasepool {
-    id<MTLCommandBuffer> cb = [gpu_->queue() commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    auto copyBuf = [&](BufView src, BufView dst, NSUInteger len = 0) {
-      id<MTLBuffer> sb = (id<MTLBuffer>)src.buffer;
-      id<MTLBuffer> db = (id<MTLBuffer>)dst.buffer;
-      const NSUInteger n = len ? len : (sb.length - src.offset);
-      if (n > 0) [blit copyFromBuffer:sb sourceOffset:src.offset toBuffer:db destinationOffset:dst.offset size:n];
-    };
-    size_t iS = 0, iConv = 0, iQsa = 0;
-    for (const LayerState &st : state) {
-      if (st.S.buffer) copyBuf(st.S, snap.S[iS++]);
-      if (st.conv.buffer) copyBuf(st.conv, snap.conv[iConv++]);
-      if (st.qsaPending.buffer) copyBuf(st.qsaPending, snap.qsaPending[iQsa++]);
-    }
-    copyBuf(s.pleHist, snap.pleHist, 9 * 8192 * 4);
-    [blit endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    throwIfFailed(cb);
-  }
+  flushPending();
+  const std::vector<BufView> live = recurrentState();
+  if (snap.state.empty()) snap.state = gpu_->allocLike(live, "engine-snap");
+  gpu_->copy(live, snap.state);
   snap.tokens = history_;
   snap.parity = parity_;
 }
@@ -211,47 +170,17 @@ void Engine::saveSnapshot(Snapshot &snap) {
 void Engine::restoreSnapshot(const Snapshot &snap) {
   if (open_) throw std::runtime_error("restoreSnapshot() with an open step");
   if (!snap.valid()) throw std::runtime_error("restoreSnapshot() with empty snapshot");
-  @autoreleasepool {
-    id<MTLCommandBuffer> cb = [gpu_->queue() commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    auto copyBuf = [&](BufView src, BufView dst, NSUInteger len = 0) {
-      id<MTLBuffer> sb = (id<MTLBuffer>)src.buffer;
-      id<MTLBuffer> db = (id<MTLBuffer>)dst.buffer;
-      const NSUInteger n = len ? len : (db.length - dst.offset);
-      if (n > 0) [blit copyFromBuffer:sb sourceOffset:src.offset toBuffer:db destinationOffset:dst.offset size:n];
-    };
-    size_t iS = 0, iConv = 0, iQsa = 0;
-    for (LayerState &st : state) {
-      if (st.S.buffer) copyBuf(snap.S[iS++], st.S);
-      if (st.conv.buffer) copyBuf(snap.conv[iConv++], st.conv);
-      if (st.qsaPending.buffer) copyBuf(snap.qsaPending[iQsa++], st.qsaPending);
-    }
-    copyBuf(snap.pleHist, s.pleHist, 9 * 8192 * 4);
-    [blit endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    throwIfFailed(cb);
-  }
-  history_ = snap.tokens;
-  pending_.clear();
-  folded_.clear();
-  position_ = uint32_t(snap.tokens.size());
-  fold_ = 0;
-  parity_ = snap.parity;
-  open_ = false;
+  gpu_->copy(snap.state, recurrentState());
+  setHistory(snap.tokens, snap.parity);
 }
 
 void Engine::begin(const uint32_t *tokens, uint32_t rows, const int32_t *parents) {
   if (open_) throw std::runtime_error("a step needs accept() after the previous one");
   if (rows == 0 || rows > kMaxRows) throw std::runtime_error("a step takes 1 to 16 rows");
-  if (position_ + rows > maxContext_)
-    throw std::runtime_error("context " + std::to_string(position_ + rows) + " exceeds maxContext " +
+  if (position() + rows > maxContext_)
+    throw std::runtime_error("context " + std::to_string(position() + rows) + " exceeds maxContext " +
                              std::to_string(maxContext_));
-  StepTree t{};
-  t.rows = rows;
-  t.position = position_;
-  t.fold = fold_;
-  for (uint32_t d = 0; d < fold_; ++d) t.folded[d] = folded_[d];
+  StepTree t = nextStep(rows);
   for (uint32_t r = 0; r < rows; ++r) {
     const int32_t p = parents ? parents[r] : int32_t(r) - 1;
     if (r == 0 ? p != -1 : p < 0 || p >= int32_t(r))
@@ -306,8 +235,6 @@ void Engine::accept(const std::vector<uint32_t> &path) {
     if (!ok) throw std::runtime_error("accept() takes a path of the last step's rows from row 0");
   }
   for (uint32_t r : path) history_.push_back(pending_[r]);
-  position_ += n;
-  fold_ = n;
   folded_ = path;
   parity_ ^= 1;
   open_ = false;

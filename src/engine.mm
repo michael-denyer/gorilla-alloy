@@ -7,9 +7,14 @@
 #include "model_shapes.hpp"
 #include "repack_cache.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <dispatch/dispatch.h>
+#include <exception>
+#include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <Foundation/Foundation.h>
@@ -18,88 +23,44 @@ namespace q4e {
 
 namespace {
 
-uint64_t align256(uint64_t x) { return (x + 255ull) & ~255ull; }
-
-struct InjectTarget {
-  HyperWeights *h = nullptr;
-  std::string key;
-  uint64_t bytes = 0;
-  bool isQ8 = false;
+// A buffer that the engine makes from the model's weights, or finds in the cache file.
+struct Repack {
+  std::string key; // in the cache file
+  PlaneShape shape;
+  uint32_t type; // a cache file's entry has the same shape and type
+  std::function<void(BufView)> attach;
+  uint32_t parts;
+  std::function<void(uint8_t *to, uint32_t part)> fill; // parts run at the same time
 };
 
-struct RouterTarget {
-  LayerWeights *w = nullptr;
-  std::string key;
-};
-
-struct DenseM2dTarget {
-  Weight *w = nullptr;
-  std::string key;
-  uint64_t bytes = 0;
-  uint64_t p1Off = 0;
-  uint64_t metaOff = 0;
-  uint32_t type = 0;
-};
-
-struct MoeM2dTarget {
-  const Tensor *t = nullptr;
-  MoeNativePlanes *out = nullptr;
-  std::string key;
-  uint64_t bytes = 0;
-  uint64_t p1Off = 0;
-  uint64_t metaOff = 0;
-  uint32_t type = 0;
-  uint32_t K = 0;
-  uint32_t N = 0;
-  bool isShared = false;
-};
-
-void computeDenseM2dShape(const Weight &w, uint64_t &bytes, uint64_t &p1Off, uint64_t &metaOff) {
-  const DenseM2dLayout L = denseM2dLayout(uint32_t(w.t->type));
-  const uint64_t G = w.K / 32;
-  const uint64_t p0Bytes = uint64_t(w.N) * G * L.p0Bytes;
-  const uint64_t p1Bytes = uint64_t(w.N) * G * L.p1Bytes;
-  const uint64_t metaBytes = uint64_t(w.N) * (G / L.metaGroups) * L.metaBytes;
-  p1Off = p1Bytes ? alignUp16(p0Bytes) : 0;
-  metaOff = metaBytes ? alignUp16(p1Bytes ? (p1Off + p1Bytes) : p0Bytes) : 0;
-  bytes = metaBytes ? (metaOff + metaBytes) : (p1Bytes ? (p1Off + p1Bytes) : p0Bytes);
+// Runs run(0) to run(n - 1) on all cores. Throws what one of them threw.
+void parallelFor(size_t n, const std::function<void(size_t)> &run) {
+  std::mutex mutex;
+  std::exception_ptr failure;
+  const auto guarded = [&](size_t i) {
+    try {
+      run(i);
+    } catch (...) {
+      const std::lock_guard lock(mutex);
+      failure = std::current_exception();
+    }
+  };
+  const auto *work = &guarded;
+  dispatch_apply(n, DISPATCH_APPLY_AUTO, ^(size_t i) { (*work)(i); });
+  if (failure) std::rethrow_exception(failure);
 }
 
-void computeMoeM2dShape(const Tensor &t, bool isShared, uint64_t &bytes, uint64_t &p1Off, uint64_t &metaOff) {
-  const uint32_t K = uint32_t(t.dims[0]), N = uint32_t(t.dims[1]);
-  const uint32_t E = isShared ? 1u : uint32_t(t.dims[2]);
-  const uint32_t G = K / 32, U = K / 256;
-  const MoePlaneSpec sp = moePlaneSpec(t.type);
-  const uint64_t p0Bytes = uint64_t(E) * N * G * sp.p0Bytes;
-  const uint64_t p1Bytes = uint64_t(E) * N * G * sp.p1Bytes;
-  const uint64_t metaBytes = uint64_t(E) * N * U * sp.metaBytes;
-  p1Off = align256(p0Bytes);
-  metaOff = align256(p1Off + p1Bytes);
-  bytes = metaOff + metaBytes;
+void packHcInject(const Tensor &down, uint8_t *to) {
+  if (down.type == GgmlType::Q8_0) return packHcInjectQ8(down.data + 256 * down.rowBytes(), down.rowBytes(), to);
+  for (uint32_t j = 0; j < 4; ++j) dequantizeRow(down, 256 + j, reinterpret_cast<float *>(to) + j * 8192);
 }
 
-void buildHcInject(Gpu &gpu, HyperWeights &h) {
-  const Tensor &t = *h.down.t;
-  if (t.type == GgmlType::Q8_0) {
-    h.inject = gpu.alloc(kHcInjectQ8Bytes, "inject-q8");
-    packHcInjectQ8(t.data + 256 * t.rowBytes(), t.rowBytes(), h.inject.host);
-  } else {
-    h.inject = gpu.alloc(4 * 8192 * 4, "inject");
-    for (uint32_t j = 0; j < 4; ++j)
-      dequantizeRow(t, 256 + j, reinterpret_cast<float *>(h.inject.host) + j * 8192);
+void packRouterBf16(const Weight &router, uint8_t *to) {
+  const auto *src = reinterpret_cast<const uint32_t *>(router.t->data);
+  for (uint64_t i = 0; i < uint64_t(router.K) * router.N; ++i) {
+    if (src[i] & 0xFFFFu) throw std::runtime_error(router.t->name + ": F32 router values are not all bf16 values");
+    reinterpret_cast<uint16_t *>(to)[i] = uint16_t(src[i] >> 16);
   }
-}
-
-void buildRouterBf16(Gpu &gpu, LayerWeights &w) {
-  if (w.router.t->type != GgmlType::F32)
-    throw std::runtime_error(w.router.t->name + ": router of type " + typeName(w.router.t->type) + ", not F32");
-  const uint64_t n = uint64_t(w.router.K) * w.router.N;
-  const auto *src = reinterpret_cast<const uint32_t *>(w.router.t->data);
-  for (uint64_t i = 0; i < n; ++i)
-    if (src[i] & 0xFFFFu) throw std::runtime_error(w.router.t->name + ": F32 router values are not all bf16 values");
-  w.routerBf16 = gpu.alloc(n * 2, "router-bf16");
-  auto *dst = reinterpret_cast<uint16_t *>(w.routerBf16.host);
-  for (uint64_t i = 0; i < n; ++i) dst[i] = uint16_t(src[i] >> 16);
 }
 
 } // namespace
@@ -142,34 +103,47 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
     }
   }
 
-  // Collect all repack targets deterministically so cache hit and cache miss+save agree 100%.
-  std::vector<InjectTarget> injectTargets;
-  std::vector<RouterTarget> routerTargets;
-  std::vector<DenseM2dTarget> denseM2dTargets;
-  std::vector<MoeM2dTarget> moeM2dTargets;
-
-  auto addDenseM2d = [&](Weight &w) {
+  std::vector<Repack> repacks;
+  const auto addDenseM2d = [&](Weight &w) {
     if (!w) return;
-    if (!denseM2dSupported(uint32_t(w.t->type), w.K, w.N))
+    const uint32_t type = uint32_t(w.t->type);
+    if (!denseM2dSupported(type, w.K, w.N))
       throw std::runtime_error(w.t->name + ": no matmul2d layout for type " + typeName(w.t->type));
-    uint64_t bytes = 0, p1Off = 0, metaOff = 0;
-    computeDenseM2dShape(w, bytes, p1Off, metaOff);
-    denseM2dTargets.push_back({&w, w.t->name + ":m2d", bytes, p1Off, metaOff, uint32_t(w.t->type)});
+    const PlaneShape shape = denseM2dShape(type, w.K, w.N);
+    const uint32_t tiles = w.N / 64, tilesPerPart = std::clamp((tiles + 7) / 8, 1u, 64u);
+    repacks.push_back({w.t->name + ":m2d", shape, type,
+                       [&w, shape](BufView buf) { w.m2d = {buf, shape.p1Off, shape.metaOff}; },
+                       (tiles + tilesPerPart - 1) / tilesPerPart, [=, &w](uint8_t *to, uint32_t part) {
+                         denseM2dPackTileRange(type, w.t->data, to, to + shape.p1Off, to + shape.metaOff, w.K,
+                                               w.rowBytes, part * tilesPerPart,
+                                               std::min(tiles, (part + 1) * tilesPerPart));
+                       }});
   };
-  auto addHyperM2d = [&](HyperWeights &h) {
+  const auto addHyperM2d = [&](HyperWeights &h) {
     for (Weight *w : {&h.down, &h.up}) {
       if (w->t->type != GgmlType::Q8_0 && w->t->type != GgmlType::BF16)
         throw std::runtime_error(w->t->name + ": no hyper-connection kernel for type " + typeName(w->t->type));
       addDenseM2d(*w);
     }
   };
-  auto addMoeM2d = [&](Weight &w, MoeNativePlanes &out, bool isShared) {
-    const bool typeOk = isShared ? isMoeSharedType(w.t->type) : isMoeNativeType(w.t->type);
-    if (!typeOk) throw std::runtime_error(w.t->name + ": no matmul2d expert layout for type " + typeName(w.t->type));
-    uint64_t bytes = 0, p1Off = 0, metaOff = 0;
-    computeMoeM2dShape(*w.t, isShared, bytes, p1Off, metaOff);
-    moeM2dTargets.push_back({w.t, &out, w.t->name + ":moe_m2d", bytes, p1Off, metaOff, uint32_t(w.t->type), w.K, w.N,
-                             isShared});
+  const auto addMoeM2d = [&](const Weight &w, MoeNativePlanes &out, bool isShared) {
+    const Tensor &t = *w.t;
+    if (!(isShared ? isMoeSharedType(t.type) : isMoeNativeType(t.type)))
+      throw std::runtime_error(t.name + ": no matmul2d expert layout for type " + typeName(t.type));
+    const PlaneShape shape = moeM2dShape(t);
+    const uint32_t experts = isShared ? 1u : uint32_t(t.dims[2]), perPart = 64;
+    repacks.push_back({t.name + ":moe_m2d", shape, uint32_t(t.type),
+                       [&, shape](BufView buf) {
+                         const auto plane = [&](uint64_t offset) {
+                           return BufView{buf.buffer, buf.offset + offset, buf.host + offset};
+                         };
+                         out = {buf, moePlaneSpec(t.type).p1Bytes ? plane(shape.p1Off) : buf, plane(shape.metaOff),
+                                uint32_t(t.type), w.K, w.N};
+                       },
+                       (experts + perPart - 1) / perPart, [=, &t](uint8_t *to, uint32_t part) {
+                         repackMoeNativeRange(t, to, to + shape.p1Off, to + shape.metaOff, part * perPart,
+                                              std::min(experts, (part + 1) * perPart));
+                       }});
   };
 
   if (options_.globals) {
@@ -179,12 +153,17 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   for (uint32_t L : boundLayers) {
     LayerWeights &w = layers[L];
     const std::string b = "blk." + std::to_string(L) + ".";
-    for (auto [ph, tag] : {std::pair{&w.mixerHyper, "hc_attn.inject"}, std::pair{&w.ffnHyper, "hc_ffn.inject"}}) {
-      const bool isQ8 = ph->down.t->type == GgmlType::Q8_0;
-      const uint64_t bytes = isQ8 ? kHcInjectQ8Bytes : (4 * 8192 * 4);
-      injectTargets.push_back({ph, b + tag, bytes, isQ8});
+    for (auto [h, name] : {std::pair{&w.mixerHyper, "hc_attn.inject"}, std::pair{&w.ffnHyper, "hc_ffn.inject"}}) {
+      const bool isQ8 = h->down.t->type == GgmlType::Q8_0;
+      repacks.push_back({b + name, {isQ8 ? kHcInjectQ8Bytes : 4 * 8192 * 4}, isQ8,
+                         [h = h](BufView buf) { h->inject = buf; }, 1,
+                         [h = h](uint8_t *to, uint32_t) { packHcInject(*h->down.t, to); }});
     }
-    routerTargets.push_back({&w, b + "router_bf16"});
+    if (w.router.t->type != GgmlType::F32)
+      throw std::runtime_error(w.router.t->name + ": router of type " + typeName(w.router.t->type) + ", not F32");
+    repacks.push_back({b + "router_bf16", {uint64_t(w.router.K) * w.router.N * 2}, 0,
+                       [&w](BufView buf) { w.routerBf16 = buf; }, 1,
+                       [&w](uint8_t *to, uint32_t) { packRouterBf16(w.router, to); }});
 
     addHyperM2d(w.mixerHyper);
     addHyperM2d(w.ffnHyper);
@@ -209,97 +188,35 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
     repackCachePath_ = RepackCache::cacheFilePath(cacheDir, fingerprint);
 
     if (repackCache_->openAndValidate(repackCachePath_, fingerprint)) {
-      bool allValid = true;
-      RepackCache::EntryMeta em{};
-      for (const auto &it : injectTargets)
-        if (!repackCache_->peek(it.key, em) || em.byteSize != it.bytes || em.aux2 != uint32_t(it.isQ8))
-          allValid = false;
-      for (const auto &rt : routerTargets) {
-        const uint64_t expected = uint64_t(rt.w->router.K) * rt.w->router.N * 2;
-        if (!repackCache_->peek(rt.key, em) || em.byteSize != expected)
-          allValid = false;
-      }
-      for (const auto &dt : denseM2dTargets)
-        if (!repackCache_->peek(dt.key, em) || em.byteSize != dt.bytes || em.aux0 != dt.p1Off ||
-            em.aux1 != dt.metaOff || em.aux2 != dt.type)
-          allValid = false;
-      for (const auto &mt : moeM2dTargets)
-        if (!repackCache_->peek(mt.key, em) || em.byteSize != mt.bytes || em.aux0 != mt.p1Off ||
-            em.aux1 != mt.metaOff || em.aux2 != mt.type)
-          allValid = false;
-
-      if (allValid && repackCache_->wrapIntoGpu(*gpu_)) {
-        BufView bv{};
-        for (const auto &it : injectTargets) {
-          repackCache_->lookup(it.key, bv, em);
-          it.h->inject = bv;
-        }
-        for (const auto &rt : routerTargets) {
-          repackCache_->lookup(rt.key, bv, em);
-          rt.w->routerBf16 = bv;
-        }
-        for (const auto &dt : denseM2dTargets) {
-          repackCache_->lookup(dt.key, bv, em);
-          dt.w->m2d = {bv, dt.p1Off, dt.metaOff};
-        }
-        for (const auto &mt : moeM2dTargets) {
-          repackCache_->lookup(mt.key, bv, em);
-          const MoePlaneSpec sp = moePlaneSpec(mt.t->type);
-          mt.out->p0 = bv;
-          mt.out->p1 = sp.p1Bytes ? BufView{bv.buffer, bv.offset + mt.p1Off, bv.host + mt.p1Off} : bv;
-          mt.out->meta = BufView{bv.buffer, bv.offset + mt.metaOff, bv.host + mt.metaOff};
-          mt.out->type = mt.type;
-          mt.out->K = mt.K;
-          mt.out->N = mt.N;
+      RepackCache::EntryMeta em;
+      if (!std::all_of(repacks.begin(), repacks.end(), [&](const Repack &r) {
+            return repackCache_->peek(r.key, em) && em.byteSize == r.shape.bytes && em.aux0 == r.shape.p1Off &&
+                   em.aux1 == r.shape.metaOff && em.aux2 == r.type;
+          })) {
+        repackCache_->close();
+      } else if (repackCache_->wrapIntoGpu(*gpu_)) {
+        for (const Repack &r : repacks) {
+          BufView buf;
+          repackCache_->lookup(r.key, buf, em);
+          r.attach(buf);
         }
         repackCacheHit_ = true;
-      } else if (!allValid) {
-        repackCache_->close();
       }
     }
     RepackCache::removeStale(cacheDir);
   }
 
   if (!repackCacheHit_) {
-    for (const auto &it : injectTargets) buildHcInject(*gpu_, *it.h);
-    for (const auto &rt : routerTargets) buildRouterBf16(*gpu_, *rt.w);
-
-    if (!denseM2dTargets.empty()) {
-      std::vector<DenseM2dJob> m2dJobs;
-      for (const auto &dt : denseM2dTargets) enqueueDenseM2dJobs(*gpu_, *dt.w, m2dJobs);
-      runDenseM2dJobsParallel(m2dJobs);
+    std::vector<RepackCache::WriteItem> items;
+    std::vector<std::function<void()>> jobs;
+    for (const Repack &r : repacks) {
+      const BufView buf = gpu_->alloc(r.shape.bytes, r.key.c_str());
+      r.attach(buf);
+      items.push_back({r.key, buf.host, r.shape.bytes, r.shape.p1Off, r.shape.metaOff, r.type});
+      for (uint32_t part = 0; part < r.parts; ++part) jobs.push_back([&r, buf, part] { r.fill(buf.host, part); });
     }
-
-    if (!moeM2dTargets.empty()) {
-      std::vector<MoeNativeRepackJob> jobs;
-      for (const auto &mt : moeM2dTargets) {
-        *mt.out = allocMoeNativePlanes(*gpu_, *mt.t);
-        if (mt.isShared) {
-          jobs.push_back({mt.t, mt.out, 0, 1});
-        } else {
-          const uint32_t E = uint32_t(mt.t->dims[2]);
-          for (uint32_t e0 = 0; e0 < E; e0 += 64)
-            jobs.push_back({mt.t, mt.out, e0, std::min(E, e0 + 64)});
-        }
-      }
-      repackMoeNativeJobsParallel(jobs);
-    }
-
-    if (!cacheDir.empty()) {
-      std::vector<RepackCache::WriteItem> items;
-      items.reserve(injectTargets.size() + routerTargets.size() + denseM2dTargets.size() + moeM2dTargets.size());
-      for (const auto &it : injectTargets)
-        items.push_back({it.key, it.h->inject.host, it.bytes, 0, 0, uint32_t(it.isQ8), 0});
-      for (const auto &rt : routerTargets) {
-        const uint64_t bytes = uint64_t(rt.w->router.K) * rt.w->router.N * 2;
-        items.push_back({rt.key, rt.w->routerBf16.host, bytes, 0, 0, 0, 0});
-      }
-      for (const auto &dt : denseM2dTargets)
-        items.push_back({dt.key, dt.w->m2d.buf.host, dt.bytes, dt.p1Off, dt.metaOff, dt.type, 0});
-      for (const auto &mt : moeM2dTargets)
-        items.push_back({mt.key, mt.out->p0.host, mt.bytes, mt.p1Off, mt.metaOff, mt.type, 0});
-      RepackCache::saveAtomic(repackCachePath_, fingerprint, items);
-    }
+    parallelFor(jobs.size(), [&](size_t i) { jobs[i](); });
+    if (!cacheDir.empty()) RepackCache::saveAtomic(repackCachePath_, fingerprint, items);
   }
 
   const auto mult = model_->metaUs("qwen4exp.ple.layer_multipliers");
