@@ -41,7 +41,7 @@ public:
   // Empties the context, and drops the outcome of work that is still running.
   void reset();
   struct Snapshot {
-    BufView ringK, ringV;
+    std::vector<BufView> rings; // copies of ringKAll_ and ringVAll_
     uint32_t length = 0;
   };
   void saveSnapshot(Snapshot &snap) const;

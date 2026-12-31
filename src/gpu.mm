@@ -82,6 +82,43 @@ BufView Gpu::allocScratch(uint64_t bytes, const char *label) {
   return {b, 0, static_cast<uint8_t *>(b.contents)};
 }
 
+static NSUInteger bytesOf(BufView v) { return [(id<MTLBuffer>)v.buffer length] - v.offset; }
+
+std::vector<BufView> Gpu::allocLike(const std::vector<BufView> &views, const char *label) {
+  std::vector<BufView> made;
+  for (const BufView &v : views) made.push_back(allocScratch(bytesOf(v), label));
+  return made;
+}
+
+void Gpu::blit(const std::function<void(id<MTLBlitCommandEncoder>)> &encode) {
+  @autoreleasepool {
+    id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+    id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+    encode(enc);
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    throwIfFailed(cb);
+  }
+}
+
+void Gpu::copy(const std::vector<BufView> &from, const std::vector<BufView> &to) {
+  blit([&](id<MTLBlitCommandEncoder> enc) {
+    for (size_t i = 0; i < from.size(); ++i)
+      [enc copyFromBuffer:from[i].buffer
+             sourceOffset:from[i].offset
+                 toBuffer:to.at(i).buffer
+        destinationOffset:to[i].offset
+                     size:bytesOf(from[i])];
+  });
+}
+
+void Gpu::zero(const std::vector<BufView> &to) {
+  blit([&](id<MTLBlitCommandEncoder> enc) {
+    for (const BufView &v : to) [enc fillBuffer:v.buffer range:NSMakeRange(v.offset, bytesOf(v)) value:0];
+  });
+}
+
 id Gpu::pipeline(const std::string &name) {
   if (auto it = pipelines_.find(name); it != pipelines_.end()) return it->second;
   id<MTLFunction> fn = [library_ newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
