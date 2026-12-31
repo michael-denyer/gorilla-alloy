@@ -148,6 +148,15 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
 
   if (options_.globals) {
     addDenseM2d(output);
+    if (output.t->type != GgmlType::Q6_K)
+      throw std::runtime_error(output.t->name + ": type " + typeName(output.t->type) + ", not Q6_K");
+    constexpr uint32_t kPart = 4096;
+    repacks.push_back({"output.weight:errors", {uint64_t(output.N) * 4}, uint32_t(output.t->type),
+                       [this](BufView buf) { outputErrors = buf; }, (output.N + kPart - 1) / kPart,
+                       [this](uint8_t *to, uint32_t part) {
+                         q6UpperErrorNorms(output.t->data, output.rowBytes, part * kPart,
+                                           std::min(output.N, (part + 1) * kPart), reinterpret_cast<float *>(to));
+                       }});
     addHyperM2d(finalHyper);
   }
   for (uint32_t L : boundLayers) {
@@ -289,6 +298,11 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.pleHist = f(9 * 8192, "ple-hist");
   s.logits = f(uint64_t(R) * kVocab, "logits");
   s.argmax = f(R, "argmax");
+  s.headNorms = f(R, "head-norms");
+  s.headBounds = f(uint64_t(R) * (kVocab / 32) * 2, "head-bounds");
+  s.headTiles = f(R + kVocab / 32, "head-tiles");
+  s.headGroups = f(3, "head-groups");
+  s.headScores = f(uint64_t(R + kVocab / 32) * R * 2, "head-scores");
   s.P = f(R * 12288, "gdn-p");
   s.BA = f(R * 64, "gdn-ba");
   s.hOutBf16 = gpu_->alloc(uint64_t(R) * 4096 * 2, "gdn-h-bf16");

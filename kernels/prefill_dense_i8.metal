@@ -117,8 +117,8 @@ __attribute__((always_inline)) inline void stage_superblock(
         const uint q = w0[x];
         const uint hb = uint(w1[x]);
         const uint sp = (hb & 0x3333u) | ((hb & 0xCCCCu) << 14);
-        const uint4 q6 = ((uint4(q) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu) |
-                         (((uint4(sp) >> uint4(0u, 4u, 8u, 12u)) & 0x00030003u) << 4);
+        const uint4 q6 = (((uint4(q) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu) << 2) |
+                         ((uint4(sp) >> uint4(0u, 4u, 8u, 12u)) & 0x00030003u);
         const uint4 s6 = ((q6 & 0x003F003Fu) + 0x00600060u) ^ 0x00800080u;
         const uint4 bytes = (s6 | (s6 >> 8)) & 0xFFFFu;
         codes[h * 128u + (lane & 7u) * 16u + x * 4u + (lane >> 3)] = bytes.xz | (bytes.yw << 16);

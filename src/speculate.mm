@@ -50,6 +50,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   if (prefixTokens >= prompt.size()) throw std::runtime_error("prefixTokens must be < prompt.size()");
   sampling.validate();
   const bool sampleMode = !sampling.isGreedy() && sampling.topK != 1;
+  const Logits logits = sampleMode ? Logits::All : Logits::None;
   if (sampleMode && !sampler_) sampler_ = std::make_unique<Sampler>(target_.gpu());
   SamplingRng rng(sampling.seed);
 
@@ -87,7 +88,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
       if (st.cancelled) return st;
       const uint32_t rows = uint32_t(std::min<size_t>(Engine::kMaxRows, prompt.size() - i));
       Encoder enc(target_);
-      target_.encode(enc, prompt.data() + i, rows);
+      target_.encode(enc, prompt.data() + i, rows, nullptr, logits);
       draft_.addContext(enc, target_.s.captures, rows);
       enc.finish();
       if (sampleMode && i + rows == prompt.size()) {
@@ -148,7 +149,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     const uint32_t maxAccept = 1 + std::min(rows - 1, maxTokens - st.generated);
 
     Encoder verify(target_);
-    target_.encode(verify, tree.tokens.data(), rows, tree.parents.data());
+    target_.encode(verify, tree.tokens.data(), rows, tree.parents.data(), logits);
     if (batchSample) {
       uint32_t maxDepth = 0;
       const StepTree &stepTree = target_.step();

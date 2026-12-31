@@ -50,12 +50,11 @@ inline void store_parts(thread const Acc &acc, threadgroup float (&parts)[kSimds
   }
 }
 
+// The products of one tile's columns over one split of K: `own` is the sum of row sg (and of row sg + 8) and column `lane`.
 template <uint TYPE, bool X_BF16, bool ROW8>
-inline void run_tile(device const uchar *wBase, ulong p1Off, ulong metaOff, device const bfloat *xBf,
-                     device const float *xF32, device float *Y, device coherent(device) float *partials,
-                     device atomic_uint *counters, uint K, uint N, uint rows, uint xStride, uint yStride,
-                     uint accumulate, uint round, uint splits, uint tile, uint split, uint sg, uint lane,
-                     threadgroup FoldBuf<ROW8> &fb) {
+inline void tile_sums(device const uchar *wBase, ulong p1Off, ulong metaOff, device const bfloat *xBf,
+                      device const float *xF32, uint K, uint rows, uint xStride, uint splits, uint tile, uint split,
+                      uint sg, uint lane, threadgroup FoldBuf<ROW8> &fb, thread float (&own)[ROW8 ? 1 : 2]) {
   const uint tid = sg * 32 + lane;
   if constexpr (TYPE == GGML_IQ4_XS) {
     fb.lut[tid] = half2(half(kIQ4NLValues[tid & 15]), half(kIQ4NLValues[tid >> 4]));
@@ -157,22 +156,32 @@ inline void run_tile(device const uchar *wBase, ulong p1Off, ulong metaOff, devi
   store_parts<ROW8>(acc, fb.parts, sg, xy);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#pragma unroll
+  for (uint o = 0; o < (ROW8 ? 1u : 2u); ++o) {
+    own[o] = 0.0f;
+    if (sg + 8u * o >= rows) continue;
+    for (uint s = 0; s < kSimds; ++s) own[o] += fb.parts[s][sg + 8u * o][lane];
+  }
+}
+
+template <uint TYPE, bool X_BF16, bool ROW8>
+inline void run_tile(device const uchar *wBase, ulong p1Off, ulong metaOff, device const bfloat *xBf,
+                     device const float *xF32, device float *Y, device coherent(device) float *partials,
+                     device atomic_uint *counters, uint K, uint N, uint rows, uint xStride, uint yStride,
+                     uint accumulate, uint round, uint splits, uint tile, uint split, uint sg, uint lane,
+                     threadgroup FoldBuf<ROW8> &fb) {
   constexpr uint kOut = ROW8 ? 1u : 2u;
+  const uint tid = sg * 32 + lane;
+  const uint col0 = tile * kCols;
   float own[kOut];
+  tile_sums<TYPE, X_BF16, ROW8>(wBase, p1Off, metaOff, xBf, xF32, K, rows, xStride, splits, tile, split, sg, lane, fb,
+                                own);
 #pragma unroll
   for (uint o = 0; o < kOut; ++o) {
-    const uint idx = tid + o * 256u;
-    const uint row = idx >> 5;
-    const uint col = idx & 31;
+    const uint row = sg + 8u * o;
     if (row >= rows) continue;
-    float sum = 0.0f;
-    for (uint s = 0; s < kSimds; ++s) sum += fb.parts[s][row][col];
-    own[o] = sum;
-    if (splits > 1) {
-      partials[(ulong(split) * rows + row) * N + col0 + col] = sum;
-    } else {
-      write_output(Y + ulong(row) * yStride + col0 + col, sum, accumulate, round);
-    }
+    if (splits > 1) partials[(ulong(split) * rows + row) * N + col0 + lane] = own[o];
+    else write_output(Y + ulong(row) * yStride + col0 + lane, own[o], accumulate, round);
   }
   if (splits <= 1) return;
 
@@ -491,3 +500,124 @@ INST_M2D_TRIPLE(13, 14, 8)
 INST_M2D_TRIPLE(23, 14, 8)
 INST_M2D_TRIPLE(23, 13, 14)
 INST_M2D_TRIPLE(23, 14, 14)
+
+// The output head for greedy decoding: each row's best token, without reading most of the weights' lower bits.
+//
+// With w a token's weights, u the same weights from the upper 4 bits of their codes and x a row's hidden state,
+//   x.w <= x.u + |x| |w - u|
+// so a token whose right-hand side is below another token's logit isn't the best. head_screen computes both parts of it for
+// each tile of 32 tokens. head_seeds picks each row's tile with the highest x.u and head_rescore computes its logits.
+// head_candidates lists the tiles whose bound reaches them, and head_rescore and head_argmax finish with those.
+kernel void head_row_norms(device const bfloat4 *x [[buffer(0)]], device float *norms [[buffer(1)]],
+                           constant DenseM2dArgs &a [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  float sum = 0.0f;
+  for (uint i = lane; i < a.K / 4u; i += 32u) {
+    const float4 v = float4(x[row * (a.xStride / 4u) + i]);
+    sum += dot(v, v);
+  }
+  sum = simd_sum(sum);
+  if (simd_is_first()) norms[row] = sqrt(sum) * 1.00001f;
+}
+
+template <bool ROW8>
+kernel void head_screen(device const uchar *W [[buffer(0)]], device const bfloat *x [[buffer(1)]],
+                        device const float *norms [[buffer(2)]], device const float *errorNorms [[buffer(3)]],
+                        device HeadBound *bounds [[buffer(4)]], constant DenseM2dArgs &a [[buffer(5)]],
+                        uint tile [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup m2d::FoldBuf<ROW8> fb;
+  float own[ROW8 ? 1 : 2];
+  m2d::tile_sums<kQ6Upper, true, ROW8>(W, a.p1Off, a.metaOff, x, nullptr, a.K, a.rows, a.xStride, 1u, tile, 0u, sg, lane,
+                                       fb, own);
+  const float errorNorm = errorNorms[tile * m2d::kCols + lane];
+#pragma unroll
+  for (uint o = 0; o < (ROW8 ? 1u : 2u); ++o) {
+    const uint row = sg + 8u * o;
+    if (row >= a.rows) continue;
+    const HeadBound b{simd_max(own[o]), simd_max(own[o] + errorNorm * norms[row])};
+    if (simd_is_first()) bounds[row * (a.N / m2d::kCols) + tile] = b;
+  }
+}
+
+kernel void head_seeds(device const HeadBound *bounds [[buffer(0)]], device uint *tiles [[buffer(1)]],
+                       device uint *groups [[buffer(2)]], constant DenseM2dArgs &a [[buffer(3)]],
+                       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup HeadScore part[32];
+  float best = -INFINITY;
+  uint tile = 0;
+  const uint count = a.N / m2d::kCols;
+  for (uint t = tid; t < count; t += 1024u) {
+    const float b = bounds[row * count + t].best;
+    if (b > best) best = b, tile = t;
+  }
+  const float top = simd_max(best);
+  tile = simd_min(select(0xFFFFFFFFu, tile, best == top));
+  if (simd_is_first()) part[sg] = {top, tile};
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid != 0) return;
+  HeadScore all = part[0];
+  for (uint s = 1; s < 32u; ++s)
+    if (part[s].logit > all.logit) all = part[s];
+  tiles[row] = min(all.token, count - 1u); // no tile has a number where the state holds NaN
+  if (row == 0) groups[0] = 0u, groups[1] = 1u, groups[2] = 1u;
+}
+
+template <bool ROW8>
+kernel void head_rescore(device const uchar *W [[buffer(0)]], device const bfloat *x [[buffer(1)]],
+                         device const uint *tiles [[buffer(2)]], device HeadScore *scores [[buffer(3)]],
+                         constant DenseM2dArgs &a [[buffer(4)]], uint slot [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup m2d::FoldBuf<ROW8> fb;
+  float own[ROW8 ? 1 : 2];
+  const uint tile = tiles[slot];
+  m2d::tile_sums<GGML_Q6_K, true, ROW8>(W, a.p1Off, a.metaOff, x, nullptr, a.K, a.rows, a.xStride, 1u, tile, 0u, sg,
+                                        lane, fb, own);
+#pragma unroll
+  for (uint o = 0; o < (ROW8 ? 1u : 2u); ++o) {
+    const uint row = sg + 8u * o;
+    if (row >= a.rows) continue;
+    const float top = simd_max(own[o]);
+    const uint token = tile * m2d::kCols + simd_min(select(31u, lane, own[o] == top));
+    if (simd_is_first()) scores[slot * 16u + row] = {top, token};
+  }
+}
+
+kernel void head_candidates(device const HeadBound *bounds [[buffer(0)]], device const HeadScore *seeds [[buffer(1)]],
+                            device uint *tiles [[buffer(2)]], device atomic_uint *groups [[buffer(3)]],
+                            constant DenseM2dArgs &a [[buffer(4)]], uint tile [[thread_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+  const uint count = a.N / m2d::kCols;
+  bool open = false;
+  for (uint r = 0; r < a.rows; ++r) {
+    const float low = simd_max(lane < a.rows ? seeds[lane * 16u + r].logit : -INFINITY);
+    open = open || !(bounds[r * count + tile].bound < low);
+  }
+  if (open) tiles[atomic_fetch_add_explicit(groups, 1u, memory_order_relaxed)] = tile;
+}
+
+kernel void head_argmax(device const HeadScore *scores [[buffer(0)]], device const uint *groups [[buffer(1)]],
+                        device uint *argmax [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup HeadScore part[8];
+  HeadScore best{-INFINITY, 0xFFFFFFFFu};
+  for (uint s = tid; s < groups[0]; s += 256u) {
+    const HeadScore c = scores[s * 16u + row];
+    if (c.logit > best.logit || (c.logit == best.logit && c.token < best.token)) best = c;
+  }
+  const float top = simd_max(best.logit);
+  const uint token = simd_min(select(0xFFFFFFFFu, best.token, best.logit == top));
+  if (simd_is_first()) part[sg] = {top, token};
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid != 0) return;
+  best = part[0];
+  for (uint s = 1; s < 8u; ++s)
+    if (part[s].logit > best.logit || (part[s].logit == best.logit && part[s].token < best.token)) best = part[s];
+  argmax[row] = best.token;
+}
+
+KERNEL("head_screen_r8", head_screen<true>)
+KERNEL("head_screen_r16", head_screen<false>)
+KERNEL("head_rescore_r8", head_rescore<true>)
+KERNEL("head_rescore_r16", head_rescore<false>)

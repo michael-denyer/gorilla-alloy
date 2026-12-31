@@ -96,6 +96,9 @@ struct Scratch {
   BufView pleEntries; // the PLE table entries of each row, as in the GGUF
   BufView pleRows, pleK, pleV, pleCin, pleGated, pleHist;
   BufView logits, argmax;
+  // Logits::None (kernels/dense_m2d.metal): |x| of each row, HeadBound[rows][tiles], the tiles to rescore, and their
+  // HeadScore[tile][kMaxRows]. The last two start with one tile a row, the seeds.
+  BufView headNorms, headBounds, headTiles, headGroups, headScores;
   BufView captures; // [rows][5][2048]: the mixer mix of layers 20, 24, 28, 32, 36, the draft's features
 };
 
@@ -107,6 +110,9 @@ struct EngineOptions {
   bool useCache = true;         // persistent on-disk repack cache (--no-cache / GORILLA_ALLOY_NO_CACHE=1 disables)
   std::string cacheDir;         // override cache directory (--cache-dir PATH / GORILLA_ALLOY_CACHE_DIR)
 };
+
+// What a step computes besides s.argmax: the logits of all tokens, in s.logits, or none, which takes 0.5 ms less.
+enum class Logits { All, None };
 
 class Engine {
 public:
@@ -128,7 +134,8 @@ public:
   // accept().
   std::vector<uint32_t> forward(const uint32_t *tokens, uint32_t rows, const int32_t *parents = nullptr);
   // Encodes the same step for the caller to commit. The next tokens are then in s.argmax.
-  void encode(Encoder &enc, const uint32_t *tokens, uint32_t rows, const int32_t *parents = nullptr);
+  void encode(Encoder &enc, const uint32_t *tokens, uint32_t rows, const int32_t *parents = nullptr,
+              Logits logits = Logits::All);
   // Commits the first `count` rows of the last forward, which must be a chain.
   void accept(uint32_t count);
   // Commits a path of the last forward's rows: row 0, then each row's child.
@@ -175,7 +182,8 @@ public:
   // before the start of the text. The CPU does this because the GPU would hold the whole 11.5 GB table in memory.
   void pleLookUp(uint32_t token, uint32_t back1, uint32_t back2, uint8_t *out) const;
   static constexpr uint32_t kPleNone = 0xFFFFFFFFu;
-  void head(Encoder &enc, uint32_t rows, bool fuseMoeCombine = false);
+  void head(Encoder &enc, uint32_t rows, bool fuseMoeCombine = false, Logits logits = Logits::All);
+  void score(Encoder &enc, uint32_t rows, Logits logits); // the head after its mix, of the states in s.xBf16
 
   GgufModel &model() { return *model_; }
   Gpu &gpu() { return *gpu_; }
@@ -191,6 +199,7 @@ public:
   HyperWeights finalHyper;
   BufView embedding;
   Weight output;
+  BufView outputErrors; // float[kVocab]: q6UpperErrorNorms
   Scratch s;
   BufView invFreq; // RoPE inverse frequencies [32]
 

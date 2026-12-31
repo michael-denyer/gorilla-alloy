@@ -10,6 +10,9 @@ template <> struct FmtInfo<GGML_Q8_0>   { static constexpr constant uint P0 = 32
 template <> struct FmtInfo<GGML_IQ4_XS> { static constexpr constant uint P0 = 16, P1 = 0, MB = 8, MG = 8, C0 = 4, C1 = 0; };
 template <> struct FmtInfo<GGML_Q5_K>   { static constexpr constant uint P0 = 16, P1 = 4, MB = 16, MG = 8, C0 = 4, C1 = 1; };
 template <> struct FmtInfo<GGML_Q6_K>   { static constexpr constant uint P0 = 16, P1 = 8, MB = 20, MG = 8, C0 = 4, C1 = 2; };
+// The upper 4 bits of Q6_K codes, with the lower 2 at their middle.
+constant constexpr uint kQ6Upper = 100;
+template <> struct FmtInfo<kQ6Upper>    { static constexpr constant uint P0 = 16, P1 = 0, MB = 20, MG = 8, C0 = 4, C1 = 0; };
 template <> struct FmtInfo<GGML_BF16>   { static constexpr constant uint P0 = 64, P1 = 0, MB = 0, MG = 1, C0 = 16, C1 = 0; };
 
 // Per-format chunk decode to (lo, hi) half4.
@@ -89,14 +92,29 @@ inline void decode_chunk<GGML_Q6_K>(device const uchar *g0, device const uchar *
   const float sLo = d * float(as_type<char>(uchar(scPair & 0xFFu)));
   const float sHi = d * float(as_type<char>(uchar(scPair >> 8)));
   const uint sp = (w1 & 0x3333u) | ((w1 & 0xCCCCu) << 14);
-  const uint4 q6 = ((uint4(w0) >> uint4(0, 4, 8, 12)) & 0x000F000Fu) |
-                   (((uint4(sp) >> uint4(0, 4, 8, 12)) & 0x00030003u) << 4);
+  const uint4 q6 = (((uint4(w0) >> uint4(0, 4, 8, 12)) & 0x000F000Fu) << 2) |
+                   ((uint4(sp) >> uint4(0, 4, 8, 12)) & 0x00030003u);
   const float2 c0f = float2(as_type<half2>(q6.x | 0x64006400u) - half2(1056.0h));
   const float2 c1f = float2(as_type<half2>(q6.y | 0x64006400u) - half2(1056.0h));
   const float2 c2f = float2(as_type<half2>(q6.z | 0x64006400u) - half2(1056.0h));
   const float2 c3f = float2(as_type<half2>(q6.w | 0x64006400u) - half2(1056.0h));
   lo = half4(half2(c0f * sLo), half2(c1f * sLo));
   hi = half4(half2(c2f * sHi), half2(c3f * sHi));
+}
+
+template <>
+inline void decode_chunk<kQ6Upper>(device const uchar *g0, device const uchar *, device const uchar *gm, ushort jg,
+                                   ushort j, threadgroup const half2 *, thread half4 &lo, thread half4 &hi) {
+  const uint w0 = *(device const uint *)(g0 + (8 * j) * 16);
+  device const uchar *mp = gm + (8 * j) * 20;
+  const ushort scPair = *(device const ushort *)(mp + 2u * jg);
+  const float d = float(*(device const half *)(mp + 16));
+  const float sLo = d * float(as_type<char>(uchar(scPair & 0xFFu)));
+  const float sHi = d * float(as_type<char>(uchar(scPair >> 8)));
+  // 512 + 4 * code + 1.5 as a half
+  const uint4 q = (((uint4(w0) >> uint4(0, 4, 8, 12)) & 0x000F000Fu) << 3) | 0x60036003u;
+  lo = half4(half2(float2(as_type<half2>(q.x) - half2(544.0h)) * sLo), half2(float2(as_type<half2>(q.y) - half2(544.0h)) * sLo));
+  hi = half4(half2(float2(as_type<half2>(q.z) - half2(544.0h)) * sHi), half2(float2(as_type<half2>(q.w) - half2(544.0h)) * sHi));
 }
 
 template <>
