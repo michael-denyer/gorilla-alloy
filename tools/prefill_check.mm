@@ -76,6 +76,24 @@ Snapshot capture(const Engine &eng, uint32_t nTok, const std::vector<float> &log
   return sn;
 }
 
+// Regression: a reply that ends on a branch must leave the state that the same tokens in a chain leave.
+void checkFlushedBranch(Engine &eng, const std::vector<uint32_t> &tokens) {
+  const auto nextLogits = [&](const std::vector<uint32_t> &step, const int32_t *parents,
+                              const std::vector<uint32_t> &path) {
+    eng.reset();
+    eng.forward(step.data(), uint32_t(step.size()), parents);
+    eng.accept(path);
+    eng.flushPending();
+    eng.forward(&tokens[2], 1);
+    eng.accept(1);
+    return floats(eng.s.logits, Engine::kVocab);
+  };
+  const int32_t branch[] = {-1, 0, 0};
+  if (nextLogits({tokens[0], tokens[2], tokens[1]}, branch, {0, 2}) !=
+      nextLogits({tokens[0], tokens[1]}, nullptr, {0, 1}))
+    throw std::runtime_error("flushPending() left another state after a branch than after a chain");
+}
+
 // The 8 experts of every token at every layer, [token][layer][8].
 using Routes = std::vector<std::array<std::array<uint32_t, 8>, Engine::kLayers>>;
 
@@ -217,6 +235,8 @@ int main(int argc, char **argv) {
     if (eng.s.routeDone.host[i]) throw std::runtime_error("reset() left routeDone non-zero");
   for (uint32_t i = 0; i < 256 * 4; ++i)
     if (eng.s.m2dCounters.host[i]) throw std::runtime_error("reset() left m2dCounters non-zero");
+  checkFlushedBranch(eng, tokens);
+  eng.reset();
   pf.ingest(tokens.data(), std::min<uint32_t>(N, 64), chunkSize);
 
   // Reference 16-row path.

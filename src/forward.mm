@@ -71,6 +71,13 @@ void denseM2dMulti(Encoder &enc, const DenseOutput (&outs)[Count], BufView xBf, 
                  {outs[0].w.m2d.buf, outs[0].y, outs[1].w.m2d.buf, outs[1].y, outs[2].w.m2d.buf, outs[2].y, xBf},
                  size(tgs), size(256), &a, sizeof a);
 }
+
+// Whether the step before committed rows other than its first ones, so that their keys and values must move.
+bool movesRows(const StepTree &t) {
+  for (uint32_t d = 0; d < t.fold; ++d)
+    if (t.folded[d] != d) return true;
+  return false;
+}
 } // namespace
 
 void Engine::reset() {
@@ -78,7 +85,6 @@ void Engine::reset() {
   pending_.clear();
   folded_.clear();
   position_ = fold_ = 0;
-  moved_ = false;
   open_ = false;
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [gpu_->queue() commandBuffer];
@@ -116,7 +122,6 @@ void Engine::setPrefillPosition(const uint32_t *tokens, uint32_t count, bool fli
   position_ = count;
   fold_ = 0;
   if (flipParity) parity_ ^= 1;
-  moved_ = false;
   open_ = false;
 }
 
@@ -137,7 +142,7 @@ void Engine::flushPending() {
     const LayerWeights &w = layers[L];
     const LayerState &st = state[L];
     if (w.attention) {
-      if (moved_)
+      if (movesRows(t))
         enc.dispatchThreads("attn_commit", {st.kCodes, st.kScales, st.vCodes, st.vScales}, size(512), size(256), &t,
                             sizeof t);
       if (maxContext_ > kQsaThreshold) {
@@ -162,7 +167,6 @@ void Engine::flushPending() {
   parity_ ^= 1;
   fold_ = 0;
   folded_.clear();
-  moved_ = false;
 }
 
 void Engine::saveSnapshot(Snapshot &snap) {
@@ -234,7 +238,6 @@ void Engine::restoreSnapshot(const Snapshot &snap) {
   position_ = uint32_t(snap.tokens.size());
   fold_ = 0;
   parity_ = snap.parity;
-  moved_ = false;
   open_ = false;
 }
 
@@ -248,11 +251,7 @@ void Engine::begin(const uint32_t *tokens, uint32_t rows, const int32_t *parents
   t.rows = rows;
   t.position = position_;
   t.fold = fold_;
-  moved_ = false;
-  for (uint32_t d = 0; d < fold_; ++d) {
-    t.folded[d] = folded_[d];
-    moved_ = moved_ || folded_[d] != d;
-  }
+  for (uint32_t d = 0; d < fold_; ++d) t.folded[d] = folded_[d];
   for (uint32_t r = 0; r < rows; ++r) {
     const int32_t p = parents ? parents[r] : int32_t(r) - 1;
     if (r == 0 ? p != -1 : p < 0 || p >= int32_t(r))
@@ -423,7 +422,7 @@ void Engine::gdn(Encoder &enc, uint32_t L, uint32_t rows) {
 void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
   const LayerWeights &w = layers[L];
   const LayerState &st = state[L];
-  if (moved_)
+  if (movesRows(step_))
     enc.dispatchThreads("attn_commit", {st.kCodes, st.kScales, st.vCodes, st.vScales}, size(512), size(256), &step_,
                         sizeof step_);
   const GgmlType qt = w.q.t->type, kt = w.k.t->type, vt = w.v.t->type;
