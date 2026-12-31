@@ -73,7 +73,6 @@ struct ServerState {
 
   std::atomic<bool> ready{false};
   std::atomic<bool> loadFailed{false};
-  std::string loadError;
 
   std::mutex inferMutex;
   std::unique_ptr<Engine> engine;
@@ -306,7 +305,7 @@ int runServer(const ServerOptions &options) {
         eo.maxContext = options.maxContext;
         auto eng = std::make_unique<Engine>(options.modelPath, options.metallibPath, eo);
         auto dw = std::make_unique<Safetensors>(options.draftPath);
-        auto dr = std::make_unique<DraftModel>(eng->gpu(), *dw, eng->model(), eng->embedding.view);
+        auto dr = std::make_unique<DraftModel>(eng->gpu(), *dw, eng->model(), eng->embedding);
         auto se = std::make_unique<Session>(*eng, *dr);
         auto tok = std::make_unique<Tokenizer>(eng->model());
         se->warmup(options.policy);
@@ -324,7 +323,6 @@ int runServer(const ServerOptions &options) {
                      sec, st.modelId.c_str(), st.engine->maxContext(), options.policy.rows, options.policy.lookupRows);
         std::fflush(stderr);
       } catch (const std::exception &e) {
-        st.loadError = e.what();
         st.loadFailed.store(true, std::memory_order_release);
         std::fprintf(stderr, "gorilla-alloy serve: failed to load model: %s\n", e.what());
         std::fflush(stderr);

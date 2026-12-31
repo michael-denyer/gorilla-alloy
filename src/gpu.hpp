@@ -21,6 +21,7 @@ struct BufView {
 
 class Gpu {
 public:
+  static constexpr uint64_t kPage = 16384;
   explicit Gpu(const std::string &metallibPath);
   ~Gpu();
 
@@ -34,6 +35,7 @@ public:
   id pipeline(const std::string &name); // id<MTLComputePipelineState>
   id device() const { return device_; }
   id queue() const { return queue_; }
+  id grids() const { return grids_; } // id<MTLTexture>, laid out as in kernel_args.h
   uint64_t allocatedBytes() const { return allocated_; }
 
   // While profiling, every Encoder dispatch runs in a command buffer of its
@@ -48,11 +50,14 @@ public:
   std::map<std::string, KernelTime> kernelTimes;
 
 private:
+  id own(id buffer); // throws if nil
   id device_ = nullptr;
   id queue_ = nullptr;
   id library_ = nullptr;
+  id grids_ = nullptr;
   std::unordered_map<std::string, id> pipelines_;
-  std::vector<id> owned_;
+  id residency_ = nullptr; // id<MTLResidencySet> of every buffer: without it, the first reply after a few idle seconds
+                           // waits half a second and more while the weights become resident again
   uint64_t allocated_ = 0;
 };
 

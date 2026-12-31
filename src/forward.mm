@@ -261,19 +261,7 @@ void Engine::begin(const uint32_t *tokens, uint32_t rows, const int32_t *parents
     t.path[r][t.depth[r]] = r;
   }
   auto *tok = reinterpret_cast<uint32_t *>(s.tokens.host);
-  auto *before = reinterpret_cast<uint32_t *>(s.before.host);
-  for (uint32_t r = 0; r < rows; ++r) {
-    tok[r] = tokens[r];
-    for (uint32_t back = 1; back <= 2; ++back) {
-      const uint32_t d = t.depth[r];
-      if (back <= d) {
-        before[r * 2 + back - 1] = tokens[t.path[r][d - back]];
-        continue;
-      }
-      const int64_t h = int64_t(history_.size()) - (back - d);
-      before[r * 2 + back - 1] = h >= 0 ? history_[h] : kPleNone;
-    }
-  }
+  std::copy(tokens, tokens + rows, tok);
   step_ = t;
   pending_.assign(tokens, tokens + rows);
   open_ = true;
@@ -327,15 +315,12 @@ void Engine::accept(const std::vector<uint32_t> &path) {
 
 void Engine::embed(Encoder &enc, uint32_t rows) {
   const uint32_t vocab = kVocab;
-  enc.dispatchThreads("hc_init", {embedding.view, s.tokens, s.streams}, size(2048, rows), size(256), &vocab,
+  enc.dispatchThreads("hc_init", {embedding, s.tokens, s.streams}, size(2048, rows), size(256), &vocab,
                       sizeof vocab);
 }
 
 void Engine::layer(Encoder &enc, uint32_t L, uint32_t rows, bool fusePrevMoe, bool skipMoeCombine) {
-  if (L == 1) {
-    pleHash(enc, rows);
-    pleFromIdx(enc, rows);
-  }
+  if (L == 1) ple(enc, rows);
   blocks(enc, L, rows, fusePrevMoe, skipMoeCombine);
 }
 
@@ -459,7 +444,7 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
     if (needQsa) {
       // Single-dispatch fused 8-way K-split N=32 matmul2d (tg 0..31) + previous-step commit (tg 32).
       enc.dispatch(rows <= 8 ? "qsa_proj_k_commit_s8_r8" : "qsa_proj_k_commit_s8_r16",
-                   {w.qsaKProj.view, s.xBf16, s.attnPart, s.m2dCounters, qsaPendIn, qsaPendOut, qsaPrevTape,
+                   {w.qsaKProj, s.xBf16, s.attnPart, s.m2dCounters, qsaPendIn, qsaPendOut, qsaPrevTape,
                     qsaCurTape, st.qsaIndex, w.qsaKNorm, invFreq},
                    size(33), size(128), &step_, sizeof step_);
     }
@@ -477,7 +462,7 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
   } else {
     // 4-way K-split full N=32 matmul2d using s.attnPart as temp scratch, reduced in qsa_prep_commit_s4.
     enc.dispatch(rows <= 8 ? "qsa_proj_qk_m2d_s4_r8" : "qsa_proj_qk_m2d_s4_r16",
-                 {w.qsaQProj.view, w.qsaKProj.view, s.xBf16, s.attnPart}, size(20, 4), size(256), &rows, sizeof rows);
+                 {w.qsaQProj, w.qsaKProj, s.xBf16, s.attnPart}, size(20, 4), size(256), &rows, sizeof rows);
     enc.dispatch(rows <= 8 ? "qsa_prep_commit_s4_r8" : "qsa_prep_commit_s4_r16",
                  {qsaPendIn, qsaPendOut, qsaPrevTape, qsaCurTape, s.attnPart, st.qsaIndex, s.qsaBlockKeys, s.qsaQBf,
                   w.qsaKNorm, w.qsaQNorm, invFreq},
@@ -521,15 +506,29 @@ void Engine::moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine) {
     enc.dispatchThreads("moe_combine_bf16", {s.expOutBf16, s.routeWeights, s.branch}, size(512, rows), size(256));
 }
 
-// Commits the previous step's accepted rows into the conv history, then hashes this step's rows.
-void Engine::pleHash(Encoder &enc, uint32_t rows) {
-  enc.dispatchThreads("ple_commit", {s.pleHist, s.pleCin}, size(8192), size(256), &step_, sizeof step_);
-  enc.dispatchThreads("ple_hash_par", {s.tokens, s.before, s.pleIdx}, size(16, rows), size(16, 1), &ple, sizeof ple);
+void Engine::pleLookUp(uint32_t token, uint32_t back1, uint32_t back2, uint8_t *out) const {
+  const bool cut1 = back1 == kPleNone || back1 == ple_.eos;
+  const bool cut2 = cut1 || back2 == kPleNone || back2 == ple_.eos;
+  const uint64_t h2 = (token * ple_.mult[0]) ^ ((cut1 ? ple_.eos : back1) * ple_.mult[1]);
+  const uint64_t h3 = h2 ^ ((cut2 ? ple_.eos : back2) * ple_.mult[2]);
+  constexpr uint32_t kHead = kPleBlocks / 16 * kPleBlockBytes;
+  for (uint32_t g = 0; g < 16; ++g)
+    std::memcpy(out + g * kHead, ple_.table + ((g < 8 ? h2 : h3) % ple_.vocab[g] + ple_.offset[g]) * kHead, kHead);
 }
 
-void Engine::pleFromIdx(Encoder &enc, uint32_t rows) {
+void Engine::ple(Encoder &enc, uint32_t rows) {
   const LayerWeights &w = layers[1];
-  enc.dispatchThreads("ple_gather", {pleTable.view, s.pleIdx, s.pleRows}, size(64, rows), size(64));
+  for (uint32_t r = 0; r < rows; ++r) {
+    const uint32_t depth = step_.depth[r];
+    const auto back = [&](uint32_t n) {
+      if (n <= depth) return pending_[step_.path[r][depth - n]];
+      return n - depth <= history_.size() ? history_[history_.size() - (n - depth)] : kPleNone;
+    };
+    pleLookUp(pending_[r], back(1), back(2), s.pleEntries.host + r * kPleBlocks * kPleBlockBytes);
+  }
+  // Commits the previous step's accepted rows into the conv history first.
+  enc.dispatchThreads("ple_commit", {s.pleHist, s.pleCin}, size(8192), size(256), &step_, sizeof step_);
+  enc.dispatchThreads("ple_decode", {s.pleEntries, s.pleRows}, size(kPleBlocks, rows), size(kPleBlocks));
   denseMatmul(*this, enc, w.pleKey, s.pleRows, XType::F32, s.pleK, rows, 2048, 8192, true);
   denseMatmul(*this, enc, w.pleValue, s.pleRows, XType::F32, s.pleV, rows, 2048, 2048, true);
   enc.dispatch("ple_gate",

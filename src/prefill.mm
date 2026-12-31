@@ -36,10 +36,6 @@ PlaneViews fromMoe(const MoeNativePlanes &m) {
   return {m.p0, m.p1, m.meta, m.type, m.K, m.N};
 }
 
-bool hasDenseType(uint32_t t) {
-  return t == GGML_Q8_0 || t == GGML_Q5_K || t == GGML_Q6_K || t == GGML_IQ4_XS || t == GGML_BF16;
-}
-
 bool hasPairCombo(uint32_t t0, uint32_t t1) {
   return (t0 == 13 && t1 == 8) || (t0 == 23 && t1 == 8);
 }
@@ -83,21 +79,16 @@ void dispatchI8Dense(Encoder &enc, const PlaneViews &w, const I8ActViews &act, B
 }
 
 void dispatchDense(Encoder &enc, const PlaneViews &w, BufView xBf, BufView yBf, uint32_t rows,
-                   uint32_t xStride, uint32_t yStride, bool hcLow = false, const I8ActViews *act = nullptr,
+                   uint32_t xStride, uint32_t yStride, const I8ActViews *act = nullptr,
                    bool preQuantized = false) {
-  if (!w || !hasDenseType(w.type) || (w.K % 256u) != 0 || (w.N % 64u) != 0)
-    throw std::runtime_error("prefill: unsupported dense weight format " + std::to_string(w.type));
-  if (!hcLow && act && rows > 256u && isStagedI8Type(w.type) && w.K <= 4096u) {
+  if (!w || (w.K % 256u) != 0 || (w.N % 64u) != 0)
+    throw std::runtime_error("prefill: no dense weight of " + std::to_string(w.K) + " by " + std::to_string(w.N));
+  if (act && rows > 256u && isStagedI8Type(w.type) && w.K <= 4096u) {
     if (!preQuantized) dispatchI8Quant(enc, xBf, *act, rows, w.K, xStride);
     dispatchI8Dense(enc, w, *act, yBf, rows, yStride);
     return;
   }
   PrefillDenseArgs a{w.K, w.N, rows, xStride, yStride, 0};
-  if (hcLow) {
-    const std::string k = "prefill_hc_down_low_" + std::to_string(w.type);
-    enc.dispatch(k, {w.p0, w.p1, w.meta, xBf, yBf}, sz(w.N / 64u, ceilDiv(rows, 64u)), sz(128), &a, sizeof a);
-    return;
-  }
   if (useSg2(rows)) {
     const std::string k = "prefill_dense_sg2_" + std::to_string(w.type);
     enc.dispatch(k, {w.p0, w.p1, w.meta, xBf, yBf}, sz(w.N / 32u, ceilDiv(rows, 32u)), sz(32), &a, sizeof a);
@@ -230,12 +221,15 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   i8Scales_ = slice(i8Act_, offI8Scales);
   i8Terms_ = slice(i8Act_, offI8Terms);
 
-  const bool hasQsaAlloc = eng_.maxContext() > kQsaThreshold && eng_.maxQsaBlocks() > 0 && eng_.layers[3].qsaKProj.t;
+  const bool hasQsaAlloc = eng_.maxContext() > kQsaThreshold && eng_.maxQsaBlocks() > 0 && eng_.layers[3].qsaKProj.buffer;
   if (hasQsaAlloc) {
     qsaScoreStride_ = ceilDiv(eng_.maxQsaBlocks(), 64u) * 64u;
     qsaMaskWords_ = ceilDiv(eng_.maxQsaBlocks(), 32u);
     qsaMasks_ = g.alloc(R * uint64_t(qsaMaskWords_) * 4ull, "pf-qsa-masks");
   }
+
+  // Not in the arena: the CPU fills it before layer 0 runs, and layer 1 reads it.
+  pleEntries_ = g.allocScratch(R * kPleBlocks * kPleBlockBytes, "pf-ple-entries");
 
   // Compute max size across 5 mutually-exclusive stage groups: hc, ple, gdn, attn+qsa, moe.
   uint64_t hcOff = 0;
@@ -246,7 +240,6 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   const uint64_t offHcPart = hcOff; hcOff += align256(4ull * 1024 * 256 * 4ull);
 
   uint64_t pleOff = 0;
-  const uint64_t offPleIdx = pleOff; pleOff += align256(R * 16 * 4ull);
   const uint64_t offPleRows = pleOff; pleOff += align256(R * 2048 * 2ull);
   const uint64_t offPleK = pleOff; pleOff += align256(R * 8192 * 2ull);
   const uint64_t offPleV = pleOff; pleOff += align256(R * 2048 * 2ull);
@@ -311,7 +304,6 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   lowBf_ = slice(stageArena_, offLowBf);
   hcPart_ = slice(stageArena_, offHcPart);
 
-  pleIdx_ = slice(stageArena_, offPleIdx);
   pleRows_ = slice(stageArena_, offPleRows);
   pleK_ = slice(stageArena_, offPleK);
   pleV_ = slice(stageArena_, offPleV);
@@ -455,10 +447,10 @@ void Prefill::gdn(Encoder &enc, uint32_t L, uint32_t rows, uint32_t convInHalf) 
   if (rows > 256u && isStagedI8Type(ssmOutW.type) && ssmOutW.K <= 4096u) {
     enc.dispatch("prefill_gdn_norm_gate_i8", {oGdn_, P_, w.ssmNorm, i8Codes_, i8Scales_, i8Terms_},
                  sz(ceilDiv(rows, 32u), 32), sz(256), &rows, sizeof rows);
-    dispatchDense(enc, ssmOutW, hOutBf_, branchBf_, rows, 4096u, 2048u, false, &act, true);
+    dispatchDense(enc, ssmOutW, hOutBf_, branchBf_, rows, 4096u, 2048u, &act, true);
   } else {
     enc.dispatch("prefill_gdn_norm_gate", {oGdn_, P_, w.ssmNorm, hOutBf_}, sz(rows, 32), sz(32));
-    dispatchDense(enc, ssmOutW, hOutBf_, branchBf_, rows, 4096u, 2048u, false, &act);
+    dispatchDense(enc, ssmOutW, hOutBf_, branchBf_, rows, 4096u, 2048u, &act);
   }
 }
 
@@ -470,7 +462,7 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
   dispatchTriple(enc, fromDense(w.q), Q_, 8192u, fromDense(w.k), K_, 512u, fromDense(w.v), V_, 512u,
                  xBf_, rows, 2048u, &act, xPreQ);
 
-  const bool hasQsa = st.qsaIndex.buffer && w.qsaKProj.t && qsaK_.buffer;
+  const bool hasQsa = st.qsaIndex.buffer && w.qsaKProj.buffer && qsaK_.buffer;
   const uint32_t endPos = pos0 + rows; // exclusive
   const bool needSparse = hasQsa && (endPos > kQsaThreshold);
   const uint32_t sparse0 = needSparse ? (pos0 >= kQsaThreshold ? 0u : (kQsaThreshold - pos0)) : rows;
@@ -487,11 +479,11 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
                             qsaMaskWords_};
     if (rows <= 256u) {
       enc.dispatch("prefill_qsa_proj_qk_ksplit",
-                   {w.qsaQProj.view, w.qsaKProj.view, xBf_, qsaQ_, qsaK_},
+                   {w.qsaQProj, w.qsaKProj, xBf_, qsaQ_, qsaK_},
                    sz(needSparse ? 20u : 4u, ceilDiv(rows, 16u)), sz(256), &qa, sizeof qa);
     } else {
       enc.dispatch("prefill_qsa_proj_qk",
-                   {w.qsaQProj.view, w.qsaKProj.view, xBf_, qsaQ_, qsaK_},
+                   {w.qsaQProj, w.qsaKProj, xBf_, qsaQ_, qsaK_},
                    sz(needSparse ? 10u : 2u, ceilDiv(rows, 32u)), sz(128), &qa, sizeof qa);
     }
     if (nNewBlks > 0u) {
@@ -541,7 +533,7 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
                   qsaUnionLists_, qsaUnionCounts_, gOutBf_},
                  sz(nGrps, 2), sz(256), &aa, sizeof aa);
   }
-  dispatchDense(enc, fromDense(w.o), gOutBf_, branchBf_, rows, 4096u, 2048u, false, &act);
+  dispatchDense(enc, fromDense(w.o), gOutBf_, branchBf_, rows, 4096u, 2048u, &act);
 }
 
 void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine) {
@@ -631,14 +623,14 @@ void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine) {
 
 void Prefill::ple(Encoder &enc, uint32_t pos0, uint32_t rows) {
   const LayerWeights &w = eng_.layers[1];
-  PrefillPleArgs pa{};
-  for (int i = 0; i < 3; ++i) pa.mult[i] = eng_.ple.mult[i];
-  for (int i = 0; i < 16; ++i) pa.offset[i] = eng_.ple.offset[i], pa.vocab[i] = eng_.ple.vocab[i];
-  pa.eos = eng_.ple.eos;
-  pa.pos0 = pos0;
-  pa.rows = rows;
-  enc.dispatchThreads("prefill_ple_hash", {allTokens_, pleIdx_}, sz(16, rows), sz(16, 1), &pa, sizeof pa);
-  enc.dispatchThreads("prefill_ple_gather", {eng_.pleTable.view, pleIdx_, pleRows_}, sz(64, rows), sz(64, 1));
+  const auto *tokens = reinterpret_cast<const uint32_t *>(allTokens_.host) + pos0;
+  const auto back = [&](uint32_t r, uint32_t n) { return pos0 + r >= n ? tokens[int64_t(r) - n] : Engine::kPleNone; };
+  constexpr uint32_t kBatch = 64;
+  dispatch_apply(ceilDiv(rows, kBatch), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b) {
+    for (uint32_t r = uint32_t(b) * kBatch; r < std::min(rows, uint32_t(b + 1) * kBatch); ++r)
+      eng_.pleLookUp(tokens[r], back(r, 1), back(r, 2), pleEntries_.host + uint64_t(r) * kPleBlocks * kPleBlockBytes);
+  });
+  enc.dispatchThreads("prefill_ple_decode", {pleEntries_, pleRows_}, sz(kPleBlocks, rows), sz(kPleBlocks, 1));
   const I8ActViews act{i8Codes_, i8Scales_, i8Terms_};
   dispatchPair(enc, fromDense(w.pleKey), pleK_, 8192u, fromDense(w.pleValue), pleV_, 2048u, pleRows_, rows, 2048u, &act);
   enc.dispatch("prefill_ple_gate",
@@ -653,7 +645,7 @@ void Prefill::ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t c
                           bool isFinal, bool wantCaptures, bool allRowsHead) {
   const uint32_t vocab = Engine::kVocab;
   const BufView tokChunk{allTokens_.buffer, allTokens_.offset + uint64_t(pos0) * 4ull, nullptr};
-  enc.dispatchThreads("prefill_hc_init", {eng_.embedding.view, tokChunk, streams_}, sz(2048, rows), sz(256, 1),
+  enc.dispatchThreads("prefill_hc_init", {eng_.embedding, tokChunk, streams_}, sz(2048, rows), sz(256, 1),
                       &vocab, sizeof vocab);
   bool prevCombFused = false;
   for (uint32_t L = 0; L < Engine::kLayers; ++L) {
@@ -736,7 +728,7 @@ void Prefill::extract(const uint32_t *tokens, uint32_t count, uint32_t chunkSize
         const uint32_t b = std::min(kHeadBatch, rows - r0);
         const BufView xSub{xBf_.buffer, xBf_.offset + uint64_t(r0) * 2048ull * 2ull, nullptr};
         Encoder enc(eng_);
-        dispatchDense(enc, outW, xSub, kdHeadBuf_, b, 2048u, Engine::kVocab, false);
+        dispatchDense(enc, outW, xSub, kdHeadBuf_, b, 2048u, Engine::kVocab);
         enc.finish();
         onLogits(pos0 + r0, b, reinterpret_cast<const uint16_t *>(kdHeadBuf_.host));
       }

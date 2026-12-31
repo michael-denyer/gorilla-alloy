@@ -80,10 +80,8 @@ struct Step {
 
 // Runs one step of layer L, one block per command buffer, from inputs that
 // depend only on each row's token and position. `seq` holds the committed
-// tokens; for layer 1 the PLE rows come from a small table of the rows the
-// reference's hash picks, so the full table never becomes resident.
-std::vector<Snap> runStep(Engine &e, ref::Model &r, uint32_t L, const Step &st, const std::vector<uint32_t> &seq,
-                          BufView mini) {
+// tokens; for layer 1 the PLE entries must be the ones the reference's hash picks.
+std::vector<Snap> runStep(Engine &e, ref::Model &r, uint32_t L, const Step &st, const std::vector<uint32_t> &seq) {
   const GgufModel &m = e.model();
   const uint32_t rows = uint32_t(st.tokens.size()), pos = e.position();
   e.begin(st.tokens.data(), rows, st.parents.data());
@@ -94,30 +92,6 @@ std::vector<Snap> runStep(Engine &e, ref::Model &r, uint32_t L, const Step &st, 
   std::memcpy(f(e.s.streams), in.data(), in.size() * 4);
   std::memcpy(f(e.s.branch), br.data(), br.size() * 4);
   std::memcpy(f(e.s.w1), w.data(), w.size() * 4);
-  if (L == 1) {
-    Encoder hash(e);
-    e.pleHash(hash, rows);
-    hash.finish();
-    const Tensor &table = m.tensor("per_layer_token_embd.weight");
-    auto *idx = reinterpret_cast<uint32_t *>(e.s.pleIdx.host);
-    for (uint32_t i = 0; i < rows; ++i) {
-      const auto at = [&](uint32_t k) -> uint32_t { // the token k back from row i
-        const int64_t q = int64_t(pos + tree.depth[i]) - k;
-        if (q < 0) return ref::Model::kNone;
-        return q < int64_t(seq.size()) ? seq[q] : st.tokens[tree.path[i][q - pos]];
-      };
-      const auto want = r.pleIndex(st.tokens[i], at(1), at(2));
-      for (uint32_t h = 0; h < 16; ++h) {
-        if (idx[i * 16 + h] != want[h]) {
-          std::printf("  row %u ple index %u: gpu %u ref %u  MISMATCH\n", i, h, idx[i * 16 + h], want[h]);
-          failed = true;
-        }
-        std::memcpy(mini.host + (i * 16 + h) * 72, table.data + uint64_t(want[h]) * 72, 72);
-        idx[i * 16 + h] = i * 16 + h;
-      }
-    }
-    e.pleTable.view = mini;
-  }
   const auto take = [&] {
     const auto v = [&](BufView b, uint32_t n) { return std::vector<float>(f(b), f(b) + n); };
     const auto vBf = [&](BufView b, uint32_t n) {
@@ -142,8 +116,25 @@ std::vector<Snap> runStep(Engine &e, ref::Model &r, uint32_t L, const Step &st, 
   const LayerWeights &lw = e.layers[L];
   std::vector<Snap> snaps{take()};
   snaps.push_back(run([&](Encoder &enc) {
-    if (L == 1) e.pleFromIdx(enc, rows);
+    if (L == 1) e.ple(enc, rows);
   }));
+  if (L == 1) {
+    const uint8_t *table = m.tensor("per_layer_token_embd.weight").data, *got = e.s.pleEntries.host;
+    for (uint32_t i = 0; i < rows; ++i) {
+      const auto at = [&](uint32_t k) -> uint32_t { // the token k back from row i
+        const int64_t q = int64_t(pos + tree.depth[i]) - k;
+        if (q < 0) return ref::Model::kNone;
+        return q < int64_t(seq.size()) ? seq[q] : st.tokens[tree.path[i][q - pos]];
+      };
+      for (const uint32_t want : r.pleIndex(st.tokens[i], at(1), at(2))) {
+        if (std::memcmp(got, table + uint64_t(want) * 72, 72)) {
+          std::printf("  row %u: not the reference's PLE entry %u  MISMATCH\n", i, want);
+          failed = true;
+        }
+        got += 72;
+      }
+    }
+  }
   snaps.push_back(run([&](Encoder &enc) { e.mix(enc, lw.mixerHyper, rows, L >= 2, e.s.w1, e.s.w0); }));
   snaps.push_back(run([&](Encoder &enc) {
     if (lw.attention)
@@ -159,7 +150,6 @@ std::vector<Snap> runStep(Engine &e, ref::Model &r, uint32_t L, const Step &st, 
 
 EngineOptions layerOptions(uint32_t L) {
   EngineOptions opt;
-  opt.copyWeights = true;
   opt.allLayers = false;
   opt.layers = {L};
   opt.globals = false;
@@ -201,7 +191,6 @@ int checkLayer(const std::string &gguf, const std::string &lib, uint32_t L) {
   ref::Model r(m);
   e.reset();
   std::vector<uint32_t> seq; // committed tokens
-  BufView mini = e.gpu().alloc(Engine::kMaxRows * 16 * 72, "ple-mini");
   const std::string b = "blk." + std::to_string(L) + ".";
   struct RefState {
     std::vector<ref::Model::GdnState> gdn;
@@ -211,7 +200,7 @@ int checkLayer(const std::string &gguf, const std::string &lib, uint32_t L) {
   for (const Step &st : testSteps(tok)) {
     const uint32_t rows = uint32_t(st.tokens.size()), pos = e.position();
     std::printf("layer %u: step at position %u, %u rows, keep %zu\n", L, pos, rows, st.keep.size());
-    const std::vector<Snap> g = runStep(e, r, L, st, seq, mini);
+    const std::vector<Snap> g = runStep(e, r, L, st, seq);
     const StepTree &tree = e.step();
     // Reference, row by row, each from its parent's state.
     const RefState committed{r.gdnState, r.kv, r.pleHist};
@@ -277,7 +266,6 @@ int checkTreeBits(const std::string &gguf, const std::string &lib, uint32_t L) {
   Engine e(gguf, lib, layerOptions(L));
   Tokenizer tok(e.model());
   ref::Model r(e.model());
-  BufView mini = e.gpu().alloc(Engine::kMaxRows * 16 * 72, "ple-mini");
   const std::vector<Step> steps = testSteps(tok);
   const size_t treeAt = steps.size() - 2; // the tree step; the steps before it are committed first
   const Step &tree = steps[treeAt];
@@ -286,13 +274,13 @@ int checkTreeBits(const std::string &gguf, const std::string &lib, uint32_t L) {
     e.reset();
     seq0.clear();
     for (size_t s = 0; s < treeAt; ++s) {
-      runStep(e, r, L, steps[s], seq0, mini);
+      runStep(e, r, L, steps[s], seq0);
       e.accept(steps[s].keep);
       for (uint32_t k : steps[s].keep) seq0.push_back(steps[s].tokens[k]);
     }
   };
   commitBefore();
-  const std::vector<Snap> t = runStep(e, r, L, tree, seq0, mini);
+  const std::vector<Snap> t = runStep(e, r, L, tree, seq0);
   const StepTree shape = e.step();
   e.accept(std::vector<uint32_t>{});
   // What each block writes: 1 streams, 2 branch, 4 x.
@@ -306,7 +294,7 @@ int checkTreeBits(const std::string &gguf, const std::string &lib, uint32_t L) {
       chain.parents.push_back(int32_t(d) - 1);
     }
     commitBefore();
-    const std::vector<Snap> c = runStep(e, r, L, chain, seq0, mini);
+    const std::vector<Snap> c = runStep(e, r, L, chain, seq0);
     e.accept(std::vector<uint32_t>{});
     for (uint32_t k = 1; k < 6; ++k) {
       const uint32_t out = writes[k - 1];
@@ -330,7 +318,6 @@ int checkTreeBits(const std::string &gguf, const std::string &lib, uint32_t L) {
 
 int checkHead(const std::string &gguf, const std::string &lib) {
   EngineOptions opt;
-  opt.copyWeights = true;
   opt.allLayers = false;
   Engine e(gguf, lib, opt);
   const GgufModel &m = e.model();

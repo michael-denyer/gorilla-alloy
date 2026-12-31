@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <sys/mman.h>
 #include <Foundation/Foundation.h>
 
 namespace q4e {
@@ -110,14 +111,19 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
       gpu_(std::make_unique<Gpu>(metallib)), options_(options) {
   requireModelShapes(*model_);
   checkDecodeKernels(*gpu_);
-  if (!options_.copyWeights)
-    for (auto &f : model_->files) files_.push_back(gpu_->wrap(f.base, f.size));
-
   if (options_.globals) {
-    if (!options_.copyWeights) {
-      embedding = weight("token_embd.weight");
-      pleTable = weight("per_layer_token_embd.weight");
-    }
+    embedding = view(model_->tensor("token_embd.weight"));
+    readAhead_ = std::jthread([&table = model_->tensor("per_layer_token_embd.weight")](std::stop_token stop) {
+      constexpr uint64_t kChunk = 64ull << 20;
+      const uint64_t pad = reinterpret_cast<uintptr_t>(table.data) % Gpu::kPage, end = pad + table.bytes;
+      for (uint64_t at = 0; at < end && !stop.stop_requested(); at += kChunk) {
+        const uint8_t *chunk = table.data - pad + at;
+        const uint64_t bytes = std::min(kChunk, end - at);
+        madvise(const_cast<uint8_t *>(chunk), bytes, MADV_WILLNEED);
+        // Maps the pages too, which saves the first lookups a fault each.
+        for (uint64_t i = 0; i < bytes; i += Gpu::kPage) (void)*static_cast<const volatile uint8_t *>(chunk + i);
+      }
+    });
     output = weight("output.weight");
     finalHyper = hyper("output_hc", false);
   }
@@ -192,9 +198,9 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
     addMoeM2d(w.downShared, w.downSharedM2d, true);
   }
 
-  // Persistent repack cache applies to full-model non-copy runs.
+  // Only an engine with the whole model uses the repack cache.
   const std::string cacheDir =
-      (options_.allLayers && options_.globals && !options_.copyWeights)
+      (options_.allLayers && options_.globals)
           ? RepackCache::resolveCacheDir(options_.useCache, options_.cacheDir)
           : std::string{};
   std::array<uint8_t, 32> fingerprint{};
@@ -247,7 +253,6 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
           mt.out->N = mt.N;
         }
         repackCacheHit_ = true;
-        repackCacheBytes_ = repackCache_->fileSize();
       } else if (!allValid) {
         repackCache_->close();
       }
@@ -293,7 +298,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
         items.push_back({dt.key, dt.w->m2d.buf.host, dt.bytes, dt.p1Off, dt.metaOff, dt.type, 0});
       for (const auto &mt : moeM2dTargets)
         items.push_back({mt.key, mt.out->p0.host, mt.bytes, mt.p1Off, mt.metaOff, mt.type, 0});
-      RepackCache::saveAtomic(repackCachePath_, fingerprint, items, &repackCacheBytes_);
+      RepackCache::saveAtomic(repackCachePath_, fingerprint, items);
     }
   }
 
@@ -301,9 +306,10 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   const auto offs = model_->metaUs("qwen4exp.ple.head_offsets");
   const auto vocab = model_->metaUs("qwen4exp.ple.head_vocab_sizes");
   if (mult.size() != 3 || offs.size() != 16 || vocab.size() != 16) throw std::runtime_error("unexpected PLE hash metadata");
-  for (int i = 0; i < 3; ++i) ple.mult[i] = mult[i];
-  for (int i = 0; i < 16; ++i) ple.offset[i] = uint32_t(offs[i]), ple.vocab[i] = uint32_t(vocab[i]);
-  ple.eos = model_->hasMeta("qwen4exp.ple.eos_token_id") ? uint32_t(model_->metaU("qwen4exp.ple.eos_token_id")) : 248044;
+  ple_.table = model_->tensor("per_layer_token_embd.weight").data;
+  for (int i = 0; i < 3; ++i) ple_.mult[i] = mult[i];
+  for (int i = 0; i < 16; ++i) ple_.offset[i] = uint32_t(offs[i]), ple_.vocab[i] = uint32_t(vocab[i]);
+  ple_.eos = model_->hasMeta("qwen4exp.ple.eos_token_id") ? uint32_t(model_->metaU("qwen4exp.ple.eos_token_id")) : 248044;
 
   const uint32_t ggufCtx = model_->hasMeta("qwen4exp.context_length")
                                ? uint32_t(model_->metaU("qwen4exp.context_length"))
@@ -336,7 +342,6 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   const uint32_t R = kMaxRows;
   auto f = [&](uint64_t n, const char *label) { return gpu_->alloc(n * 4, label); };
   s.tokens = f(R, "tokens");
-  s.before = f(2 * R, "before");
   s.streams = f(R * 8192, "streams");
   static_assert(kMaxRows >= 16); // dense_m2d_hc_down_low loads kM = 8 (ROW8) or 16 (ROW16) rows directly
   s.n = gpu_->alloc(uint64_t(R) * 8192 * 2, "n");
@@ -357,7 +362,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.routeDone = f(1, "route-done");
   s.expActBf16 = gpu_->alloc(uint64_t(R) * 9 * 512 * 2, "exp-act-bf16");
   s.expOutBf16 = gpu_->alloc(uint64_t(R) * 9 * kHidden * 2, "exp-out-bf16");
-  s.pleIdx = f(R * 16, "ple-idx");
+  s.pleEntries = gpu_->alloc(R * kPleBlocks * kPleBlockBytes, "ple-entries");
   s.pleRows = f(R * 2048, "ple-rows");
   s.pleK = f(R * 8192, "ple-k");
   s.pleV = f(R * kHidden, "ple-v");
@@ -423,8 +428,8 @@ void Engine::bindLayer(uint32_t L) {
     w.o = weight(b + "attn_output.weight");
     w.qNorm = f32(b + "attn_q_norm.weight");
     w.kNorm = f32(b + "attn_k_norm.weight");
-    w.qsaQProj = weight(b + "indexer.q_proj.weight");
-    w.qsaKProj = weight(b + "indexer.k_proj.weight");
+    w.qsaQProj = view(model_->tensor(b + "indexer.q_proj.weight"));
+    w.qsaKProj = view(model_->tensor(b + "indexer.k_proj.weight"));
     w.qsaQNorm = f32(b + "indexer.q_norm.weight");
     w.qsaKNorm = f32(b + "indexer.k_norm.weight");
   } else {
@@ -455,20 +460,20 @@ void Engine::bindLayer(uint32_t L) {
 }
 
 BufView Engine::view(const Tensor &t) {
-  if (options_.copyWeights) {
+  if (t.bytes < (1u << 20)) {
     BufView out = gpu_->alloc(t.bytes, t.name.c_str());
     std::memcpy(out.host, t.data, t.bytes);
     return out;
   }
-  const BufView &file = files_[t.file];
-  return {file.buffer, t.offset, file.host + t.offset};
+  const uint64_t pad = reinterpret_cast<uintptr_t>(t.data) % Gpu::kPage;
+  const BufView pages = gpu_->wrap(const_cast<uint8_t *>(t.data) - pad, t.bytes + pad);
+  return {pages.buffer, pad, pages.host + pad};
 }
 
 Weight Engine::weight(const std::string &name) {
   const Tensor &t = model_->tensor(name);
   Weight w;
   w.t = &t;
-  w.view = view(t);
   w.K = uint32_t(t.dims[0]);
   w.N = uint32_t(t.dims.size() > 1 ? t.dims[1] : 1);
   w.rowBytes = t.rowBytes();

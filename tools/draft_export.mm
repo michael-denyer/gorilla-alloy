@@ -166,7 +166,7 @@ int exportData(const std::string &ggufPath, const std::string &metallibPath, con
   }
 
   Safetensors draftSt(draftPath);
-  DraftModel draft(eng.gpu(), draftSt, eng.model(), eng.embedding.view);
+  DraftModel draft(eng.gpu(), draftSt, eng.model(), eng.embedding);
   Prefill prefill(eng);
   TreePolicy policy{};
 

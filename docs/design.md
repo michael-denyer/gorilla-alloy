@@ -9,7 +9,7 @@ Decode Qwen4-35B-A3B from `oracomputing/Qwen4-35B-A3B-Ora-GGUF:3.5bpw` at 300 to
 - 40 layers. Layers 3, 7, ..., 39 are gated full attention (16 query heads, 2 KV heads, head dim 256, partial M-RoPE). The other 30 are gated delta net (GDN) layers with a 4-tap causal convolution.
 - The residual is 4 hyper-connection streams of 2048 values (8192 floats). Every mixer and FFN reads a gated mix of the streams and injects its output back into each stream. Each of these mixes normalises the streams first (`hc_attn_norm`, `hc_ffn_norm`), and so does the last mix, which feeds the LM head (`output_hc_norm`).
 - Every FFN is a 256-expert MoE (8 routed, intermediate 512) plus a shared expert.
-- Layer 1 adds a hashed 2/3-gram embedding (PLE): 16 heads gather rows of a 160M-row IQ4_NL table (11.5 GB).
+- Layer 1 adds a hashed 2/3-gram embedding (PLE): 16 heads gather rows of a 160M-row IQ4_NL table (11.5 GB). The CPU copies the rows a step needs (`Engine::pleLookUp`), because Metal keeps every buffer a step uses in memory as a whole.
 - Full-attention layers carry a QSA sparse-attention indexer. It only selects blocks once the context passes 512 blocks of 4 tokens.
 - `blk.40` is an MTP (next-n) head. The DFlash2 draft (`incoai/Qwen4-35B-A3B-DFlash2`, BF16, 790 MB) is the speculative drafter splash uses.
 - Weight types: IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S for experts; IQ4_XS, Q4_K, Q5_K, Q6_K and Q8_0 for dense matrices; BF16 and F32 for small tensors.

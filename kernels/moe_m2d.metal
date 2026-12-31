@@ -8,11 +8,13 @@
 //     indirect dispatch per layer as all active routed experts (40 dispatches total, -80 dispatches vs main!).
 //   - Routed IQ uses 1-lane-per-8-element entry decoding + uint4 bfloat X loads; shared uses chunk-order + uint2 X loads;
 //     both hoist super-block metadata out of the 8-group inner loop and skip rows 8..15 loads when nRows <= 8.
+//   - Routed IQ grids come from a texture (iq_entry.h), which serves their random reads faster than constant tables.
 //   - Uniform matmul2d(16, 32, 16) across 1..16 slots guarantees exact batch invariance (layer_check bits:* & spec==greedy).
 //   - bfloat expOutBf16 halves down-output write + combine read bandwidth (bit-identical to float bf16r expOut).
 #pragma clang fp reassociate(off)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
+#include "common.h"
 #include "iq_entry.h"
 #include "../src/kernel_args.h"
 #include "../src/quant_tables.h"
@@ -33,16 +35,6 @@ constant constexpr uint kM2dSharedExpert = 256u;
 constant constexpr uint kM2dReady = 1u;
 constant constexpr uint kM2dGivenUp = 2u;
 constant constexpr uint kM2dPolls = 4096u;
-constant constexpr float kM2dLog2e = 1.44269504089f;
-
-inline float m2d_bf16r(float x) { return float(bfloat(x)); }
-inline float m2d_silu(float x) { return x / (1.f + fast::exp2(-kM2dLog2e * x)); }
-
-// Apple10 matmul2d(16, 32, 16) lane coordinate (x in {0,4,8,12}, y in {0..7}).
-inline ushort2 m2d_lane_quad(ushort lane) {
-  return ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
-                 ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
-}
 
 inline uint m2d_spread1(uint b) { return (b & 0x55u) | ((b & 0xAAu) << 15); }
 inline uint m2d_spread2(uint u) { return (u & 0x3333u) | ((u & 0xCCCCu) << 14); }
@@ -124,7 +116,7 @@ template <> struct SharedFmtTraits<GGML_IQ4_XS> {
 
 // Core routed matmul2d(16, 32, 16) walk (entry-order uint4 bfloat X loads, hoisted meta).
 template <uint TYPE, bool GT8, class XPtr>
-inline void moe_m2d_walk(device const uchar *p0, device const uchar *p1, device const uchar *meta,
+inline void moe_m2d_walk(IqGridTexture grids, device const uchar *p0, device const uchar *p1, device const uchar *meta,
                          XPtr x0, XPtr x1,
                          uint expert, uint col0, uint N, uint K, ushort lane,
                          thread float (&out)[16]) {
@@ -139,7 +131,7 @@ inline void moe_m2d_walk(device const uchar *p0, device const uchar *p1, device 
 #pragma unroll
   for (ushort e = 0; e < 16; ++e) acc[e] = 0.0f;
 
-  const ushort2 coord = m2d_lane_quad(lane);
+  const ushort2 coord = lane_quad(lane);
   const ushort l = coord.x >> 2;
   const uint G = K >> 5, U = K >> 8;
   const uint tilesPerExp = N >> 6;
@@ -163,7 +155,7 @@ inline void moe_m2d_walk(device const uchar *p0, device const uchar *p1, device 
 #pragma unroll
       for (ushort j = 0; j < 4; ++j) {
         half4 lo, hi;
-        F::decodeEntry(g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
+        F::decodeEntry(grids, g0 + 8u * j * F::P0, g1 + 8u * j * F::P1, sm[j], jg, l, lo, hi);
 #pragma unroll
         for (ushort i = 0; i < 4; ++i) {
           first[4u * j + i] = lo[i];
@@ -213,7 +205,7 @@ inline void moe_m2d_walk_shared(device const uchar *p0, device const uchar *p1, 
 #pragma unroll
   for (ushort e = 0; e < 16; ++e) acc[e] = 0.0f;
 
-  const ushort2 coord = m2d_lane_quad(lane);
+  const ushort2 coord = lane_quad(lane);
   const ushort c = coord.x >> 2;
   const uint G = K >> 5, U = K >> 8;
   const ulong tileIdx = ulong(col0 >> 6);
@@ -273,7 +265,7 @@ inline void moe_m2d_walk_shared(device const uchar *p0, device const uchar *p1, 
 
 // One gate+up+SwiGLU column tile (32 cols) of tile `t` (t==0 shared expert 256, t>0 routed expert).
 template <uint TYPE_G, uint TYPE_U, uint SH_G, uint SH_U>
-inline void moe_m2d_gu_tile(device const uchar *gp0, device const uchar *gp1, device const uchar *gmeta,
+inline void moe_m2d_gu_tile(IqGridTexture grids, device const uchar *gp0, device const uchar *gp1, device const uchar *gmeta,
                             device const uchar *up0, device const uchar *up1, device const uchar *umeta,
                             device const uchar *sgp0, device const uchar *sgp1, device const uchar *sgmeta,
                             device const uchar *sup0, device const uchar *sup1, device const uchar *sumeta,
@@ -285,7 +277,7 @@ inline void moe_m2d_gu_tile(device const uchar *gp0, device const uchar *gp1, de
   const uint nRows = groups[tBase + 1u];
   const uint firstSlot = groups[tBase + 2u];
   const uint col0 = gx * 32u;
-  const ushort2 coord = m2d_lane_quad(ushort(lane));
+  const ushort2 coord = lane_quad(ushort(lane));
 
   float sums[16];
   if (expert == kM2dSharedExpert) {
@@ -305,14 +297,14 @@ inline void moe_m2d_gu_tile(device const uchar *gp0, device const uchar *gp1, de
     const uint row0 = groups[kM2dSlotsOff + firstSlot + r0] / 9u;
     device const uint4 *x0 = (device const uint4 *)(xBf16 + ulong(row0) * 2048u + 2u * coord.x);
     if (nRows <= 8u) {
-      if (simd == 0u) moe_m2d_walk<TYPE_G, false>(gp0, gp1, gmeta, x0, x0, expert, col0, 512u, 2048u, ushort(lane), sums);
-      else            moe_m2d_walk<TYPE_U, false>(up0, up1, umeta, x0, x0, expert, col0, 512u, 2048u, ushort(lane), sums);
+      if (simd == 0u) moe_m2d_walk<TYPE_G, false>(grids, gp0, gp1, gmeta, x0, x0, expert, col0, 512u, 2048u, ushort(lane), sums);
+      else            moe_m2d_walk<TYPE_U, false>(grids, up0, up1, umeta, x0, x0, expert, col0, 512u, 2048u, ushort(lane), sums);
     } else {
       const uint r1 = min(uint(coord.y) + 8u, nRows - 1u);
       const uint row1 = groups[kM2dSlotsOff + firstSlot + r1] / 9u;
       device const uint4 *x1 = (device const uint4 *)(xBf16 + ulong(row1) * 2048u + 2u * coord.x);
-      if (simd == 0u) moe_m2d_walk<TYPE_G, true>(gp0, gp1, gmeta, x0, x1, expert, col0, 512u, 2048u, ushort(lane), sums);
-      else            moe_m2d_walk<TYPE_U, true>(up0, up1, umeta, x0, x1, expert, col0, 512u, 2048u, ushort(lane), sums);
+      if (simd == 0u) moe_m2d_walk<TYPE_G, true>(grids, gp0, gp1, gmeta, x0, x1, expert, col0, 512u, 2048u, ushort(lane), sums);
+      else            moe_m2d_walk<TYPE_U, true>(grids, up0, up1, umeta, x0, x1, expert, col0, 512u, 2048u, ushort(lane), sums);
     }
   }
 
@@ -338,30 +330,30 @@ inline void moe_m2d_gu_tile(device const uchar *gp0, device const uchar *gp1, de
       const bfloat4 gb = *(threadgroup bfloat4 *)(&tgGate[coord.y][coord.x + 16u]);
       device coherent(device) bfloat *p = actBf16 + ulong(firstSlot + coord.y) * 512u + col0 + coord.x;
       *(device coherent(device) bfloat4 *)(p) =
-          bfloat4(bfloat(float(bfloat(sums[0])) * m2d_silu(float(ga.x))),
-                  bfloat(float(bfloat(sums[1])) * m2d_silu(float(ga.y))),
-                  bfloat(float(bfloat(sums[2])) * m2d_silu(float(ga.z))),
-                  bfloat(float(bfloat(sums[3])) * m2d_silu(float(ga.w))));
+          bfloat4(bfloat(float(bfloat(sums[0])) * silu(float(ga.x))),
+                  bfloat(float(bfloat(sums[1])) * silu(float(ga.y))),
+                  bfloat(float(bfloat(sums[2])) * silu(float(ga.z))),
+                  bfloat(float(bfloat(sums[3])) * silu(float(ga.w))));
       *(device coherent(device) bfloat4 *)(p + 16) =
-          bfloat4(bfloat(float(bfloat(sums[8])) * m2d_silu(float(gb.x))),
-                  bfloat(float(bfloat(sums[9])) * m2d_silu(float(gb.y))),
-                  bfloat(float(bfloat(sums[10])) * m2d_silu(float(gb.z))),
-                  bfloat(float(bfloat(sums[11])) * m2d_silu(float(gb.w))));
+          bfloat4(bfloat(float(bfloat(sums[8])) * silu(float(gb.x))),
+                  bfloat(float(bfloat(sums[9])) * silu(float(gb.y))),
+                  bfloat(float(bfloat(sums[10])) * silu(float(gb.z))),
+                  bfloat(float(bfloat(sums[11])) * silu(float(gb.w))));
     }
     if (uint(coord.y) + 8u < nRows) {
       const bfloat4 ga = *(threadgroup bfloat4 *)(&tgGate[coord.y + 8u][coord.x]);
       const bfloat4 gb = *(threadgroup bfloat4 *)(&tgGate[coord.y + 8u][coord.x + 16u]);
       device coherent(device) bfloat *p = actBf16 + ulong(firstSlot + coord.y + 8u) * 512u + col0 + coord.x;
       *(device coherent(device) bfloat4 *)(p) =
-          bfloat4(bfloat(float(bfloat(sums[4])) * m2d_silu(float(ga.x))),
-                  bfloat(float(bfloat(sums[5])) * m2d_silu(float(ga.y))),
-                  bfloat(float(bfloat(sums[6])) * m2d_silu(float(ga.z))),
-                  bfloat(float(bfloat(sums[7])) * m2d_silu(float(ga.w))));
+          bfloat4(bfloat(float(bfloat(sums[4])) * silu(float(ga.x))),
+                  bfloat(float(bfloat(sums[5])) * silu(float(ga.y))),
+                  bfloat(float(bfloat(sums[6])) * silu(float(ga.z))),
+                  bfloat(float(bfloat(sums[7])) * silu(float(ga.w))));
       *(device coherent(device) bfloat4 *)(p + 16) =
-          bfloat4(bfloat(float(bfloat(sums[12])) * m2d_silu(float(gb.x))),
-                  bfloat(float(bfloat(sums[13])) * m2d_silu(float(gb.y))),
-                  bfloat(float(bfloat(sums[14])) * m2d_silu(float(gb.z))),
-                  bfloat(float(bfloat(sums[15])) * m2d_silu(float(gb.w))));
+          bfloat4(bfloat(float(bfloat(sums[12])) * silu(float(gb.x))),
+                  bfloat(float(bfloat(sums[13])) * silu(float(gb.y))),
+                  bfloat(float(bfloat(sums[14])) * silu(float(gb.z))),
+                  bfloat(float(bfloat(sums[15])) * silu(float(gb.w))));
     }
   }
 }
@@ -369,7 +361,7 @@ inline void moe_m2d_gu_tile(device const uchar *gp0, device const uchar *gp1, de
 // One 64-column down tile (2 simdgroups x 32 cols = 1 plane tile) of tile `t`.
 // Writes bfloat4 directly to expOutBf16[slot][col0..col0+31].
 template <uint TYPE_D, uint SH_D>
-inline void moe_m2d_down_tile(device const uchar *dp0, device const uchar *dp1, device const uchar *dmeta,
+inline void moe_m2d_down_tile(IqGridTexture grids, device const uchar *dp0, device const uchar *dp1, device const uchar *dmeta,
                               device const uchar *sdp0, device const uchar *sdp1, device const uchar *sdmeta,
                               device coherent(device) const bfloat *actBf16, device bfloat *expOutBf16,
                               device const uint *groups, uint t, uint dx, uint simd, uint lane) {
@@ -378,7 +370,7 @@ inline void moe_m2d_down_tile(device const uchar *dp0, device const uchar *dp1, 
   const uint nRows = groups[tBase + 1u];
   const uint firstSlot = groups[tBase + 2u];
   const uint col0 = dx * 64u + simd * 32u;
-  const ushort2 coord = m2d_lane_quad(ushort(lane));
+  const ushort2 coord = lane_quad(ushort(lane));
 
   float sums[16];
   if (expert == kM2dSharedExpert) {
@@ -395,11 +387,11 @@ inline void moe_m2d_down_tile(device const uchar *dp0, device const uchar *dp1, 
     const uint r0 = min(uint(coord.y), nRows - 1u);
     auto x0 = (device coherent(device) const uint4 *)(actBf16 + ulong(firstSlot + r0) * 512u + 2u * coord.x);
     if (nRows <= 8u) {
-      moe_m2d_walk<TYPE_D, false>(dp0, dp1, dmeta, x0, x0, expert, col0, 2048u, 512u, ushort(lane), sums);
+      moe_m2d_walk<TYPE_D, false>(grids, dp0, dp1, dmeta, x0, x0, expert, col0, 2048u, 512u, ushort(lane), sums);
     } else {
       const uint r1 = min(uint(coord.y) + 8u, nRows - 1u);
       auto x1 = (device coherent(device) const uint4 *)(actBf16 + ulong(firstSlot + r1) * 512u + 2u * coord.x);
-      moe_m2d_walk<TYPE_D, true>(dp0, dp1, dmeta, x0, x1, expert, col0, 2048u, 512u, ushort(lane), sums);
+      moe_m2d_walk<TYPE_D, true>(grids, dp0, dp1, dmeta, x0, x1, expert, col0, 2048u, 512u, ushort(lane), sums);
     }
   }
 
@@ -525,7 +517,7 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
       float gate = 0.f;
       for (uint k = 0; k < 8u; ++k) gate += sgScratch[k];
       ids[tg * 9u + 8u] = kM2dSharedExpert;
-      weights[tg * 9u + 8u] = 1.f / (1.f + fast::exp2(-kM2dLog2e * gate));
+      weights[tg * 9u + 8u] = sigm(gate);
     }
   }
 
@@ -574,7 +566,7 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
       if (lane == 0u) {
         const float lmax = chosenV[0];
         float ev[8], sum = 0.f;
-        for (uint k = 0; k < 8u; ++k) ev[k] = fast::exp2((chosenV[k] - lmax) * kM2dLog2e), sum += ev[k];
+        for (uint k = 0; k < 8u; ++k) ev[k] = fast::exp2((chosenV[k] - lmax) * kLog2e), sum += ev[k];
         for (uint k = 0; k < 8u; ++k) {
           ids[r * 9u + k] = chosenI[k];
           weights[r * 9u + k] = ev[k] / sum;
@@ -625,7 +617,7 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
     if (active && hl == 0u) {
       const float lmax = chosenV[0];
       float ev[8], sum = 0.f;
-      for (uint k = 0; k < 8u; ++k) ev[k] = fast::exp2((chosenV[k] - lmax) * kM2dLog2e), sum += ev[k];
+      for (uint k = 0; k < 8u; ++k) ev[k] = fast::exp2((chosenV[k] - lmax) * kLog2e), sum += ev[k];
       for (uint k = 0; k < 8u; ++k) {
         ids[r * 9u + k] = chosenI[k];
         weights[r * 9u + k] = ev[k] / sum;
@@ -728,6 +720,7 @@ kernel void moe_m2d_chained(device const uchar *gp0 [[buffer(0)]], device const 
                             device const bfloat *xBf16 [[buffer(18)]],
                             device coherent(device) bfloat *actBf16 [[buffer(19)]],
                             device bfloat *expOutBf16 [[buffer(20)]], device uint *groups [[buffer(21)]],
+                            texture2d<half, access::read> grids [[texture(0)]],
                             uint i [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]],
                             uint simd [[simdgroup_index_in_threadgroup]],
@@ -742,7 +735,7 @@ kernel void moe_m2d_chained(device const uchar *gp0 [[buffer(0)]], device const 
 
   if (i < kM2dGuCols * nTiles) {
     const uint y = i / kM2dGuCols, gx = i % kM2dGuCols;
-    moe_m2d_gu_tile<TYPE_G, TYPE_U, SH_G, SH_U>(gp0, gp1, gmeta, up0, up1, umeta,
+    moe_m2d_gu_tile<TYPE_G, TYPE_U, SH_G, SH_U>({grids}, gp0, gp1, gmeta, up0, up1, umeta,
                                                 sgp0, sgp1, sgmeta, sup0, sup1, sumeta,
                                                 xBf16, actBf16, groups, y, gx, simd, lane, tgGate);
     device atomic_uint *tile = counters + y * CStride;
@@ -757,7 +750,7 @@ kernel void moe_m2d_chained(device const uchar *gp0 [[buffer(0)]], device const 
     for (uint dx = 0; dx < kM2dDownCols; ++dx) {
       if (marks[dx] == kM2dGivenUp) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        moe_m2d_down_tile<TYPE_D, SH_D>(dp0, dp1, dmeta, sdp0, sdp1, sdmeta,
+        moe_m2d_down_tile<TYPE_D, SH_D>({grids}, dp0, dp1, dmeta, sdp0, sdp1, sdmeta,
                                         (device coherent(device) const bfloat *)actBf16,
                                         expOutBf16, groups, y, dx, simd, lane);
       }
@@ -777,7 +770,7 @@ kernel void moe_m2d_chained(device const uchar *gp0 [[buffer(0)]], device const 
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!arrival[0]) return;
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-  moe_m2d_down_tile<TYPE_D, SH_D>(dp0, dp1, dmeta, sdp0, sdp1, sdmeta,
+  moe_m2d_down_tile<TYPE_D, SH_D>({grids}, dp0, dp1, dmeta, sdp0, sdp1, sdmeta,
                                   (device coherent(device) const bfloat *)actBf16,
                                   expOutBf16, groups, y, dx, simd, lane);
 }
@@ -793,7 +786,7 @@ kernel void moe_combine_bf16(device const bfloat *out [[buffer(0)]], device cons
     s += w * float4(v);
   }
   *(device float4 *)(branch + ulong(row) * 2048u + d4 * 4u) =
-      float4(m2d_bf16r(s.x), m2d_bf16r(s.y), m2d_bf16r(s.z), m2d_bf16r(s.w));
+      float4(bf16r(s.x), bf16r(s.y), bf16r(s.z), bf16r(s.w));
 }
 
 #define INST_M2D_CHAIN(TG, TU, TD, SG, SU, SD) \
@@ -805,7 +798,7 @@ kernel void moe_combine_bf16(device const bfloat *out [[buffer(0)]], device cons
       device const uchar *, device const uchar *, device const uchar *, \
       device const uchar *, device const uchar *, device const uchar *, \
       device const uchar *, device const uchar *, device const uchar *, \
-      device const bfloat *, device coherent(device) bfloat *, device bfloat *, device uint *, \
+      device const bfloat *, device coherent(device) bfloat *, device bfloat *, device uint *, texture2d<half, access::read>, \
       uint, uint, uint, uint);
 #define INST_M2D_CHAIN_H(TG, TU, TD, SG, SU, SD) INST_M2D_CHAIN(TG, TU, TD, SG, SU, SD)
 

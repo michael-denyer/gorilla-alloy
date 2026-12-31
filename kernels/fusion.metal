@@ -1,5 +1,6 @@
 // Kernels around the matrix products: the hyper-connection norms, attention decode and combine, the PLE hash and argmax.
 #include <metal_stdlib>
+#include "common.h"
 #include "../src/kernel_args.h"
 using namespace metal;
 
@@ -7,10 +8,6 @@ constant constexpr uint kFStreams = 4;
 constant constexpr uint kFHidden = 2048;
 constant constexpr uint kFWidth = kFStreams * kFHidden;
 constant constexpr float kFEps = 1e-6f;
-constant constexpr float kFLog2e = 1.44269504089f;
-
-inline float f_bf16r(float x) { return float(bfloat(x)); }
-inline float f_sigm(float x) { return 1.f / (1.f + fast::exp2(-kFLog2e * x)); }
 
 // Finishes wNew deterministically across the 4 stream threadgroups of a row.
 inline void hc_finish_wnew(threadgroup float (&scratch)[5][8], float scale, uint row, uint s,
@@ -30,7 +27,7 @@ inline void hc_finish_wnew(threadgroup float (&scratch)[5][8], float scale, uint
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     const float4 tot =
         wPart[row * kFStreams + 0] + wPart[row * kFStreams + 1] + wPart[row * kFStreams + 2] + wPart[row * kFStreams + 3];
-    for (uint j = 0; j < 4; ++j) wNew[row * kFStreams + j] = 2.f * f_sigm(tot[j] / float(kFStreams));
+    for (uint j = 0; j < 4; ++j) wNew[row * kFStreams + j] = 2.f * sigm(tot[j] / float(kFStreams));
     atomic_store_explicit(done + row, 0u, memory_order_relaxed);
   }
 }
@@ -303,7 +300,7 @@ inline void attn_decode_gqa8_impl(device const float *qIn, device const char *kC
     for (uint t = 0; t < n; ++t) {
       const float p = fast::exp(sc[t] - mNew);
       l += p;
-      const float pt = f_bf16r(p * vSc[t]);
+      const float pt = bf16r(p * vSc[t]);
       const char4 v0 = vTile[t * 64 + lane * 2];
       const char4 v1 = vTile[t * 64 + lane * 2 + 1];
       O0 = fma(float4(v0), pt, O0);
@@ -317,12 +314,12 @@ inline void attn_decode_gqa8_impl(device const float *qIn, device const char *kC
     device const float4 *g4 = (device const float4 *)(Q + ulong(r) * 8192 + qh * 512 + 256);
     const float4 gate0 = g4[lane * 2];
     const float4 gate1 = g4[lane * 2 + 1];
-    const float4 att0 = float4(f_bf16r(O0.x / l), f_bf16r(O0.y / l), f_bf16r(O0.z / l), f_bf16r(O0.w / l));
-    const float4 att1 = float4(f_bf16r(O1.x / l), f_bf16r(O1.y / l), f_bf16r(O1.z / l), f_bf16r(O1.w / l));
-    const bfloat4 b0 = bfloat4(bfloat(att0.x * f_sigm(gate0.x)), bfloat(att0.y * f_sigm(gate0.y)),
-                               bfloat(att0.z * f_sigm(gate0.z)), bfloat(att0.w * f_sigm(gate0.w)));
-    const bfloat4 b1 = bfloat4(bfloat(att1.x * f_sigm(gate1.x)), bfloat(att1.y * f_sigm(gate1.y)),
-                               bfloat(att1.z * f_sigm(gate1.z)), bfloat(att1.w * f_sigm(gate1.w)));
+    const float4 att0 = float4(bf16r(O0.x / l), bf16r(O0.y / l), bf16r(O0.z / l), bf16r(O0.w / l));
+    const float4 att1 = float4(bf16r(O1.x / l), bf16r(O1.y / l), bf16r(O1.z / l), bf16r(O1.w / l));
+    const bfloat4 b0 = bfloat4(bfloat(att0.x * sigm(gate0.x)), bfloat(att0.y * sigm(gate0.y)),
+                               bfloat(att0.z * sigm(gate0.z)), bfloat(att0.w * sigm(gate0.w)));
+    const bfloat4 b1 = bfloat4(bfloat(att1.x * sigm(gate1.x)), bfloat(att1.y * sigm(gate1.y)),
+                               bfloat(att1.z * sigm(gate1.z)), bfloat(att1.w * sigm(gate1.w)));
     device bfloat4 *outBf4 = (device bfloat4 *)(gOutBf + ulong(r) * 4096 + qh * 256);
     outBf4[lane * 2] = b0;
     outBf4[lane * 2 + 1] = b1;
@@ -386,34 +383,15 @@ kernel void attn_combine_f4(device const float *part [[buffer(0)]], device const
   device const float4 *g4 = (device const float4 *)(Q + ulong(r) * 8192 + qh * 512 + 256);
   const float4 gate0 = g4[lane * 2];
   const float4 gate1 = g4[lane * 2 + 1];
-  const float4 att0 = float4(f_bf16r(O0.x / l), f_bf16r(O0.y / l), f_bf16r(O0.z / l), f_bf16r(O0.w / l));
-  const float4 att1 = float4(f_bf16r(O1.x / l), f_bf16r(O1.y / l), f_bf16r(O1.z / l), f_bf16r(O1.w / l));
-  const bfloat4 b0 = bfloat4(bfloat(att0.x * f_sigm(gate0.x)), bfloat(att0.y * f_sigm(gate0.y)),
-                             bfloat(att0.z * f_sigm(gate0.z)), bfloat(att0.w * f_sigm(gate0.w)));
-  const bfloat4 b1 = bfloat4(bfloat(att1.x * f_sigm(gate1.x)), bfloat(att1.y * f_sigm(gate1.y)),
-                             bfloat(att1.z * f_sigm(gate1.z)), bfloat(att1.w * f_sigm(gate1.w)));
+  const float4 att0 = float4(bf16r(O0.x / l), bf16r(O0.y / l), bf16r(O0.z / l), bf16r(O0.w / l));
+  const float4 att1 = float4(bf16r(O1.x / l), bf16r(O1.y / l), bf16r(O1.z / l), bf16r(O1.w / l));
+  const bfloat4 b0 = bfloat4(bfloat(att0.x * sigm(gate0.x)), bfloat(att0.y * sigm(gate0.y)),
+                             bfloat(att0.z * sigm(gate0.z)), bfloat(att0.w * sigm(gate0.w)));
+  const bfloat4 b1 = bfloat4(bfloat(att1.x * sigm(gate1.x)), bfloat(att1.y * sigm(gate1.y)),
+                             bfloat(att1.z * sigm(gate1.z)), bfloat(att1.w * sigm(gate1.w)));
   device bfloat4 *outBf4 = (device bfloat4 *)(gOutBf + ulong(r) * 4096 + qh * 256);
   outBf4[lane * 2] = b0;
   outBf4[lane * 2 + 1] = b1;
-}
-
-// 16 row ids per row from the token and the two before it, one 64-bit modulo a thread.
-// Grid: (16, rows), threads (16, 1).
-kernel void ple_hash_par(device const uint *tokens [[buffer(0)]], device const uint *before [[buffer(1)]],
-                         device uint *idx [[buffer(2)]], constant PleArgs &a [[buffer(3)]],
-                         uint2 gid [[thread_position_in_grid]]) {
-  const uint g = gid.x, row = gid.y;
-  ulong c[3];
-  c[0] = tokens[row];
-  bool cut = false;
-  for (uint back = 1; back <= 2; ++back) {
-    const uint prev = before[row * 2 + back - 1];
-    cut = cut || prev == kPleNone || prev == a.eos;
-    c[back] = cut ? a.eos : prev;
-  }
-  const ulong h2 = (c[0] * a.mult[0]) ^ (c[1] * a.mult[1]);
-  const ulong h = g < 8 ? h2 : (h2 ^ (c[2] * a.mult[2]));
-  idx[row * 16 + g] = uint(h % a.vocab[g]) + a.offset[g];
 }
 
 // Vectorized argmax over vocab (must be a multiple of 4), ties to lowest id.

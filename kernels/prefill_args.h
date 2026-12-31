@@ -10,8 +10,6 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #endif
 
-// Max rows processed in one prefill chunk (aligned to 64).
-#define kPrefillMaxChunk 2048u
 // Sub-chunk size for barrier-free chunked WY GDN recurrence (matches matmul2d(16, 32, 16)).
 #define kPrefillGdnBlock 16u
 // Max expert tiles emitted for one chunk of up to 2048 rows with TILE_M = 32: 16384/32 + 256 = 768.
@@ -88,16 +86,6 @@ struct PrefillQsaArgs {
   u32 scoreStride; // floats between rows in qsaScores (aligned to 64)
   u32 needQ;       // 1 if chunk has any row >= kQsaThreshold
   u32 maskWords;   // uint32 words per row in qsaMasks
-};
-
-struct PrefillPleArgs {
-  u64 mult[3];
-  u32 offset[16];
-  u32 vocab[16];
-  u32 eos;
-  u32 pos0;
-  u32 rows;
-  u32 pad;
 };
 
 struct PrefillHcArgs {

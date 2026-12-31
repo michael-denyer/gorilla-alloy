@@ -5,6 +5,7 @@
 // splash's runtime/metal/kernels/shared/block_indexer.metal (Apache-2.0).
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
+#include "common.h"
 #include "../src/kernel_args.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -18,10 +19,6 @@ constant constexpr uint kQsaSelectBits = 12;
 constant constexpr uint kQsaSelectBins = 1u << kQsaSelectBits;
 constant constexpr uint kQsaSelectThreads = 256;
 constant constexpr uint kQsaCandidates = 1920;
-
-inline float qsa_bf16r(float x) { return float(bfloat(x)); }
-
-inline float qsa_sigm(float x) { return 1.f / (1.f + fast::exp2(-1.44269504089f * x)); }
 
 // 4-way K-split exact BF16->FP32 Q+K projection using full N=32 matmul2d tiles.
 // Grid: (20, 4) = 80 TGs (4 TGs/core on M5 Pro); writes deterministic partials
@@ -731,12 +728,12 @@ kernel void attn_combine_qsa_f4(device const float *part [[buffer(0)]], device c
   device const float4 *g4 = reinterpret_cast<device const float4 *>(Q + ulong(r) * 8192 + qh * 512 + 256);
   const float4 gate0 = g4[lane * 2];
   const float4 gate1 = g4[lane * 2 + 1];
-  const float4 att0 = float4(qsa_bf16r(O0.x / l), qsa_bf16r(O0.y / l), qsa_bf16r(O0.z / l), qsa_bf16r(O0.w / l));
-  const float4 att1 = float4(qsa_bf16r(O1.x / l), qsa_bf16r(O1.y / l), qsa_bf16r(O1.z / l), qsa_bf16r(O1.w / l));
-  const bfloat4 b0 = bfloat4(bfloat(att0.x * qsa_sigm(gate0.x)), bfloat(att0.y * qsa_sigm(gate0.y)),
-                             bfloat(att0.z * qsa_sigm(gate0.z)), bfloat(att0.w * qsa_sigm(gate0.w)));
-  const bfloat4 b1 = bfloat4(bfloat(att1.x * qsa_sigm(gate1.x)), bfloat(att1.y * qsa_sigm(gate1.y)),
-                             bfloat(att1.z * qsa_sigm(gate1.z)), bfloat(att1.w * qsa_sigm(gate1.w)));
+  const float4 att0 = float4(bf16r(O0.x / l), bf16r(O0.y / l), bf16r(O0.z / l), bf16r(O0.w / l));
+  const float4 att1 = float4(bf16r(O1.x / l), bf16r(O1.y / l), bf16r(O1.z / l), bf16r(O1.w / l));
+  const bfloat4 b0 = bfloat4(bfloat(att0.x * sigm(gate0.x)), bfloat(att0.y * sigm(gate0.y)),
+                             bfloat(att0.z * sigm(gate0.z)), bfloat(att0.w * sigm(gate0.w)));
+  const bfloat4 b1 = bfloat4(bfloat(att1.x * sigm(gate1.x)), bfloat(att1.y * sigm(gate1.y)),
+                             bfloat(att1.z * sigm(gate1.z)), bfloat(att1.w * sigm(gate1.w)));
   device bfloat4 *outBf4 = reinterpret_cast<device bfloat4 *>(gOutBf + ulong(r) * 4096 + qh * 256);
   outBf4[lane * 2] = b0;
   outBf4[lane * 2 + 1] = b1;

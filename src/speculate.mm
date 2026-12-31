@@ -184,19 +184,6 @@ VerifyTree buildVerify(const DraftModel::Lattice &l, uint32_t anchor, const Look
   return t;
 }
 
-VerifyTree buildTree(const DraftModel::Lattice &l, uint32_t anchor, const TreePolicy &policy) {
-  TreePolicy p = policy;
-  p.lookupRows = 0;
-  return buildVerify(l, anchor, LookupMatch{}, LookupAcceptance{}, p);
-}
-
-VerifyTree buildVerify(const DraftModel::Lattice &l, const std::vector<uint32_t> &history, const TreePolicy &policy) {
-  LookupMatch match;
-  if (policy.lookupRows > 0 && policy.rows > 0) match = lookupChain(history, std::min(policy.lookupRows, policy.rows));
-  LookupAcceptance prior;
-  return buildVerify(l, history.back(), match, prior, policy);
-}
-
 void observeLookup(const DraftModel::Lattice &lattice, const VerifyTree &tree, const LookupMatch &match,
                    const std::vector<uint32_t> &acceptedTokens, LookupAcceptance &acceptance) {
   if (match.length < kLookupShortest || match.tokens.empty()) return;

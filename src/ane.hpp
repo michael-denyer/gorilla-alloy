@@ -24,7 +24,6 @@ struct Surface {
   std::string bufferType() const;
 };
 Surface makeSurface(uint32_t rows, uint32_t width);
-void freeSurface(Surface &s);
 
 // fp16 constants for a program's weights.bin, in MIL blob storage format:
 // add() returns the offset a BLOBFILE names.

@@ -2,6 +2,7 @@
 // Values that splash rounds to bf16 between ops are rounded here at the same
 // points (docs/spec/hc_ple_moe_head.md §6.1) and kept in float buffers.
 #include <metal_stdlib>
+#include "common.h"
 #include "../src/kernel_args.h"
 using namespace metal;
 
@@ -9,11 +10,6 @@ constant constexpr uint kStreams = 4;
 constant constexpr uint kHidden = 2048;
 constant constexpr uint kWidth = kStreams * kHidden;
 constant constexpr float kEps = 1e-6f;
-constant constexpr float kLog2e = 1.44269504089f;
-
-inline float bf16r(float x) { return float(bfloat(x)); }
-inline float sigm(float x) { return 1.f / (1.f + fast::exp2(-kLog2e * x)); }
-inline float silu(float x) { return x / (1.f + fast::exp2(-kLog2e * x)); }
 
 // Sum over a threadgroup of 256 threads (8 simdgroups), partials added in simdgroup order.
 inline float tg_sum(float v, threadgroup float *scratch, uint tid) {
@@ -62,14 +58,14 @@ kernel void capture_rows(device const bfloat *xBf [[buffer(0)]], device float *c
 
 // ---- PLE (layer 1) ----
 
-// Gather IQ4_NL rows of 128 into r[row][16*128] as bf16 values. Grid: (16*4, rows), 32 values a thread.
-kernel void ple_gather(device const uchar *table [[buffer(0)]], device const uint *idx [[buffer(1)]],
-                       device float *r [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
-  const uint head = gid.x / 4, blk = gid.x % 4, row = gid.y;
-  device const uchar *b = table + ulong(idx[row * 16 + head]) * 72 + 18 * blk;
+// Decodes a row's IQ4_NL entries into r[row][16*128] as bf16 values. Grid: (kPleBlocks, rows), 32 values a thread.
+kernel void ple_decode(device const uchar *entries [[buffer(0)]], device float *r [[buffer(1)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+  const uint block = gid.y * kPleBlocks + gid.x;
+  device const uchar *b = entries + block * kPleBlockBytes;
   const float d = float(as_type<half>(ushort(b[0] | (b[1] << 8))));
   const char kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-  device float *o = r + ulong(row) * 2048 + head * 128 + blk * 32;
+  device float *o = r + block * 32;
   for (uint j = 0; j < 16; ++j) {
     o[j] = bf16r(d * float(kv[b[2 + j] & 0xF]));
     o[j + 16] = bf16r(d * float(kv[b[2 + j] >> 4]));

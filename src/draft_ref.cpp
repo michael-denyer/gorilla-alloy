@@ -121,13 +121,6 @@ void Draft::addContext(uint32_t pos, const float *captures, uint32_t rows) {
   }
 }
 
-void Draft::truncate(uint32_t positions) {
-  for (uint32_t L = 0; L < kLayers; ++L) {
-    k_[L].resize(uint64_t(positions) * 256);
-    v_[L].resize(uint64_t(positions) * 256);
-  }
-}
-
 double Draft::edge(uint32_t p, uint32_t a, uint32_t b) const {
   const std::vector<uint64_t> codebook = {target_.tensor("output.weight").dims[1], kSel};
   const auto &pred = w_.tensor("candidate_selector.predecessor_codebook", codebook);

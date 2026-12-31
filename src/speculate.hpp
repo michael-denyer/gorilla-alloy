@@ -57,17 +57,10 @@ struct VerifyTree {
 // expected tokens/cycle divided by priced step cost.
 uint32_t selectAdaptiveRows(const VerifyTree &tree, const TreePolicy &policy, double baseCostRatio);
 
-// Best-first tree of the lattice's candidates (or the selector's chain).
-VerifyTree buildTree(const DraftModel::Lattice &lattice, uint32_t anchor, const TreePolicy &policy);
-
-// A cycle's verify rows after `anchor` with an optional lookup match and
-// Bayesian acceptance model integrated directly into the best-first tree.
+// A cycle's verify rows after `anchor`: the best-first tree of the lattice's candidates and of the lookup match, whose
+// chance `acceptance` estimates, or the selector's chain.
 VerifyTree buildVerify(const DraftModel::Lattice &lattice, uint32_t anchor, const LookupMatch &match,
                        const LookupAcceptance &acceptance, const TreePolicy &policy);
-
-// Convenience overload computing the lookup match from `history` with default prior.
-VerifyTree buildVerify(const DraftModel::Lattice &lattice, const std::vector<uint32_t> &history,
-                       const TreePolicy &policy);
 
 // Records how a cycle's lookup chain fared against the accepted path for online
 // LookupAcceptance calibration.

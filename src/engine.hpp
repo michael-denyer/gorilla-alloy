@@ -8,6 +8,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace q4e {
@@ -20,10 +21,9 @@ struct DenseM2d {
   explicit operator bool() const { return buf.buffer != nullptr; }
 };
 
-// A weight matrix in place in the mmapped GGUF: its buffer view and row shape.
+// A weight matrix in the mmapped GGUF, its row shape and its repacked copy, which the GPU reads.
 struct Weight {
   const Tensor *t = nullptr;
-  BufView view;
   DenseM2d m2d;               // optional lossless plane-of-64 repack for matmul2d(16, 32, 16)
   uint32_t K = 0, N = 0;      // inputs per row, rows (per expert for 3-D tensors)
   uint64_t rowBytes = 0, expertBytes = 0;
@@ -47,7 +47,7 @@ struct LayerWeights {
   Weight q, k, v, o;
   BufView qNorm, kNorm; // F32
   // QSA indexer (attention layers)
-  Weight qsaQProj, qsaKProj; // BF16 [2048, 512], [2048, 128]
+  BufView qsaQProj, qsaKProj; // BF16 [2048, 512], [2048, 128]
   BufView qsaQNorm, qsaKNorm; // F32 [128]
   // MoE
   Weight router;      // F32 [256][2048]
@@ -76,7 +76,7 @@ struct LayerState {
 
 // Step scratch for up to kMaxRows rows.
 struct Scratch {
-  BufView tokens, before;
+  BufView tokens;
   BufView streams, n, w0, w1, hcWPart, hcDone, lowBf16, xBf16, branch;
   BufView m2dPartials, m2dCounters; // single-pass K-split scratch for dense_m2d
   BufView P, BA, hOutBf16;          // GDN
@@ -93,20 +93,16 @@ struct Scratch {
   // layer's router logits and routed slots (moe), kept through the step.
   BufView routerLogits, ids, routeWeights, groups, routeDone;
   BufView expActBf16, expOutBf16;
-  BufView pleIdx, pleRows, pleK, pleV, pleCin, pleGated, pleHist;
+  BufView pleEntries; // the PLE table entries of each row, as in the GGUF
+  BufView pleRows, pleK, pleV, pleCin, pleGated, pleHist;
   BufView logits, argmax;
   BufView captures; // [rows][5][2048]: the mixer mix of layers 20, 24, 28, 32, 36, the draft's features
 };
 
 struct EngineOptions {
-  // Copy weights into GPU buffers instead of binding the mmapped files, so a
-  // test makes only the layers it binds resident.
-  // The embedding and the PLE table are never copied (tests feed the streams
-  // and the gathered rows).
-  bool copyWeights = false;
   bool allLayers = true;
   std::vector<uint32_t> layers; // bound when allLayers is false
-  bool globals = true;          // final mix and head, and the tables when not copying
+  bool globals = true;          // embedding, PLE table, final mix and head
   uint32_t maxContext = 0;      // KV and QSA capacity; 0: kDefaultMaxContext
   bool useCache = true;         // persistent on-disk repack cache (--no-cache / GORILLA_ALLOY_NO_CACHE=1 disables)
   std::string cacheDir;         // override cache directory (--cache-dir PATH / GORILLA_ALLOY_CACHE_DIR)
@@ -119,7 +115,6 @@ public:
   static constexpr uint32_t kHidden = 2048;
   static constexpr uint32_t kVocab = 248320;
   static constexpr uint32_t kDefaultMaxContext = 32768;
-  static constexpr uint32_t kMaxContext = kDefaultMaxContext; // legacy alias; use maxContext() for runtime capacity
 
   Engine(const std::string &gguf, const std::string &metallib, const EngineOptions &options = {});
   ~Engine();
@@ -142,7 +137,6 @@ public:
   uint32_t position() const { return position_; }
   uint32_t maxContext() const { return maxContext_; }
   uint32_t maxQsaBlocks() const { return maxQsaBlocks_; }
-  uint32_t maxQsaMaskWords() const { return maxQsaMaskWords_; }
   uint32_t parity() const { return parity_; }
   uint32_t fold() const { return fold_; }
   const std::vector<uint32_t> &history() const { return history_; }
@@ -167,7 +161,6 @@ public:
   double lastEncodeSeconds() const { return encodeSeconds_; } // CPU, before the step's commit
   bool repackCacheHit() const { return repackCacheHit_; }
   const std::string &repackCachePath() const { return repackCachePath_; }
-  uint64_t repackCacheBytes() const { return repackCacheBytes_; }
 
   // Blocks of a step, for tests. Inputs and outputs are in the scratch.
   // begin() writes a step's inputs; accept() ends it.
@@ -180,8 +173,11 @@ public:
   void gdn(Encoder &enc, uint32_t L, uint32_t rows);
   void attention(Encoder &enc, uint32_t L, uint32_t rows);
   void moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine = false);
-  void pleHash(Encoder &enc, uint32_t rows);
-  void pleFromIdx(Encoder &enc, uint32_t rows); // gather through the head
+  void ple(Encoder &enc, uint32_t rows);
+  // Copies a token's kPleBlocks blocks of the PLE table to `out`. back1 and back2 are the tokens before it, or kPleNone
+  // before the start of the text. The CPU does this because the GPU would hold the whole 11.5 GB table in memory.
+  void pleLookUp(uint32_t token, uint32_t back1, uint32_t back2, uint8_t *out) const;
+  static constexpr uint32_t kPleNone = 0xFFFFFFFFu;
   void head(Encoder &enc, uint32_t rows, bool fuseMoeCombine = false);
 
   GgufModel &model() { return *model_; }
@@ -189,24 +185,34 @@ public:
 
   Weight weight(const std::string &name);
   BufView f32(const std::string &name);  // F32 tensor in place, or a widened copy of a BF16 one
+  // GPU memory with a tensor's bytes: a copy if it is small, else its pages of the mapped file. Metal keeps whole buffers
+  // resident, so a buffer over the file would hold all of it in memory, beside the repacked weights.
   BufView view(const Tensor &t);
 
   std::vector<LayerWeights> layers;
   std::vector<LayerState> state;
   HyperWeights finalHyper;
-  Weight embedding, output, pleTable;
-  PleArgs ple{};
+  BufView embedding;
+  Weight output;
   Scratch s;
   BufView invFreq; // RoPE inverse frequencies [32]
 
 private:
+  // The PLE hash and its table, IQ4_NL rows of 128 values in the mapped file.
+  struct {
+    const uint8_t *table = nullptr;
+    uint64_t mult[3];
+    uint32_t offset[16], vocab[16], eos;
+  } ple_{};
   HyperWeights hyper(const std::string &stem, bool inject);
   void bindLayer(uint32_t L);
   std::unique_ptr<GgufModel> model_;
   std::unique_ptr<RepackCache> repackCache_;
   std::unique_ptr<Gpu> gpu_;
+  // Brings the PLE table into the file cache, as each entry read from disk takes 0.1 ms. Declared after model_, so that it
+  // ends before the file is unmapped.
+  std::jthread readAhead_;
   EngineOptions options_;
-  std::vector<BufView> files_;
   std::vector<uint32_t> history_, pending_, folded_;
   uint32_t maxContext_ = kDefaultMaxContext, maxQsaBlocks_ = 0, maxQsaMaskWords_ = 0;
   uint32_t position_ = 0, fold_ = 0, parity_ = 0;
@@ -215,7 +221,6 @@ private:
   double gpuSeconds_ = 0, encodeSeconds_ = 0;
   bool repackCacheHit_ = false;
   std::string repackCachePath_;
-  uint64_t repackCacheBytes_ = 0;
 };
 
 // The view `floats` floats past v.

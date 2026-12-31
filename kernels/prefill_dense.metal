@@ -9,6 +9,8 @@
 #pragma clang fp reassociate(off)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
+#include "common.h"
+#include "dense_decode.h"
 #include "prefill_args.h"
 #include "../src/quant_tables.h"
 #include "../src/types.h"
@@ -16,102 +18,6 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 namespace pm2d4 {
-
-constant constexpr float kLog2e = 1.44269504089f;
-inline float sigm(float x) { return 1.f / (1.f + fast::exp2(-kLog2e * x)); }
-inline float silu(float x) { return x / (1.f + fast::exp2(-kLog2e * x)); }
-
-template <uint TYPE> struct FmtInfo;
-template <> struct FmtInfo<GGML_Q8_0>   { static constexpr constant uint P0 = 32u, P1 = 0u, MB = 2u,  MG = 1u, C0 = 8u,  C1 = 0u; };
-template <> struct FmtInfo<GGML_IQ4_XS> { static constexpr constant uint P0 = 16u, P1 = 0u, MB = 8u,  MG = 8u, C0 = 4u,  C1 = 0u; };
-template <> struct FmtInfo<GGML_Q5_K>   { static constexpr constant uint P0 = 16u, P1 = 4u, MB = 16u, MG = 8u, C0 = 4u,  C1 = 1u; };
-template <> struct FmtInfo<GGML_Q6_K>   { static constexpr constant uint P0 = 16u, P1 = 8u, MB = 20u, MG = 8u, C0 = 4u,  C1 = 2u; };
-template <> struct FmtInfo<GGML_BF16>   { static constexpr constant uint P0 = 64u, P1 = 0u, MB = 0u,  MG = 1u, C0 = 16u, C1 = 0u; };
-
-template <uint TYPE>
-inline void decode_chunk(device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort jg, ushort j,
-                         threadgroup const half2 *lut, thread half4 &lo, thread half4 &hi);
-
-template <>
-inline void decode_chunk<GGML_Q8_0>(device const uchar *g0, device const uchar *, device const uchar *gm, ushort,
-                                    ushort j, threadgroup const half2 *, thread half4 &lo, thread half4 &hi) {
-  const half d = *(device const half *)(gm + (8u * j) * 2u);
-  const uint2 q = *(device const uint2 *)(g0 + (8u * j) * 32u);
-  lo = half4(as_type<char4>(q.x)) * d;
-  hi = half4(as_type<char4>(q.y)) * d;
-}
-
-template <>
-inline void decode_chunk<GGML_IQ4_XS>(device const uchar *g0, device const uchar *, device const uchar *gm, ushort jg,
-                                      ushort j, threadgroup const half2 *lut, thread half4 &lo, thread half4 &hi) {
-  const uint q = *(device const uint *)(g0 + (8u * j) * 16u);
-  const uint2 mt = *(device const uint2 *)(gm + (8u * j) * 8u);
-  const float d = float(as_type<half>(ushort(mt.x & 0xFFFFu)));
-  const uint sh = mt.x >> 16;
-  const int ls = int((mt.y >> (4u * jg)) & 0xFu) | int(((sh >> (2u * jg)) & 3u) << 4);
-  const float sc = d * float(ls - 32);
-  const uchar4 b = as_type<uchar4>(q);
-  lo = half4(half2(float2(lut[b.x]) * sc), half2(float2(lut[b.y]) * sc));
-  hi = half4(half2(float2(lut[b.z]) * sc), half2(float2(lut[b.w]) * sc));
-}
-
-template <>
-inline void decode_chunk<GGML_Q5_K>(device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort jg,
-                                    ushort j, threadgroup const half2 *, thread half4 &lo, thread half4 &hi) {
-  const uint w0 = *(device const uint *)(g0 + (8u * j) * 16u);
-  const uint b1 = g1[(8u * j) * 4u];
-  const uint4 hdr = *(device const uint4 *)(gm + (8u * j) * 16u);
-  uint sc, mn;
-  if (jg < 4u) {
-    const uint sh = 8u * jg;
-    sc = (hdr.y >> sh) & 63u;
-    mn = (hdr.z >> sh) & 63u;
-  } else {
-    const uint sh = 8u * (jg - 4u), w = hdr.w >> sh;
-    sc = (w & 0xFu) | (((hdr.y >> sh) >> 6) & 3u) << 4;
-    mn = ((w >> 4) & 0xFu) | (((hdr.z >> sh) >> 6) & 3u) << 4;
-  }
-  const float s = float(as_type<half>(ushort(hdr.x & 0xFFFFu))) * float(sc);
-  const float m = -float(as_type<half>(ushort(hdr.x >> 16))) * float(mn);
-  const uint sp = (b1 & 0x55u) | ((b1 & 0xAAu) << 15);
-  const uint4 q5 = ((uint4(w0) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu) |
-                   (((uint4(sp) >> uint4(0u, 2u, 4u, 6u)) & 0x00010001u) << 4);
-  const float2 c0f = float2(as_type<half2>(q5.x | 0x64006400u) - half2(1024.0h));
-  const float2 c1f = float2(as_type<half2>(q5.y | 0x64006400u) - half2(1024.0h));
-  const float2 c2f = float2(as_type<half2>(q5.z | 0x64006400u) - half2(1024.0h));
-  const float2 c3f = float2(as_type<half2>(q5.w | 0x64006400u) - half2(1024.0h));
-  lo = half4(half2(fma(c0f, float2(s), float2(m))), half2(fma(c1f, float2(s), float2(m))));
-  hi = half4(half2(fma(c2f, float2(s), float2(m))), half2(fma(c3f, float2(s), float2(m))));
-}
-
-template <>
-inline void decode_chunk<GGML_Q6_K>(device const uchar *g0, device const uchar *g1, device const uchar *gm, ushort jg,
-                                    ushort j, threadgroup const half2 *, thread half4 &lo, thread half4 &hi) {
-  const uint w0 = *(device const uint *)(g0 + (8u * j) * 16u);
-  const uint w1 = *(device const ushort *)(g1 + (8u * j) * 8u);
-  device const uchar *mp = gm + (8u * j) * 20u;
-  const ushort scPair = *(device const ushort *)(mp + 2u * jg);
-  const float d = float(*(device const half *)(mp + 16u));
-  const float sLo = d * float(as_type<char>(uchar(scPair & 0xFFu)));
-  const float sHi = d * float(as_type<char>(uchar(scPair >> 8)));
-  const uint sp = (w1 & 0x3333u) | ((w1 & 0xCCCCu) << 14);
-  const uint4 q6 = ((uint4(w0) >> uint4(0u, 4u, 8u, 12u)) & 0x000F000Fu) |
-                   (((uint4(sp) >> uint4(0u, 4u, 8u, 12u)) & 0x00030003u) << 4);
-  const float2 c0f = float2(as_type<half2>(q6.x | 0x64006400u) - half2(1056.0h));
-  const float2 c1f = float2(as_type<half2>(q6.y | 0x64006400u) - half2(1056.0h));
-  const float2 c2f = float2(as_type<half2>(q6.z | 0x64006400u) - half2(1056.0h));
-  const float2 c3f = float2(as_type<half2>(q6.w | 0x64006400u) - half2(1056.0h));
-  lo = half4(half2(c0f * sLo), half2(c1f * sLo));
-  hi = half4(half2(c2f * sHi), half2(c3f * sHi));
-}
-
-template <>
-inline void decode_chunk<GGML_BF16>(device const uchar *g0, device const uchar *, device const uchar *, ushort,
-                                    ushort j, threadgroup const half2 *, thread half4 &lo, thread half4 &hi) {
-  const uint4 q = *(device const uint4 *)(g0 + (8u * j) * 64u);
-  lo = half4(float4(as_type<bfloat4>(q.xy)));
-  hi = half4(float4(as_type<bfloat4>(q.zw)));
-}
 
 inline void load_iq4_lut(threadgroup half2 *lut, uint tid) {
   lut[tid] = half2(half(kIQ4NLValues[tid & 15u]), half(kIQ4NLValues[tid >> 4]));
@@ -323,7 +229,7 @@ kernel void prefill_hc_down_ksplit(device const uchar *p0 [[buffer(0)]], device 
   const uint ptile = col0 >> 6;
   const uint prow = (col0 & 63u) + xy.y;
 
-  using FI = pm2d4::FmtInfo<TYPE>;
+  using FI = FmtInfo<TYPE>;
   const uint units = groups / FI::MG;
   device const uchar *c0 = p0 + (ulong(ptile) * groups * 64u + prow) * FI::P0 + chunk * FI::C0;
   device const uchar *c1 = p1 + (ulong(ptile) * groups * 64u + prow) * FI::P1 + chunk * FI::C1;
@@ -349,7 +255,7 @@ kernel void prefill_hc_down_ksplit(device const uchar *p0 [[buffer(0)]], device 
 #pragma unroll
     for (ushort j = 0; j < 4u; ++j) {
       half4 lo, hi;
-      pm2d4::decode_chunk<TYPE>(g0, g1, gm, jg, j, nullptr, lo, hi);
+      decode_chunk<TYPE>(g0, g1, gm, jg, j, nullptr, lo, hi);
 #pragma unroll
       for (ushort i = 0; i < 4u; ++i) r0[4u * j + i] = lo[i], r1[4u * j + i] = hi[i];
     }
@@ -374,7 +280,7 @@ kernel void prefill_hc_down_ksplit(device const uchar *p0 [[buffer(0)]], device 
     float sum = 0.0f;
     for (uint s = 0; s < 8u; ++s) sum += parts[s][r][col];
     const float x = float(bfloat(sum)) * 0.25f;
-    Y[ulong(mBase + r) * a.yStride + col0 + col] = bfloat(pm2d4::silu(x));
+    Y[ulong(mBase + r) * a.yStride + col0 + col] = bfloat(silu(x));
   }
 }
 
@@ -398,7 +304,7 @@ kernel void prefill_hc_down_ksplit_m2(device const uchar *p0 [[buffer(0)]], devi
   const uint ptile = col0 >> 6;
   const uint prow = (col0 & 63u) + xy.y;
 
-  using FI = pm2d4::FmtInfo<TYPE>;
+  using FI = FmtInfo<TYPE>;
   const uint units = groups / FI::MG;
   device const uchar *c0 = p0 + (ulong(ptile) * groups * 64u + prow) * FI::P0 + chunk * FI::C0;
   device const uchar *c1 = p1 + (ulong(ptile) * groups * 64u + prow) * FI::P1 + chunk * FI::C1;
@@ -427,7 +333,7 @@ kernel void prefill_hc_down_ksplit_m2(device const uchar *p0 [[buffer(0)]], devi
 #pragma unroll
     for (ushort j = 0; j < 4u; ++j) {
       half4 lo, hi;
-      pm2d4::decode_chunk<TYPE>(g0, g1, gm, jg, j, nullptr, lo, hi);
+      decode_chunk<TYPE>(g0, g1, gm, jg, j, nullptr, lo, hi);
 #pragma unroll
       for (ushort i = 0; i < 4u; ++i) r0[4u * j + i] = lo[i], r1[4u * j + i] = hi[i];
     }
@@ -459,7 +365,7 @@ kernel void prefill_hc_down_ksplit_m2(device const uchar *p0 [[buffer(0)]], devi
       float sum = 0.0f;
       for (uint s = 0; s < 8u; ++s) sum += parts[s][r][col];
       const float x = float(bfloat(sum)) * 0.25f;
-      Y[ulong(mb + r) * a.yStride + col0 + col] = bfloat(pm2d4::silu(x));
+      Y[ulong(mb + r) * a.yStride + col0 + col] = bfloat(silu(x));
     }
   };
   reduceOut(mBase, acc0);
@@ -494,7 +400,7 @@ kernel void prefill_hc_down_n256_ks(device const uchar *p0 [[buffer(0)]], device
   const uint ptile = col0 >> 6;
   const uint prow = (col0 & 63u) + xy.y;
 
-  using FI = pm2d4::FmtInfo<TYPE>;
+  using FI = FmtInfo<TYPE>;
   const uint units = groups / FI::MG;
   device const uchar *c0 = p0 + (ulong(ptile) * groups * 64u + prow) * FI::P0 + chunk * FI::C0;
   device const uchar *c1 = p1 + (ulong(ptile) * groups * 64u + prow) * FI::P1 + chunk * FI::C1;
@@ -520,7 +426,7 @@ kernel void prefill_hc_down_n256_ks(device const uchar *p0 [[buffer(0)]], device
 #pragma unroll
     for (ushort j = 0; j < 4u; ++j) {
       half4 lo, hi;
-      pm2d4::decode_chunk<TYPE>(g0, g1, gm, jg, j, nullptr, lo, hi);
+      decode_chunk<TYPE>(g0, g1, gm, jg, j, nullptr, lo, hi);
 #pragma unroll
       for (ushort i = 0; i < 4u; ++i) r0[4u * j + i] = lo[i], r1[4u * j + i] = hi[i];
     }
@@ -557,19 +463,14 @@ kernel void prefill_hc_down_n256_ks(device const uchar *p0 [[buffer(0)]], device
       sum += *(device coherent(device) const float4 *)(tilePart + ulong(k) * 16u * 256u + ulong(r) * 256u + c4 * 4u);
     const float4 x = float4(bfloat4(sum)) * 0.25f;
     *(device bfloat4 *)(Y + ulong(mBase + r) * a.yStride + c4 * 4u) =
-        bfloat4(bfloat(pm2d4::silu(x.x)), bfloat(pm2d4::silu(x.y)),
-                bfloat(pm2d4::silu(x.z)), bfloat(pm2d4::silu(x.w)));
+        bfloat4(bfloat(silu(x.x)), bfloat(silu(x.y)),
+                bfloat(silu(x.z)), bfloat(silu(x.w)));
   }
   if (tid == 0u) atomic_store_explicit(done + tg.y, 0u, memory_order_relaxed);
 }
 
 // ---- Single-SG execution_simdgroup matmul2d(16, 32, 16) kernels (zero TG memory, zero barriers). ----
 namespace psg {
-
-inline ushort2 lane_quad(ushort lane) {
-  return ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
-                 ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
-}
 
 template <uint TYPE> struct SgFmt;
 
@@ -832,7 +733,7 @@ kernel void prefill_shared_gu_silu_sep(device const uchar *gp0 [[buffer(0)]], de
   const uint mBase = tg.y * (TWO ? 32u : 16u);
   if (mBase >= a.rows) return;
   const uint col0 = tg.x * 32u;
-  const ushort2 xy = psg::lane_quad(ushort(lane));
+  const ushort2 xy = lane_quad(ushort(lane));
   const ushort c = xy.x >> 2;
   const uint groups = a.K >> 5, ptile = col0 >> 6;
   const uint prow = (col0 & 63u) + xy.y;
@@ -922,30 +823,30 @@ kernel void prefill_shared_gu_silu_sep(device const uchar *gp0 [[buffer(0)]], de
       const bfloat4 gb = *(threadgroup bfloat4 *)(&tgGate[r0][xy.x + 16u]);
       device bfloat *d = actBf + ulong(mBase + r0) * a.yStride + col0 + xy.x;
       *(device bfloat4 *)d =
-          bfloat4(bfloat(pm2d4::silu(float(ga.x)) * float(bfloat(ac[0]))),
-                  bfloat(pm2d4::silu(float(ga.y)) * float(bfloat(ac[1]))),
-                  bfloat(pm2d4::silu(float(ga.z)) * float(bfloat(ac[2]))),
-                  bfloat(pm2d4::silu(float(ga.w)) * float(bfloat(ac[3]))));
+          bfloat4(bfloat(silu(float(ga.x)) * float(bfloat(ac[0]))),
+                  bfloat(silu(float(ga.y)) * float(bfloat(ac[1]))),
+                  bfloat(silu(float(ga.z)) * float(bfloat(ac[2]))),
+                  bfloat(silu(float(ga.w)) * float(bfloat(ac[3]))));
       *(device bfloat4 *)(d + 16u) =
-          bfloat4(bfloat(pm2d4::silu(float(gb.x)) * float(bfloat(ac[8]))),
-                  bfloat(pm2d4::silu(float(gb.y)) * float(bfloat(ac[9]))),
-                  bfloat(pm2d4::silu(float(gb.z)) * float(bfloat(ac[10]))),
-                  bfloat(pm2d4::silu(float(gb.w)) * float(bfloat(ac[11]))));
+          bfloat4(bfloat(silu(float(gb.x)) * float(bfloat(ac[8]))),
+                  bfloat(silu(float(gb.y)) * float(bfloat(ac[9]))),
+                  bfloat(silu(float(gb.z)) * float(bfloat(ac[10]))),
+                  bfloat(silu(float(gb.w)) * float(bfloat(ac[11]))));
     }
     if (mBase + r1 < a.rows) {
       const bfloat4 ga = *(threadgroup bfloat4 *)(&tgGate[r1][xy.x]);
       const bfloat4 gb = *(threadgroup bfloat4 *)(&tgGate[r1][xy.x + 16u]);
       device bfloat *d = actBf + ulong(mBase + r1) * a.yStride + col0 + xy.x;
       *(device bfloat4 *)d =
-          bfloat4(bfloat(pm2d4::silu(float(ga.x)) * float(bfloat(ac[4]))),
-                  bfloat(pm2d4::silu(float(ga.y)) * float(bfloat(ac[5]))),
-                  bfloat(pm2d4::silu(float(ga.z)) * float(bfloat(ac[6]))),
-                  bfloat(pm2d4::silu(float(ga.w)) * float(bfloat(ac[7]))));
+          bfloat4(bfloat(silu(float(ga.x)) * float(bfloat(ac[4]))),
+                  bfloat(silu(float(ga.y)) * float(bfloat(ac[5]))),
+                  bfloat(silu(float(ga.z)) * float(bfloat(ac[6]))),
+                  bfloat(silu(float(ga.w)) * float(bfloat(ac[7]))));
       *(device bfloat4 *)(d + 16u) =
-          bfloat4(bfloat(pm2d4::silu(float(gb.x)) * float(bfloat(ac[12]))),
-                  bfloat(pm2d4::silu(float(gb.y)) * float(bfloat(ac[13]))),
-                  bfloat(pm2d4::silu(float(gb.z)) * float(bfloat(ac[14]))),
-                  bfloat(pm2d4::silu(float(gb.w)) * float(bfloat(ac[15]))));
+          bfloat4(bfloat(silu(float(gb.x)) * float(bfloat(ac[12]))),
+                  bfloat(silu(float(gb.y)) * float(bfloat(ac[13]))),
+                  bfloat(silu(float(gb.z)) * float(bfloat(ac[14]))),
+                  bfloat(silu(float(gb.w)) * float(bfloat(ac[15]))));
     }
   };
   if (sg == 1u) {
@@ -967,7 +868,7 @@ kernel void prefill_hc_up_mix_sg(device const uchar *p0 [[buffer(0)]], device co
   using F = psg::SgFmt<TYPE>;
   static_assert(F::MG == 1u, "prefill_hc_up_mix_sg requires MG == 1");
   const uint d0 = tg.x * 32u;
-  const ushort2 xy = psg::lane_quad(ushort(lane));
+  const ushort2 xy = lane_quad(ushort(lane));
   const ushort c = xy.x >> 2;
   constexpr uint groups = 8u;
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
@@ -999,27 +900,27 @@ kernel void prefill_hc_up_mix_sg(device const uchar *p0 [[buffer(0)]], device co
       device const bfloat *nr = nBf + ulong(rb + xy.y) * 8192u + col0 + xy.x;
       const float4 nv0 = float4(*(device const bfloat4 *)nr);
       const float4 nv1 = float4(*(device const bfloat4 *)(nr + 16u));
-      mix[0] += nv0.x * pm2d4::sigm(float(bfloat(acc[0])));
-      mix[1] += nv0.y * pm2d4::sigm(float(bfloat(acc[1])));
-      mix[2] += nv0.z * pm2d4::sigm(float(bfloat(acc[2])));
-      mix[3] += nv0.w * pm2d4::sigm(float(bfloat(acc[3])));
-      mix[8] += nv1.x * pm2d4::sigm(float(bfloat(acc[8])));
-      mix[9] += nv1.y * pm2d4::sigm(float(bfloat(acc[9])));
-      mix[10] += nv1.z * pm2d4::sigm(float(bfloat(acc[10])));
-      mix[11] += nv1.w * pm2d4::sigm(float(bfloat(acc[11])));
+      mix[0] += nv0.x * sigm(float(bfloat(acc[0])));
+      mix[1] += nv0.y * sigm(float(bfloat(acc[1])));
+      mix[2] += nv0.z * sigm(float(bfloat(acc[2])));
+      mix[3] += nv0.w * sigm(float(bfloat(acc[3])));
+      mix[8] += nv1.x * sigm(float(bfloat(acc[8])));
+      mix[9] += nv1.y * sigm(float(bfloat(acc[9])));
+      mix[10] += nv1.z * sigm(float(bfloat(acc[10])));
+      mix[11] += nv1.w * sigm(float(bfloat(acc[11])));
     }
     if (rHi) {
       device const bfloat *nr = nBf + ulong(rb + xy.y + 8u) * 8192u + col0 + xy.x;
       const float4 nv0 = float4(*(device const bfloat4 *)nr);
       const float4 nv1 = float4(*(device const bfloat4 *)(nr + 16u));
-      mix[4] += nv0.x * pm2d4::sigm(float(bfloat(acc[4])));
-      mix[5] += nv0.y * pm2d4::sigm(float(bfloat(acc[5])));
-      mix[6] += nv0.z * pm2d4::sigm(float(bfloat(acc[6])));
-      mix[7] += nv0.w * pm2d4::sigm(float(bfloat(acc[7])));
-      mix[12] += nv1.x * pm2d4::sigm(float(bfloat(acc[12])));
-      mix[13] += nv1.y * pm2d4::sigm(float(bfloat(acc[13])));
-      mix[14] += nv1.z * pm2d4::sigm(float(bfloat(acc[14])));
-      mix[15] += nv1.w * pm2d4::sigm(float(bfloat(acc[15])));
+      mix[4] += nv0.x * sigm(float(bfloat(acc[4])));
+      mix[5] += nv0.y * sigm(float(bfloat(acc[5])));
+      mix[6] += nv0.z * sigm(float(bfloat(acc[6])));
+      mix[7] += nv0.w * sigm(float(bfloat(acc[7])));
+      mix[12] += nv1.x * sigm(float(bfloat(acc[12])));
+      mix[13] += nv1.y * sigm(float(bfloat(acc[13])));
+      mix[14] += nv1.z * sigm(float(bfloat(acc[14])));
+      mix[15] += nv1.w * sigm(float(bfloat(acc[15])));
     }
   };
 
@@ -1092,16 +993,13 @@ kernel void prefill_hc_up_mix_sg(device const uchar *p0 [[buffer(0)]], device co
   template [[host_name("prefill_dense_sg2_" #T)]] kernel void prefill_dense_sg2<T>( \
   device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device bfloat*, \
   constant PrefillDenseArgs&, uint2, uint);
-DEF_PDENSE(8)
 DEF_PDENSE(13)
 DEF_PDENSE(14)
-DEF_PDENSE(23)
 DEF_PDENSE(30)
 
 #define DEF_PHC_DOWN(T) template [[host_name("prefill_hc_down_low_" #T)]] kernel void prefill_dense<T, true>( \
   device const uchar*, device const uchar*, device const uchar*, device const bfloat*, device bfloat*, \
   constant PrefillDenseArgs&, uint2, uint);
-DEF_PHC_DOWN(8)
 DEF_PHC_DOWN(30)
 
 #define DEF_PHC_DOWN_KSPLIT(T) template [[host_name("prefill_hc_down_ksplit_" #T)]] kernel void prefill_hc_down_ksplit<T>( \
@@ -1279,8 +1177,8 @@ kernel void prefill_hc_down_low_i8_8(device const uchar *p0 [[buffer(0)]], devic
     if (r >= a.rows) return;
     const float4 x = float4(bfloat4(v)) * 0.25f;
     *(device bfloat4 *)(Y + ulong(r) * a.yStride + col0 + xy.x + cOff) =
-        bfloat4(bfloat(pm2d4::silu(x.x)), bfloat(pm2d4::silu(x.y)),
-                bfloat(pm2d4::silu(x.z)), bfloat(pm2d4::silu(x.w)));
+        bfloat4(bfloat(silu(x.x)), bfloat(silu(x.y)),
+                bfloat(silu(x.z)), bfloat(silu(x.w)));
   };
   st4(xRow + 0u,  0u,  float4(sum0[0], sum0[1], sum0[2], sum0[3]));
   st4(xRow + 0u,  16u, float4(sum0[8], sum0[9], sum0[10], sum0[11]));
@@ -1308,7 +1206,7 @@ kernel void prefill_hc_up_mix_sg2_i8_8(device const uchar *p0 [[buffer(0)]], dev
   if (mBase >= a.rows) return;
   using F = psg::SgFmt<GGML_Q8_0>;
   const uint d0 = tg.x * 32u;
-  const ushort2 xy = psg::lane_quad(ushort(lane));
+  const ushort2 xy = lane_quad(ushort(lane));
   const ushort c = xy.x >> 2;
   constexpr uint groups = 8u;
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
@@ -1340,14 +1238,14 @@ kernel void prefill_hc_up_mix_sg2_i8_8(device const uchar *p0 [[buffer(0)]], dev
       const float sc = nScales[ulong(r) * 256u + gIdx];
       const float4 nv0 = float4(*(device const char4 *)nr) * sc;
       const float4 nv1 = float4(*(device const char4 *)(nr + 16u)) * sc;
-      mix[0] += nv0.x * pm2d4::sigm(float(bfloat(acc[0])));
-      mix[1] += nv0.y * pm2d4::sigm(float(bfloat(acc[1])));
-      mix[2] += nv0.z * pm2d4::sigm(float(bfloat(acc[2])));
-      mix[3] += nv0.w * pm2d4::sigm(float(bfloat(acc[3])));
-      mix[8] += nv1.x * pm2d4::sigm(float(bfloat(acc[8])));
-      mix[9] += nv1.y * pm2d4::sigm(float(bfloat(acc[9])));
-      mix[10] += nv1.z * pm2d4::sigm(float(bfloat(acc[10])));
-      mix[11] += nv1.w * pm2d4::sigm(float(bfloat(acc[11])));
+      mix[0] += nv0.x * sigm(float(bfloat(acc[0])));
+      mix[1] += nv0.y * sigm(float(bfloat(acc[1])));
+      mix[2] += nv0.z * sigm(float(bfloat(acc[2])));
+      mix[3] += nv0.w * sigm(float(bfloat(acc[3])));
+      mix[8] += nv1.x * sigm(float(bfloat(acc[8])));
+      mix[9] += nv1.y * sigm(float(bfloat(acc[9])));
+      mix[10] += nv1.z * sigm(float(bfloat(acc[10])));
+      mix[11] += nv1.w * sigm(float(bfloat(acc[11])));
     }
     if (rHi) {
       const uint r = rb + xy.y + 8u;
@@ -1355,14 +1253,14 @@ kernel void prefill_hc_up_mix_sg2_i8_8(device const uchar *p0 [[buffer(0)]], dev
       const float sc = nScales[ulong(r) * 256u + gIdx];
       const float4 nv0 = float4(*(device const char4 *)nr) * sc;
       const float4 nv1 = float4(*(device const char4 *)(nr + 16u)) * sc;
-      mix[4] += nv0.x * pm2d4::sigm(float(bfloat(acc[4])));
-      mix[5] += nv0.y * pm2d4::sigm(float(bfloat(acc[5])));
-      mix[6] += nv0.z * pm2d4::sigm(float(bfloat(acc[6])));
-      mix[7] += nv0.w * pm2d4::sigm(float(bfloat(acc[7])));
-      mix[12] += nv1.x * pm2d4::sigm(float(bfloat(acc[12])));
-      mix[13] += nv1.y * pm2d4::sigm(float(bfloat(acc[13])));
-      mix[14] += nv1.z * pm2d4::sigm(float(bfloat(acc[14])));
-      mix[15] += nv1.w * pm2d4::sigm(float(bfloat(acc[15])));
+      mix[4] += nv0.x * sigm(float(bfloat(acc[4])));
+      mix[5] += nv0.y * sigm(float(bfloat(acc[5])));
+      mix[6] += nv0.z * sigm(float(bfloat(acc[6])));
+      mix[7] += nv0.w * sigm(float(bfloat(acc[7])));
+      mix[12] += nv1.x * sigm(float(bfloat(acc[12])));
+      mix[13] += nv1.y * sigm(float(bfloat(acc[13])));
+      mix[14] += nv1.z * sigm(float(bfloat(acc[14])));
+      mix[15] += nv1.w * sigm(float(bfloat(acc[15])));
     }
   };
 
