@@ -237,6 +237,9 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
     qsaMasks_ = g.alloc(R * uint64_t(qsaMaskWords_) * 4ull, "pf-qsa-masks");
   }
 
+  // Not in the arena: the CPU fills it while the GPU may run layer 0.
+  pleEntries_ = g.allocScratch(R * kPleBlocks * kPleBlockBytes, "pf-ple-entries");
+
   // Compute max size across 5 mutually-exclusive stage groups: hc, ple, gdn, attn+qsa, moe.
   uint64_t hcOff = 0;
   const uint64_t offNBf = hcOff; hcOff += align256(R * 8192 * 2ull);
@@ -246,7 +249,6 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   const uint64_t offHcPart = hcOff; hcOff += align256(4ull * 1024 * 256 * 4ull);
 
   uint64_t pleOff = 0;
-  const uint64_t offPleIdx = pleOff; pleOff += align256(R * 16 * 4ull);
   const uint64_t offPleRows = pleOff; pleOff += align256(R * 2048 * 2ull);
   const uint64_t offPleK = pleOff; pleOff += align256(R * 8192 * 2ull);
   const uint64_t offPleV = pleOff; pleOff += align256(R * 2048 * 2ull);
@@ -311,7 +313,6 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   lowBf_ = slice(stageArena_, offLowBf);
   hcPart_ = slice(stageArena_, offHcPart);
 
-  pleIdx_ = slice(stageArena_, offPleIdx);
   pleRows_ = slice(stageArena_, offPleRows);
   pleK_ = slice(stageArena_, offPleK);
   pleV_ = slice(stageArena_, offPleV);
@@ -631,14 +632,14 @@ void Prefill::moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine) {
 
 void Prefill::ple(Encoder &enc, uint32_t pos0, uint32_t rows) {
   const LayerWeights &w = eng_.layers[1];
-  PrefillPleArgs pa{};
-  for (int i = 0; i < 3; ++i) pa.mult[i] = eng_.ple.mult[i];
-  for (int i = 0; i < 16; ++i) pa.offset[i] = eng_.ple.offset[i], pa.vocab[i] = eng_.ple.vocab[i];
-  pa.eos = eng_.ple.eos;
-  pa.pos0 = pos0;
-  pa.rows = rows;
-  enc.dispatchThreads("prefill_ple_hash", {allTokens_, pleIdx_}, sz(16, rows), sz(16, 1), &pa, sizeof pa);
-  enc.dispatchThreads("prefill_ple_gather", {eng_.pleTable, pleIdx_, pleRows_}, sz(64, rows), sz(64, 1));
+  const auto *tokens = reinterpret_cast<const uint32_t *>(allTokens_.host) + pos0;
+  const auto back = [&](uint32_t r, uint32_t n) { return pos0 + r >= n ? tokens[int64_t(r) - n] : Engine::kPleNone; };
+  constexpr uint32_t kBatch = 64;
+  dispatch_apply(ceilDiv(rows, kBatch), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b) {
+    for (uint32_t r = uint32_t(b) * kBatch; r < std::min(rows, uint32_t(b + 1) * kBatch); ++r)
+      eng_.pleLookUp(tokens[r], back(r, 1), back(r, 2), pleEntries_.host + uint64_t(r) * kPleBlocks * kPleBlockBytes);
+  });
+  enc.dispatchThreads("prefill_ple_decode", {pleEntries_, pleRows_}, sz(kPleBlocks, rows), sz(kPleBlocks, 1));
   const I8ActViews act{i8Codes_, i8Scales_, i8Terms_};
   dispatchPair(enc, fromDense(w.pleKey), pleK_, 8192u, fromDense(w.pleValue), pleV_, 2048u, pleRows_, rows, 2048u, &act);
   enc.dispatch("prefill_ple_gate",

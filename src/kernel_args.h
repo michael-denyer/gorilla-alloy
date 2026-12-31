@@ -102,14 +102,9 @@ struct HcNormArgs {
   u32 inject;  // compute injection weights
 };
 
-#define kPleNone 0xFFFFFFFFu
-
-struct PleArgs {
-  u64 mult[3];
-  u32 offset[16];
-  u32 vocab[16];
-  u32 eos;
-};
+// A row's PLE entries: 16 heads of 128 values, in blocks of 32 values and kPleBlockBytes.
+#define kPleBlocks 64
+#define kPleBlockBytes 18
 
 // DFlash2 draft (kernels/draft_m2d.metal).
 struct RmsArgs {

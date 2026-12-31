@@ -90,16 +90,6 @@ struct PrefillQsaArgs {
   u32 maskWords;   // uint32 words per row in qsaMasks
 };
 
-struct PrefillPleArgs {
-  u64 mult[3];
-  u32 offset[16];
-  u32 vocab[16];
-  u32 eos;
-  u32 pos0;
-  u32 rows;
-  u32 pad;
-};
-
 struct PrefillHcArgs {
   u32 rows;
   u32 combine;

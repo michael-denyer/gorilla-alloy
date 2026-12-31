@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <sys/mman.h>
 #include <Foundation/Foundation.h>
 
 namespace q4e {
@@ -103,7 +104,7 @@ void buildRouterBf16(Gpu &gpu, LayerWeights &w) {
 
 } // namespace
 
-Engine::~Engine() = default;
+Engine::~Engine() { closing_ = true; }
 
 Engine::Engine(const std::string &gguf, const std::string &metallib, const EngineOptions &options)
     : model_(std::make_unique<GgufModel>(gguf)), repackCache_(std::make_unique<RepackCache>()),
@@ -112,7 +113,17 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   checkDecodeKernels(*gpu_);
   if (options_.globals) {
     embedding = view(model_->tensor("token_embd.weight"));
-    pleTable = view(model_->tensor("per_layer_token_embd.weight"));
+    readAhead_ = std::async(std::launch::async, [this, &table = model_->tensor("per_layer_token_embd.weight")] {
+      constexpr uint64_t kChunk = 64ull << 20;
+      const uint64_t pad = reinterpret_cast<uintptr_t>(table.data) % Gpu::kPage, end = pad + table.bytes;
+      for (uint64_t at = 0; at < end && !closing_; at += kChunk) {
+        const uint8_t *chunk = table.data - pad + at;
+        const uint64_t bytes = std::min(kChunk, end - at);
+        madvise(const_cast<uint8_t *>(chunk), bytes, MADV_WILLNEED);
+        // Maps the pages too, which saves the first lookups a fault each.
+        for (uint64_t i = 0; i < bytes; i += Gpu::kPage) (void)*static_cast<const volatile uint8_t *>(chunk + i);
+      }
+    });
     output = weight("output.weight");
     finalHyper = hyper("output_hc", false);
   }
@@ -296,9 +307,10 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   const auto offs = model_->metaUs("qwen4exp.ple.head_offsets");
   const auto vocab = model_->metaUs("qwen4exp.ple.head_vocab_sizes");
   if (mult.size() != 3 || offs.size() != 16 || vocab.size() != 16) throw std::runtime_error("unexpected PLE hash metadata");
-  for (int i = 0; i < 3; ++i) ple.mult[i] = mult[i];
-  for (int i = 0; i < 16; ++i) ple.offset[i] = uint32_t(offs[i]), ple.vocab[i] = uint32_t(vocab[i]);
-  ple.eos = model_->hasMeta("qwen4exp.ple.eos_token_id") ? uint32_t(model_->metaU("qwen4exp.ple.eos_token_id")) : 248044;
+  ple_.table = model_->tensor("per_layer_token_embd.weight").data;
+  for (int i = 0; i < 3; ++i) ple_.mult[i] = mult[i];
+  for (int i = 0; i < 16; ++i) ple_.offset[i] = uint32_t(offs[i]), ple_.vocab[i] = uint32_t(vocab[i]);
+  ple_.eos = model_->hasMeta("qwen4exp.ple.eos_token_id") ? uint32_t(model_->metaU("qwen4exp.ple.eos_token_id")) : 248044;
 
   const uint32_t ggufCtx = model_->hasMeta("qwen4exp.context_length")
                                ? uint32_t(model_->metaU("qwen4exp.context_length"))
@@ -331,7 +343,6 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   const uint32_t R = kMaxRows;
   auto f = [&](uint64_t n, const char *label) { return gpu_->alloc(n * 4, label); };
   s.tokens = f(R, "tokens");
-  s.before = f(2 * R, "before");
   s.streams = f(R * 8192, "streams");
   static_assert(kMaxRows >= 16); // dense_m2d_hc_down_low loads kM = 8 (ROW8) or 16 (ROW16) rows directly
   s.n = gpu_->alloc(uint64_t(R) * 8192 * 2, "n");
@@ -352,7 +363,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   s.routeDone = f(1, "route-done");
   s.expActBf16 = gpu_->alloc(uint64_t(R) * 9 * 512 * 2, "exp-act-bf16");
   s.expOutBf16 = gpu_->alloc(uint64_t(R) * 9 * kHidden * 2, "exp-out-bf16");
-  s.pleIdx = f(R * 16, "ple-idx");
+  s.pleEntries = gpu_->alloc(R * kPleBlocks * kPleBlockBytes, "ple-entries");
   s.pleRows = f(R * 2048, "ple-rows");
   s.pleK = f(R * 8192, "ple-k");
   s.pleV = f(R * kHidden, "ple-v");

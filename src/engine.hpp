@@ -6,6 +6,8 @@
 #include "kernel_args.h"
 
 #include <array>
+#include <atomic>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -75,7 +77,7 @@ struct LayerState {
 
 // Step scratch for up to kMaxRows rows.
 struct Scratch {
-  BufView tokens, before;
+  BufView tokens;
   BufView streams, n, w0, w1, hcWPart, hcDone, lowBf16, xBf16, branch;
   BufView m2dPartials, m2dCounters; // single-pass K-split scratch for dense_m2d
   BufView P, BA, hOutBf16;          // GDN
@@ -92,7 +94,8 @@ struct Scratch {
   // layer's router logits and routed slots (moe), kept through the step.
   BufView routerLogits, ids, routeWeights, groups, routeDone;
   BufView expActBf16, expOutBf16;
-  BufView pleIdx, pleRows, pleK, pleV, pleCin, pleGated, pleHist;
+  BufView pleEntries; // the PLE table entries of each row, as in the GGUF
+  BufView pleRows, pleK, pleV, pleCin, pleGated, pleHist;
   BufView logits, argmax;
   BufView captures; // [rows][5][2048]: the mixer mix of layers 20, 24, 28, 32, 36, the draft's features
 };
@@ -174,8 +177,11 @@ public:
   void gdn(Encoder &enc, uint32_t L, uint32_t rows);
   void attention(Encoder &enc, uint32_t L, uint32_t rows);
   void moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine = false);
-  void pleHash(Encoder &enc, uint32_t rows);
-  void pleFromIdx(Encoder &enc, uint32_t rows); // gather through the head
+  void ple(Encoder &enc, uint32_t rows);
+  // Copies a token's kPleBlocks blocks of the PLE table to `out`. back1 and back2 are the tokens before it, or kPleNone
+  // before the start of the text. The CPU does this because the GPU would hold the whole 11.5 GB table in memory.
+  void pleLookUp(uint32_t token, uint32_t back1, uint32_t back2, uint8_t *out) const;
+  static constexpr uint32_t kPleNone = 0xFFFFFFFFu;
   void head(Encoder &enc, uint32_t rows, bool fuseMoeCombine = false);
 
   GgufModel &model() { return *model_; }
@@ -190,18 +196,27 @@ public:
   std::vector<LayerWeights> layers;
   std::vector<LayerState> state;
   HyperWeights finalHyper;
-  BufView embedding, pleTable;
+  BufView embedding;
   Weight output;
-  PleArgs ple{};
   Scratch s;
   BufView invFreq; // RoPE inverse frequencies [32]
 
 private:
+  // The PLE hash and its table, IQ4_NL rows of 128 values in the mapped file.
+  struct {
+    const uint8_t *table = nullptr;
+    uint64_t mult[3];
+    uint32_t offset[16], vocab[16], eos;
+  } ple_{};
   HyperWeights hyper(const std::string &stem, bool inject);
   void bindLayer(uint32_t L);
   std::unique_ptr<GgufModel> model_;
   std::unique_ptr<RepackCache> repackCache_;
   std::unique_ptr<Gpu> gpu_;
+  // Brings the PLE table into the file cache, as each entry read from disk takes 0.1 ms. Declared after model_, so that it
+  // ends before the file is unmapped.
+  std::future<void> readAhead_;
+  std::atomic<bool> closing_{false};
   EngineOptions options_;
   std::vector<uint32_t> history_, pending_, folded_;
   uint32_t maxContext_ = kDefaultMaxContext, maxQsaBlocks_ = 0, maxQsaMaskWords_ = 0;

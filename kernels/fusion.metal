@@ -397,25 +397,6 @@ kernel void attn_combine_f4(device const float *part [[buffer(0)]], device const
   outBf4[lane * 2 + 1] = b1;
 }
 
-// 16 row ids per row from the token and the two before it, one 64-bit modulo a thread.
-// Grid: (16, rows), threads (16, 1).
-kernel void ple_hash_par(device const uint *tokens [[buffer(0)]], device const uint *before [[buffer(1)]],
-                         device uint *idx [[buffer(2)]], constant PleArgs &a [[buffer(3)]],
-                         uint2 gid [[thread_position_in_grid]]) {
-  const uint g = gid.x, row = gid.y;
-  ulong c[3];
-  c[0] = tokens[row];
-  bool cut = false;
-  for (uint back = 1; back <= 2; ++back) {
-    const uint prev = before[row * 2 + back - 1];
-    cut = cut || prev == kPleNone || prev == a.eos;
-    c[back] = cut ? a.eos : prev;
-  }
-  const ulong h2 = (c[0] * a.mult[0]) ^ (c[1] * a.mult[1]);
-  const ulong h = g < 8 ? h2 : (h2 ^ (c[2] * a.mult[2]));
-  idx[row * 16 + g] = uint(h % a.vocab[g]) + a.offset[g];
-}
-
 // Vectorized argmax over vocab (must be a multiple of 4), ties to lowest id.
 kernel void argmax_rows_v4(device const float *logits [[buffer(0)]], device uint *out [[buffer(1)]],
                            constant uint &vocab [[buffer(2)]], uint row [[threadgroup_position_in_grid]],

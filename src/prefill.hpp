@@ -73,7 +73,7 @@ private:
   BufView routerLogits_, ids_, routeW_, sharedGate_;
   BufView expSlots_, expSlotRows_, tileBuf_;
   BufView expActBf_, expOutBf_, sharedActBf_, sharedOutBf_;
-  BufView pleIdx_, pleRows_, pleK_, pleV_, pleCin_, pleGated_;
+  BufView pleEntries_, pleRows_, pleK_, pleV_, pleCin_, pleGated_;
   BufView i8Act_, i8Codes_, i8Scales_, i8Terms_;
   BufView captures_;
   BufView kdHeadBuf_; // lazily allocated on first extract() call

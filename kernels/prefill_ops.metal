@@ -2,6 +2,7 @@
 #pragma clang fp reassociate(off)
 #include <metal_stdlib>
 #include "prefill_args.h"
+#include "../src/kernel_args.h"
 #include "../src/types.h"
 using namespace metal;
 
@@ -10,7 +11,6 @@ constant constexpr uint kPHidden = 2048u;
 constant constexpr uint kPWidth = kPStreams * kPHidden;
 constant constexpr float kPEps = 1e-6f;
 constant constexpr float kPLog2e = 1.44269504089f;
-constant constexpr uint kPleNoneP = 0xFFFFFFFFu;
 
 inline float p_sigm(float x) { return 1.f / (1.f + fast::exp2(-kPLog2e * x)); }
 inline float p_silu(float x) { return x / (1.f + fast::exp2(-kPLog2e * x)); }
@@ -453,36 +453,15 @@ kernel void prefill_capture_rows(device const bfloat *xBf [[buffer(0)]], device 
   ((device float4 *)(captures + (ulong(row) * 5u + slot) * kPHidden))[d4] = float4(v);
 }
 
-// PLE hash for a contiguous chunk of `rows` tokens starting at position `pos0`.
-// `allTokens` contains the entire prompt up to pos0 + rows.
-// Grid: (16, rows), group: (16, 1).
-kernel void prefill_ple_hash(device const uint *allTokens [[buffer(0)]], device uint *idx [[buffer(1)]],
-                             constant PrefillPleArgs &a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
-  const uint g = gid.x, row = gid.y;
-  const int p = int(a.pos0 + row);
-  ulong c[3];
-  c[0] = allTokens[p];
-  bool cut = false;
-  for (uint back = 1u; back <= 2u; ++back) {
-    const int bp = p - int(back);
-    const uint prev = bp >= 0 ? allTokens[bp] : kPleNoneP;
-    cut = cut || prev == kPleNoneP || prev == a.eos;
-    c[back] = cut ? a.eos : prev;
-  }
-  const ulong h2 = (c[0] * a.mult[0]) ^ (c[1] * a.mult[1]);
-  const ulong h3 = h2 ^ (c[2] * a.mult[2]);
-  idx[row * 16u + g] = uint((g < 8u ? h2 : h3) % a.vocab[g]) + a.offset[g];
-}
-
-// Gather IQ4_NL rows of 128 directly into bfloat pleRows [rows][2048].
-// Grid: (64, rows), group: (64, 1).
-kernel void prefill_ple_gather(device const uchar *table [[buffer(0)]], device const uint *idx [[buffer(1)]],
-                               device bfloat *r [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
-  const uint head = gid.x >> 2, blk = gid.x & 3u, row = gid.y;
-  device const uchar *b = table + ulong(idx[row * 16u + head]) * 72u + 18u * blk;
+// Decodes a chunk's IQ4_NL PLE entries into bfloat pleRows [rows][2048].
+// Grid: (kPleBlocks, rows), group: (kPleBlocks, 1).
+kernel void prefill_ple_decode(device const uchar *entries [[buffer(0)]], device bfloat *r [[buffer(1)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+  const uint block = gid.y * kPleBlocks + gid.x;
+  device const uchar *b = entries + block * kPleBlockBytes;
   const float d = float(as_type<half>(ushort(b[0] | (b[1] << 8))));
   const char kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-  device bfloat *o = r + ulong(row) * kPHidden + head * 128u + blk * 32u;
+  device bfloat *o = r + block * 32u;
   for (uint j = 0; j < 16u; ++j) {
     o[j] = bfloat(d * float(kv[b[2u + j] & 0xFu]));
     o[j + 16u] = bfloat(d * float(kv[b[2u + j] >> 4]));
