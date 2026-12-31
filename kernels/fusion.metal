@@ -1,6 +1,7 @@
 // Kernels around the matrix products: the hyper-connection norms, attention decode and combine, the PLE hash and argmax.
 #include <metal_stdlib>
 #include "common.h"
+#include "kv_layout.h"
 #include "../src/kernel_args.h"
 using namespace metal;
 
@@ -268,13 +269,17 @@ inline void attn_decode_gqa8_impl(device const float *qIn, device const char *kC
     const uint n = min(8u, end + 1 - base);
     if (sg < n) {
       const ulong slot = slotOf(base + sg);
-      const ulong kvOff = (slot * 2 + kh) * 64;
-      device const char4 *kc4 = (device const char4 *)kCodes + kvOff;
-      device const char4 *vc4 = (device const char4 *)vCodes + kvOff;
-      kTile[sg * 64 + lane * 2] = kc4[lane * 2];
-      kTile[sg * 64 + lane * 2 + 1] = kc4[lane * 2 + 1];
-      vTile[sg * 64 + lane * 2] = vc4[lane * 2];
-      vTile[sg * 64 + lane * 2 + 1] = vc4[lane * 2 + 1];
+      const ulong bBase = (ulong(slot >> 2) * 2u + kh) * 1024u + (lane >> 2) * 128u + (lane & 3u) * 4u + (slot & 3u);
+      char kv[8], vv[8];
+#pragma unroll
+      for (uint y = 0u; y < 8u; ++y) {
+        kv[y] = kCodes[bBase + y * 16u];
+        vv[y] = vCodes[bBase + y * 16u];
+      }
+      kTile[sg * 64 + lane * 2] = char4(kv[0], kv[1], kv[2], kv[3]);
+      kTile[sg * 64 + lane * 2 + 1] = char4(kv[4], kv[5], kv[6], kv[7]);
+      vTile[sg * 64 + lane * 2] = char4(vv[0], vv[1], vv[2], vv[3]);
+      vTile[sg * 64 + lane * 2 + 1] = char4(vv[4], vv[5], vv[6], vv[7]);
       if (lane == 0) {
         kSc[sg] = kScales[slot * 2 + kh] * 0.0625f;
         vSc[sg] = vScales[slot * 2 + kh];
