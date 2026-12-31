@@ -2,7 +2,6 @@
 // as the eight half weights that one lane of a cooperative tensor holds.
 #pragma once
 #include <metal_stdlib>
-#include "../src/quant_tables.h"
 #include "../src/types.h"
 using namespace metal;
 

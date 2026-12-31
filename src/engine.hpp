@@ -6,10 +6,9 @@
 #include "kernel_args.h"
 
 #include <array>
-#include <atomic>
-#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace q4e {
@@ -212,8 +211,7 @@ private:
   std::unique_ptr<Gpu> gpu_;
   // Brings the PLE table into the file cache, as each entry read from disk takes 0.1 ms. Declared after model_, so that it
   // ends before the file is unmapped.
-  std::future<void> readAhead_;
-  std::atomic<bool> closing_{false};
+  std::jthread readAhead_;
   EngineOptions options_;
   std::vector<uint32_t> history_, pending_, folded_;
   uint32_t maxContext_ = kDefaultMaxContext, maxQsaBlocks_ = 0, maxQsaMaskWords_ = 0;

@@ -517,7 +517,7 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
       float gate = 0.f;
       for (uint k = 0; k < 8u; ++k) gate += sgScratch[k];
       ids[tg * 9u + 8u] = kM2dSharedExpert;
-      weights[tg * 9u + 8u] = 1.f / (1.f + fast::exp2(-kLog2e * gate));
+      weights[tg * 9u + 8u] = sigm(gate);
     }
   }
 
