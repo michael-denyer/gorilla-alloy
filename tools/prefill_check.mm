@@ -2,6 +2,7 @@
 // check the chunked path takes the 16-row path's experts at every layer, so that only rounding separates the two:
 // without that, one near tie between two experts changes everything after it. The limits are about twice what LICENSE
 // gives; another text can exceed them, on a few tokens that rounding changes a lot.
+#include "../kernels/kv_layout.h"
 #include "../src/dequant.hpp"
 #include "../src/encoder.hpp"
 #include "../src/engine.hpp"
@@ -49,12 +50,12 @@ std::vector<float> bf16Floats(const uint8_t *bytes, size_t n) {
   return out;
 }
 
-// [nTok][2][256] int8 codes, each group of 256 with its scale.
+// The cached keys or values [nTok][2][256] (kernels/kv_layout.h), each group of 256 with its scale.
 std::vector<float> cached(BufView codes, BufView scales, uint32_t nTok) {
   const auto *c = reinterpret_cast<const int8_t *>(codes.host);
   const auto *s = reinterpret_cast<const float *>(scales.host);
   std::vector<float> out(size_t(nTok) * 512);
-  for (size_t i = 0; i < out.size(); ++i) out[i] = c[i] * s[i / 256];
+  for (uint32_t i = 0; i < out.size(); ++i) out[i] = c[kv_blk_byte(i / 512, i / 256 % 2, i % 256)] * s[i / 256];
   return out;
 }
 

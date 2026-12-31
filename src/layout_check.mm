@@ -3,6 +3,7 @@
 #include "dense_m2d_pack.hpp"
 #include "dequant.hpp"
 #include "encoder.hpp"
+#include "../kernels/kv_layout.h"
 #include "../kernels/prefill_args.h"
 
 #include <algorithm>
@@ -273,7 +274,7 @@ void probePrefillAttention(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<Ke
       float s[T], m = -INFINITY, l = 0;
       for (uint32_t t = 0; t <= last; ++t) {
         double sum = 0;
-        for (uint32_t i = 0; i < D; ++i) sum += double(qc[at * D + i]) * kc[(t * KVH + kh) * D + i];
+        for (uint32_t i = 0; i < D; ++i) sum += double(qc[at * D + i]) * kc[kv_blk_byte(t, kh, i)];
         s[t] = float(sum) * qs[at] * ks[t * KVH + kh] * 0.0625f;
         m = std::max(m, s[t]);
       }
@@ -283,7 +284,7 @@ void probePrefillAttention(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<Ke
       }
       for (uint32_t i = 0; i < D; ++i) {
         double o = 0;
-        for (uint32_t t = 0; t <= last; ++t) o += double(roundBf16(s[t] * vs[t * KVH + kh])) * vc[(t * KVH + kh) * D + i];
+        for (uint32_t t = 0; t <= last; ++t) o += double(roundBf16(s[t] * vs[t * KVH + kh])) * vc[kv_blk_byte(t, kh, i)];
         const float gate = qRaw[(r * QH + h) * 2 * D + D + i];
         p.expected[(r * QH + h) * D + i] = roundBf16(roundBf16(float(o) / l) / (1.0f + std::exp(-gate)));
       }
