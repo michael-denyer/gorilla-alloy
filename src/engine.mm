@@ -114,8 +114,9 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
     repacks.push_back({w.t->name + ":m2d", shape, type,
                        [&w, shape](BufView buf) { w.m2d = {buf, shape.p1Off, shape.metaOff}; },
                        (tiles + tilesPerPart - 1) / tilesPerPart, [=, &w](uint8_t *to, uint32_t part) {
-                         denseM2dPackTileRange(type, w.t->data, to, shape.p1Off, shape.metaOff, w.K, w.N, w.rowBytes,
-                                               part * tilesPerPart, std::min(tiles, (part + 1) * tilesPerPart));
+                         denseM2dPackTileRange(type, w.t->data, to, to + shape.p1Off, to + shape.metaOff, w.K,
+                                               w.rowBytes, part * tilesPerPart,
+                                               std::min(tiles, (part + 1) * tilesPerPart));
                        }});
   };
   const auto addHyperM2d = [&](HyperWeights &h) {

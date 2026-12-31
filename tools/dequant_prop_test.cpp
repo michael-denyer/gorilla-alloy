@@ -271,9 +271,12 @@ void testDenseM2dPack(std::mt19937_64 &rng) {
 
     const auto [total, p1Off, metaOff] = denseM2dShape(ty, K, N);
     std::vector<uint8_t> full(total, 0), split(total, 0);
-    denseM2dPackTileRange(ty, src.data(), full.data(), p1Off, metaOff, K, N, rowStride, 0, N / 64);
-    denseM2dPackTileRange(ty, src.data(), split.data(), p1Off, metaOff, K, N, rowStride, 0, 1);
-    denseM2dPackTileRange(ty, src.data(), split.data(), p1Off, metaOff, K, N, rowStride, 1, N / 64);
+    denseM2dPackTileRange(ty, src.data(), full.data(), full.data() + p1Off, full.data() + metaOff, K,
+                          rowStride, 0, N / 64);
+    denseM2dPackTileRange(ty, src.data(), split.data(), split.data() + p1Off, split.data() + metaOff, K,
+                          rowStride, 0, 1);
+    denseM2dPackTileRange(ty, src.data(), split.data(), split.data() + p1Off, split.data() + metaOff, K,
+                          rowStride, 1, N / 64);
     if (full != split) fail("denseM2dPackTileRange split != full", typeName(GgmlType(ty)));
 
     // Exact inverse unpack.
@@ -383,12 +386,15 @@ void testDenseM2dPack(std::mt19937_64 &rng) {
   }
 }
 
+// Element k (0..7) of chunk c (0..3) of a 32-weight group: 4c..4c+3, then 16+4c..16+4c+3.
+constexpr uint32_t chunkElem(uint32_t c, uint32_t k) { return (k < 4u ? 0u : 12u) + 4u * c + k; }
+
 void testMoeNativePack(std::mt19937_64 &rng) {
   bool seen[32]{};
   for (uint32_t c = 0; c < 4; ++c)
     for (uint32_t k = 0; k < 8; ++k) {
-      const uint32_t e = moeChunkElem(c, k);
-      if (e >= 32 || seen[e]) fail("moeChunkElem not a bijection");
+      const uint32_t e = chunkElem(c, k);
+      if (e >= 32 || seen[e]) fail("chunkElem not a bijection");
       seen[e] = true;
     }
 
@@ -492,7 +498,7 @@ void testMoeNativePack(std::mt19937_64 &rng) {
                 const uint8_t *w1 = p1Tile + gr * 4;
                 for (uint32_t c = 0; c < 4; ++c) {
                   for (uint32_t p = 0; p < 4; ++p) {
-                    const uint32_t e0 = moeChunkElem(c, 2 * p), e1 = moeChunkElem(c, 2 * p + 1);
+                    const uint32_t e0 = chunkElem(c, 2 * p), e1 = chunkElem(c, 2 * p + 1);
                     qs[e0] |= uint8_t(((w0[c] >> (4 * p)) & 0xFu) << nibShift);
                     qs[e1] |= uint8_t(((w0[c] >> (16 + 4 * p)) & 0xFu) << nibShift);
                     qh[e0] |= uint8_t(((w1[c] >> (2 * p)) & 1u) << j);
@@ -516,7 +522,7 @@ void testMoeNativePack(std::mt19937_64 &rng) {
                 const auto *w1 = reinterpret_cast<const uint16_t *>(p1Tile + gr * 8);
                 for (uint32_t c = 0; c < 4; ++c) {
                   for (uint32_t p = 0; p < 4; ++p) {
-                    const uint32_t e0 = moeChunkElem(c, 2 * p), e1 = moeChunkElem(c, 2 * p + 1);
+                    const uint32_t e0 = chunkElem(c, 2 * p), e1 = chunkElem(c, 2 * p + 1);
                     ql[e0] |= uint8_t(((w0[c] >> (4 * p)) & 0xFu) << lShift);
                     ql[e1] |= uint8_t(((w0[c] >> (16 + 4 * p)) & 0xFu) << lShift);
                     qh[e0] |= uint8_t(((w1[c] >> (4 * p)) & 3u) << hShift);
@@ -537,8 +543,8 @@ void testMoeNativePack(std::mt19937_64 &rng) {
                 };
                 for (uint32_t c = 0; c < 4; ++c)
                   for (uint32_t p = 0; p < 4; ++p) {
-                    putIdx(moeChunkElem(c, 2 * p), w0[4 * c + p] & 0xFu);
-                    putIdx(moeChunkElem(c, 2 * p + 1), w0[4 * c + p] >> 4);
+                    putIdx(chunkElem(c, 2 * p), w0[4 * c + p] & 0xFu);
+                    putIdx(chunkElem(c, 2 * p + 1), w0[4 * c + p] >> 4);
                   }
               }
             }

@@ -147,7 +147,8 @@ DenseProbeMatrix denseProbeMatrix(Gpu &gpu, GgmlType type, uint32_t K, uint32_t 
   const Tensor t{"layout probe", {K, N}, type, 0, 0, blocks.size(), blocks.data()};
   const PlaneShape s = denseM2dShape(uint32_t(type), K, N);
   const DenseM2d m2d{probeBuffer(gpu, s.bytes), s.p1Off, s.metaOff};
-  denseM2dPackTileRange(uint32_t(type), blocks.data(), m2d.buf.host, s.p1Off, s.metaOff, K, N, t.rowBytes(), 0, N / 64);
+  uint8_t *to = m2d.buf.host;
+  denseM2dPackTileRange(uint32_t(type), blocks.data(), to, to + s.p1Off, to + s.metaOff, K, t.rowBytes(), 0, N / 64);
   return {m2d, dequantized(type, blocks, N, K)};
 }
 

@@ -1,5 +1,5 @@
-// Lossless native tile-of-64 plane repacks for routed IQ experts
-// (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S) and shared experts (Q5_K, Q6_K, IQ4_XS).
+// Lossless native tile-of-64 plane repacks for routed IQ experts (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S). The shared experts'
+// planes (Q5_K, Q6_K, IQ4_XS) are those of dense_m2d_pack.hpp.
 //
 // Each [K, N, E] tensor (E=1 for 2D shared experts, N % 64 == 0, K % 256 == 0,
 // G = K / 32 groups, U = K / 256 super-blocks, T = 64 rows per plane tile):
@@ -8,10 +8,6 @@
 //     - IQ2_S   (22): P0=8 (interleaved qs,signs), P1=2 (qh, sc), Meta=2 (d)            ->  82 B/256
 //     - IQ3_XXS (18): P0=8 (qs[8]),                P1=4 (aux[4]), Meta=2 (d)            ->  98 B/256
 //     - IQ3_S   (21): P0=12 (qs[8], signs[4]),     P1=1 (qh),     Meta=6 (d, scales[4]) -> 110 B/256
-//   Shared dense formats (chunk-order, lane c holds elements 4c..4c+3 and 16+4c..16+4c+3):
-//     - Q5_K    (13): P0=16 (lo4 pairs),       P1=4 (5th bit), Meta=16 (d,dmin,sc)  -> 176 B/256
-//     - Q6_K    (14): P0=16 (lo4 pairs),       P1=8 (hi2),     Meta=20 (sc[16],d,0) -> 212 B/256
-//     - IQ4_XS  (23): P0=16 (4b idx bytes),    P1=0,           Meta=8 (d,sh,sl)     -> 136 B/256
 //
 // Plane layout (contiguous per 64-row tile, sequential in K group):
 //   p0:   [E][N / 64][G][64][P0]
@@ -63,10 +59,10 @@ inline MoePlaneSpec moePlaneSpec(GgmlType t) {
     case GgmlType::IQ2_S:   return {8, 2, 2};
     case GgmlType::IQ3_XXS: return {8, 4, 2};
     case GgmlType::IQ3_S:   return {12, 1, 6};
-    case GgmlType::Q5_K:    return {16, 4, 16};
-    case GgmlType::Q6_K:    return {16, 8, 20};
-    case GgmlType::IQ4_XS:  return {16, 0, 8};
-    default:                return {0, 0, 0};
+    default: {
+      const DenseM2dLayout dense = denseM2dLayout(uint32_t(t));
+      return {dense.p0Bytes, dense.p1Bytes, dense.metaBytes};
+    }
   }
 }
 
@@ -81,12 +77,6 @@ inline PlaneShape moeM2dShape(const Tensor &t) {
   return s;
 }
 
-// Element index within a 32-group for chunk c (0..3), position k (0..7):
-// k=0..3 -> 4c..4c+3; k=4..7 -> 16+4c..16+4c+3.
-inline constexpr uint32_t moeChunkElem(uint32_t c, uint32_t k) {
-  return (k < 4u) ? (4u * c + k) : (16u + 4u * c + (k - 4u));
-}
-
 inline void repackMoeNativeRange(const Tensor &t, uint8_t *p0Base, uint8_t *p1Base, uint8_t *metaBase,
                                  uint32_t eBegin, uint32_t eEnd) {
   const uint32_t K = uint32_t(t.dims[0]), N = uint32_t(t.dims[1]);
@@ -94,6 +84,10 @@ inline void repackMoeNativeRange(const Tensor &t, uint8_t *p0Base, uint8_t *p1Ba
   const uint64_t rowBytes = t.rowBytes(), expertBytes = rowBytes * N;
   const MoePlaneSpec sp = moePlaneSpec(t.type);
   const uint32_t ty = uint32_t(t.type);
+  if (isMoeSharedType(t.type)) {
+    denseM2dPackTileRange(ty, t.data, p0Base, p1Base, metaBase, K, rowBytes, eBegin * tilesPerExp, eEnd * tilesPerExp);
+    return;
+  }
 
   for (uint32_t e = eBegin; e < eEnd; ++e) {
     const uint8_t *expSrc = t.data + uint64_t(e) * expertBytes;
@@ -148,78 +142,6 @@ inline void repackMoeNativeRange(const Tensor &t, uint8_t *p0Base, uint8_t *p1Ba
               std::memcpy(d0, b + 2 + 8 * j, 8);
               std::memcpy(d0 + 8, b + 74 + 4 * j, 4);
               p1Tile[gr] = b[66 + j];
-            }
-          } else if (ty == 13u) { // Q5_K: 176 B = d[2], dmin[2], sc[12], qh[32], qs[128]
-            const uint8_t *b = row + 176ull * u;
-            std::memcpy(md, b, 16);
-            const uint8_t *qh = b + 16;
-            for (uint32_t j = 0; j < 8; ++j) {
-              const uint64_t gr = uint64_t(u * 8 + j) * 64 + lr;
-              const uint8_t *qs = b + 48 + (j >> 1) * 32;
-              const uint32_t nibShift = 4u * (j & 1u);
-              auto *w0 = reinterpret_cast<uint32_t *>(p0Tile + gr * 16);
-              uint8_t *w1 = p1Tile + gr * 4;
-              for (uint32_t c = 0; c < 4; ++c) {
-                uint32_t word = 0;
-                uint8_t hb = 0;
-                for (uint32_t p = 0; p < 4; ++p) {
-                  const uint32_t e0 = moeChunkElem(c, 2 * p), e1 = moeChunkElem(c, 2 * p + 1);
-                  const uint32_t q0 = (qs[e0] >> nibShift) & 0xFu;
-                  const uint32_t q1 = (qs[e1] >> nibShift) & 0xFu;
-                  word |= (q0 << (4 * p)) | (q1 << (16 + 4 * p));
-                  hb |= uint8_t((((qh[e0] >> j) & 1u) << (2 * p)) | (((qh[e1] >> j) & 1u) << (2 * p + 1)));
-                }
-                w0[c] = word;
-                w1[c] = hb;
-              }
-            }
-          } else if (ty == 14u) { // Q6_K: 210 B = ql[128], qh[64], sc[16], d[2]
-            const uint8_t *b = row + 210ull * u;
-            std::memcpy(md, b + 192, 16);
-            md[16] = b[208];
-            md[17] = b[209];
-            md[18] = 0;
-            md[19] = 0;
-            for (uint32_t j = 0; j < 8; ++j) {
-              const uint64_t gr = uint64_t(u * 8 + j) * 64 + lr;
-              const uint32_t hb = j >> 2, qtr = j & 3u;
-              const uint8_t *ql = b + 64 * hb + 32 * (qtr & 1u);
-              const uint8_t *qh = b + 128 + 32 * hb;
-              const uint32_t lShift = 4u * (qtr >> 1), hShift = 2u * qtr;
-              auto *w0 = reinterpret_cast<uint32_t *>(p0Tile + gr * 16);
-              auto *w1 = reinterpret_cast<uint16_t *>(p1Tile + gr * 8);
-              for (uint32_t c = 0; c < 4; ++c) {
-                uint32_t word = 0;
-                uint16_t hw = 0;
-                for (uint32_t p = 0; p < 4; ++p) {
-                  const uint32_t e0 = moeChunkElem(c, 2 * p), e1 = moeChunkElem(c, 2 * p + 1);
-                  const uint32_t l0 = (ql[e0] >> lShift) & 0xFu;
-                  const uint32_t l1 = (ql[e1] >> lShift) & 0xFu;
-                  const uint32_t h0 = (qh[e0] >> hShift) & 3u;
-                  const uint32_t h1 = (qh[e1] >> hShift) & 3u;
-                  word |= (l0 << (4 * p)) | (l1 << (16 + 4 * p));
-                  hw |= uint16_t((h0 << (4 * p)) | (h1 << (4 * p + 2)));
-                }
-                w0[c] = word;
-                w1[c] = hw;
-              }
-            }
-          } else { // IQ4_XS (23): 136 B = d[2], sh[2], sl[4], qs[128]
-            const uint8_t *b = row + 136ull * u;
-            std::memcpy(md, b, 8);
-            for (uint32_t j = 0; j < 8; ++j) {
-              const uint64_t gr = uint64_t(u * 8 + j) * 64 + lr;
-              const uint8_t *qs = b + 8 + 16 * j;
-              uint8_t *w0 = p0Tile + gr * 16;
-              auto getIdx = [qs](uint32_t e) -> uint8_t {
-                return (e < 16u) ? uint8_t(qs[e] & 0xFu) : uint8_t(qs[e - 16u] >> 4);
-              };
-              for (uint32_t c = 0; c < 4; ++c) {
-                for (uint32_t p = 0; p < 4; ++p) {
-                  const uint32_t e0 = moeChunkElem(c, 2 * p), e1 = moeChunkElem(c, 2 * p + 1);
-                  w0[4 * c + p] = uint8_t(getIdx(e0) | (getIdx(e1) << 4));
-                }
-              }
             }
           }
         }

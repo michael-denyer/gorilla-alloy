@@ -88,7 +88,8 @@ void shaUpdatePackers(CC_SHA256_CTX &ctx) {
   };
   for (GgmlType ty : {GgmlType::Q8_0, GgmlType::IQ4_XS, GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::BF16}) {
     t.type = ty;
-    denseM2dPackTileRange(uint32_t(ty), src.data(), dst.data(), kPlane, 2 * kPlane, K, N, t.rowBytes(), 0, N / 64);
+    denseM2dPackTileRange(uint32_t(ty), src.data(), dst.data(), dst.data() + kPlane, dst.data() + 2 * kPlane, K,
+                          t.rowBytes(), 0, N / 64);
     update();
   }
   for (GgmlType ty : {GgmlType::IQ2_XS, GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::Q5_K,

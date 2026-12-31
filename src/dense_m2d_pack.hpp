@@ -66,14 +66,10 @@ inline bool denseM2dSupported(uint32_t type, uint32_t K, uint32_t N) {
   return L.p0Bytes != 0 && (N % 64 == 0) && (K % 256 == 0);
 }
 
-inline void denseM2dPackTileRange(uint32_t type, const uint8_t *src, uint8_t *dst, uint64_t p1Off, uint64_t metaOff,
-                                  uint32_t K, uint32_t N, uint64_t rowBytes, uint32_t tBegin, uint32_t tEnd) {
-  (void)N;
+inline void denseM2dPackTileRange(uint32_t type, const uint8_t *src, uint8_t *plane0, uint8_t *plane1, uint8_t *meta,
+                                  uint32_t K, uint64_t rowBytes, uint32_t tBegin, uint32_t tEnd) {
   const uint32_t G = K / 32;
   const uint32_t S = G / 8;
-  uint8_t *plane0 = dst;
-  uint8_t *plane1 = dst + p1Off;
-  uint8_t *meta = dst + metaOff;
 
   if (type == GGML_Q8_0) {
     for (uint32_t pt = tBegin; pt < tEnd; ++pt) {
