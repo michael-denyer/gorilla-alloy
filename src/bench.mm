@@ -4,12 +4,10 @@
 #include "tokenizer.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cstdio>
 #include <fstream>
 #include <map>
 #include <random>
-#include <sstream>
 #include <stdexcept>
 
 namespace q4e {
@@ -20,139 +18,21 @@ struct Prompt {
   std::string category, text;
 };
 
-// Just enough JSON to read prompts.json: strings with their escapes, and the
-// structure around them skipped or walked.
-class JsonReader {
-public:
-  explicit JsonReader(std::string text) : s_(std::move(text)) {}
-
-  std::vector<Prompt> shortPrompts() {
-    std::vector<Prompt> out;
-    expect('{');
-    for (bool more = !peek('}'); more; more = comma('}')) {
-      const std::string key = string();
-      expect(':');
-      if (key != "short") {
-        skip();
-        continue;
-      }
-      expect('[');
-      for (bool item = !peek(']'); item; item = comma(']')) {
-        Prompt p;
-        expect('{');
-        for (bool field = !peek('}'); field; field = comma('}')) {
-          const std::string name = string();
-          expect(':');
-          if (name == "category")
-            p.category = string();
-          else if (name == "text")
-            p.text = string();
-          else
-            skip();
-        }
-        out.push_back(p);
-      }
-    }
-    return out;
+// The prompts that a file lists under "short".
+std::vector<Prompt> shortPrompts(const std::string &path) {
+  std::ifstream in(path);
+  if (!in) throw std::runtime_error("cannot read " + path);
+  const JsonValue file = parseJson({std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()});
+  const JsonValue *list = file.get("short");
+  if (!list || list->arr.empty()) throw std::runtime_error("no short prompts in " + path);
+  std::vector<Prompt> prompts;
+  for (const JsonValue &p : list->arr) {
+    const JsonValue *category = p.get("category"), *text = p.get("text");
+    if (!category || !text) throw std::runtime_error("a prompt in " + path + " has no category or no text");
+    prompts.push_back({category->str, text->str});
   }
-
-private:
-  void ws() {
-    while (i_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[i_]))) ++i_;
-  }
-  bool peek(char c) {
-    ws();
-    if (i_ < s_.size() && s_[i_] == c) {
-      ++i_;
-      return true;
-    }
-    return false;
-  }
-  void expect(char c) {
-    if (!peek(c)) throw std::runtime_error(std::string("prompts.json: expected '") + c + "'");
-  }
-  // After an item: true at a comma, false at the closing bracket.
-  bool comma(char close) {
-    if (peek(',')) return true;
-    expect(close);
-    return false;
-  }
-  void utf8(uint32_t cp, std::string &out) {
-    if (cp < 0x80) {
-      out += char(cp);
-    } else if (cp < 0x800) {
-      out += char(0xC0 | (cp >> 6));
-      out += char(0x80 | (cp & 0x3F));
-    } else if (cp < 0x10000) {
-      out += char(0xE0 | (cp >> 12));
-      out += char(0x80 | ((cp >> 6) & 0x3F));
-      out += char(0x80 | (cp & 0x3F));
-    } else {
-      out += char(0xF0 | (cp >> 18));
-      out += char(0x80 | ((cp >> 12) & 0x3F));
-      out += char(0x80 | ((cp >> 6) & 0x3F));
-      out += char(0x80 | (cp & 0x3F));
-    }
-  }
-  uint32_t hex4() {
-    if (i_ + 4 > s_.size()) throw std::runtime_error("prompts.json: short \\u escape");
-    const uint32_t v = uint32_t(std::stoul(s_.substr(i_, 4), nullptr, 16));
-    i_ += 4;
-    return v;
-  }
-  std::string string() {
-    expect('"');
-    std::string out;
-    while (i_ < s_.size() && s_[i_] != '"') {
-      const char c = s_[i_++];
-      if (c != '\\') {
-        out += c;
-        continue;
-      }
-      const char e = s_.at(i_++);
-      switch (e) {
-      case 'n': out += '\n'; break;
-      case 't': out += '\t'; break;
-      case 'r': out += '\r'; break;
-      case 'b': out += '\b'; break;
-      case 'f': out += '\f'; break;
-      case 'u': {
-        uint32_t cp = hex4();
-        if (cp >= 0xD800 && cp < 0xDC00 && s_.compare(i_, 2, "\\u") == 0) {
-          i_ += 2;
-          cp = 0x10000 + ((cp - 0xD800) << 10) + (hex4() - 0xDC00);
-        }
-        utf8(cp, out);
-        break;
-      }
-      default: out += e;
-      }
-    }
-    expect('"');
-    return out;
-  }
-  void skip() {
-    ws();
-    const char c = s_.at(i_);
-    if (c == '"') {
-      string();
-    } else if (c == '{' || c == '[') {
-      const char close = c == '{' ? '}' : ']';
-      ++i_;
-      for (bool more = !peek(close); more; more = comma(close)) {
-        if (c == '{') {
-          string();
-          expect(':');
-        }
-        skip();
-      }
-    } else {
-      while (i_ < s_.size() && s_[i_] != ',' && s_[i_] != '}' && s_[i_] != ']') ++i_;
-    }
-  }
-  std::string s_;
-  size_t i_ = 0;
-};
+  return prompts;
+}
 
 double median(std::vector<double> v) {
   std::sort(v.begin(), v.end());
@@ -193,12 +73,7 @@ template <class F> std::string perRound(const std::vector<Result> &rows, uint32_
 } // namespace
 
 int runBench(Engine &target, DraftModel &draft, const BenchOptions &options) {
-  std::ifstream in(options.prompts);
-  if (!in) throw std::runtime_error("cannot read " + options.prompts);
-  std::stringstream text;
-  text << in.rdbuf();
-  const std::vector<Prompt> prompts = JsonReader(text.str()).shortPrompts();
-  if (prompts.empty()) throw std::runtime_error("no short prompts in " + options.prompts);
+  const std::vector<Prompt> prompts = shortPrompts(options.prompts);
   Tokenizer tok(target.model());
   Speculator spec(target, draft);
   const uint64_t nonceSeed = options.nonceSeed ? *options.nonceSeed : uint64_t(std::random_device{}());
