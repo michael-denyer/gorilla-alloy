@@ -1,6 +1,7 @@
 // Chunked prefill elementwise, HyperConnection, PLE, and handoff kernels (bfloat16 activations and residual streams).
 #pragma clang fp reassociate(off)
 #include <metal_stdlib>
+#include "common.h"
 #include "prefill_args.h"
 #include "../src/kernel_args.h"
 #include "../src/types.h"
@@ -10,10 +11,6 @@ constant constexpr uint kPStreams = 4u;
 constant constexpr uint kPHidden = 2048u;
 constant constexpr uint kPWidth = kPStreams * kPHidden;
 constant constexpr float kPEps = 1e-6f;
-constant constexpr float kPLog2e = 1.44269504089f;
-
-inline float p_sigm(float x) { return 1.f / (1.f + fast::exp2(-kPLog2e * x)); }
-inline float p_silu(float x) { return x / (1.f + fast::exp2(-kPLog2e * x)); }
 
 inline float p_tg_sum(float v, threadgroup float *scratch, uint tid) {
   v = simd_sum(v);
@@ -136,7 +133,7 @@ kernel void prefill_hc_norm_q8(device bfloat *streams [[buffer(0)]], device cons
   const float scs = rsqrt(sv / float(kPHidden) + kPEps);
   for (uint j = 0; j < 4u; ++j) {
     const float tot = simd_sum(scratch[st][1 + j][k] * scs);
-    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * p_sigm(tot / float(kPStreams));
+    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * sigm(tot / float(kPStreams));
   }
 }
 
@@ -245,7 +242,7 @@ kernel void prefill_hc_norm_q8_codes(device bfloat *streams [[buffer(0)]], devic
   const float scs = rsqrt(sv / float(kPHidden) + kPEps);
   for (uint j = 0; j < 4u; ++j) {
     const float tot = simd_sum(scratch[st][1 + j][k] * scs);
-    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * p_sigm(tot / float(kPStreams));
+    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * sigm(tot / float(kPStreams));
   }
 }
 
@@ -371,7 +368,7 @@ kernel void prefill_moe_combine_hc_norm_q8_codes(device bfloat *streams [[buffer
   const float scs = rsqrt(sv / float(kPHidden) + kPEps);
   for (uint j = 0; j < 4u; ++j) {
     const float tot = simd_sum(scratch[st][1 + j][k] * scs);
-    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * p_sigm(tot / float(kPStreams));
+    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * sigm(tot / float(kPStreams));
   }
 }
 
@@ -440,7 +437,7 @@ kernel void prefill_hc_norm_f32(device bfloat *streams [[buffer(0)]], device con
   const float scs = rsqrt(sv / float(kPHidden) + kPEps);
   for (uint j = 0; j < 4u; ++j) {
     const float tot = simd_sum(scratch[st][1 + j][k] * scs);
-    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * p_sigm(tot / float(kPStreams));
+    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * sigm(tot / float(kPStreams));
   }
 }
 
@@ -496,7 +493,7 @@ kernel void prefill_ple_gate(device const bfloat *streams [[buffer(0)]], device 
       dotv += (float(kr[c]) * ks * keyNorm[c]) * (float(st[c]) * qs * queryNorm[c]);
     }
     const float score = p_tg_sum(dotv, scratch, tid) / sqrt(float(kPHidden));
-    gate[s] = p_sigm(sign(score) * sqrt(max(fabs(score), 1e-6f)));
+    gate[s] = sigm(sign(score) * sqrt(max(fabs(score), 1e-6f)));
   }
   float vss = 0.f;
   for (uint i = 0; i < 8u; ++i) {
@@ -532,7 +529,7 @@ kernel void prefill_ple_conv(device bfloat *streams [[buffer(0)]], device const 
     const float v3 = cin[ulong(r) * kPWidth + c];
     const float sum = ((v0 * w0) + (v1 * w1)) + ((v2 * w2) + (v3 * w3));
     const ulong off = ulong(r) * kPWidth + c;
-    streams[off] = bfloat(float(streams[off]) + gated[off] + p_silu(sum));
+    streams[off] = bfloat(float(streams[off]) + gated[off] + silu(sum));
   }
   for (uint j = 0; j < 9u; ++j) {
     const int src = int(j) + int(rows) - 9;

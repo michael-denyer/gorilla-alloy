@@ -4,16 +4,11 @@
 // (https://github.com/incoai/splash, Apache-2.0, runtime/metal/kernels/common/matmul_lanes.h).
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
+#include "common.h"
 #include "../src/kernel_args.h"
 
 using namespace metal;
 using namespace mpp::tensor_ops;
-
-// Apple10 matmul2d(16, 32, 16) right-operand / destination lane quad coordinates.
-inline ushort2 m2d_lane_quad(ushort lane) {
-  return ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
-                 ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
-}
 
 // AF4G64 super-tile [N/32][K/64] (1152 bytes each = 4.5 bpw):
 //   [0..127]    uint meta[32]        half scale (lo16), half bias (hi16) per col
@@ -29,7 +24,7 @@ inline void draft_m2d_af4_impl(device const uchar *W, device const bfloat *X, de
   const uint col0 = tgX * 32u;
   if (col0 >= a.N) return;
   const uint numBg = a.K >> 6;
-  const ushort2 coord = m2d_lane_quad(ushort(lane));
+  const ushort2 coord = lane_quad(ushort(lane));
   const ushort chunk = coord.x >> 2;
 
   constexpr int kM = int(MAX_ROWS);
@@ -152,7 +147,7 @@ inline void draft_m2d_af4g32_f32_impl(device const uchar *W, device const bfloat
   const uint col0 = tgX * 32u;
   if (col0 >= a.N) return;
   const uint numBg = a.K >> 5;
-  const ushort2 coord = m2d_lane_quad(ushort(lane));
+  const ushort2 coord = lane_quad(ushort(lane));
   const ushort chunk = coord.x >> 2;
 
   constexpr auto desc = matmul2d_descriptor(8, 32, 16, false, true, false,
@@ -245,7 +240,7 @@ kernel void draft_m2d_af4_gate_up_silu_sg8_r8(device const uchar *Wg [[buffer(0)
   const uint col0 = tgX * 32u;
   if (col0 >= a.N) return;
   const uint numBg = a.K >> 6;
-  const ushort2 coord = m2d_lane_quad(ushort(lane));
+  const ushort2 coord = lane_quad(ushort(lane));
   const ushort chunk = coord.x >> 2;
 
   constexpr auto desc = matmul2d_descriptor(8, 32, 16, false, true, false,

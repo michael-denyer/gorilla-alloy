@@ -7,6 +7,7 @@
 #pragma clang fp reassociate(off)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
+#include "common.h"
 #include "iq_entry.h"
 #include "prefill_args.h"
 #include "../src/quant_tables.h"
@@ -20,14 +21,6 @@ constant constexpr uint kPmInter = 512u;
 constant constexpr uint kPmTopK = 8u;
 constant constexpr uint kPmExperts = 256u;
 constant constexpr uint kPmTileM = kPrefillMoeTileM; // 32
-constant constexpr float kPmLog2e = 1.44269504089f;
-
-inline float pm_silu(float x) { return x / (1.f + fast::exp2(-kPmLog2e * x)); }
-inline float pm_sigm(float x) { return 1.f / (1.f + fast::exp2(-kPmLog2e * x)); }
-inline ushort2 pm_lane_quad(ushort lane) {
-  return ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
-                 ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
-}
 
 // 1. Exact BF16 -> FP32 router matmul on Metal 4 matmul2d (NO half rounding!).
 template <ushort kM, ushort kN>
@@ -121,7 +114,7 @@ kernel void prefill_moe_route(device const float *logits [[buffer(0)]], device c
     part += dot(float4(xb4[idx]), sw4[idx]);
   }
   const float gate = simd_sum(part);
-  if (lane == 0u) sharedGate[row] = pm_sigm(gate);
+  if (lane == 0u) sharedGate[row] = sigm(gate);
 
   // Contiguous 8 experts per lane so lowest winning lane strictly means lowest expert id.
   device const float4 *lr4 = reinterpret_cast<device const float4 *>(logits + ulong(row) * kPmExperts);
@@ -156,7 +149,7 @@ kernel void prefill_moe_route(device const float *logits [[buffer(0)]], device c
     const float lmax = chosenV[0];
     float ev[kPmTopK], sum = 0.f;
 #pragma unroll
-    for (uint r = 0u; r < kPmTopK; ++r) ev[r] = fast::exp2((chosenV[r] - lmax) * kPmLog2e), sum += ev[r];
+    for (uint r = 0u; r < kPmTopK; ++r) ev[r] = fast::exp2((chosenV[r] - lmax) * kLog2e), sum += ev[r];
     const float inv = 1.f / sum;
 #pragma unroll
     for (uint r = 0u; r < kPmTopK; ++r) {
@@ -259,7 +252,7 @@ inline void prefill_moe_gu_silu_impl(device const uchar *gp0, device const uchar
   const uint start = tileBuf[base + 1u];
   const uint nRows = tileBuf[base + 2u];
   const uint col0 = tg.x * 32u;
-  const ushort2 coord = pm_lane_quad(ushort(lane));
+  const ushort2 coord = lane_quad(ushort(lane));
   const ushort l = coord.x >> 2;
   const bool gt8 = nRows > 8u;
   const bool hasM1 = HAS_M1 && (nRows > 16u);
@@ -394,15 +387,15 @@ inline void prefill_moe_gu_silu_impl(device const uchar *gp0, device const uchar
         const bfloat4 gb = *(threadgroup bfloat4 *)(&tgGate[coord.y][coord.x + 16u]);
         device bfloat *dst = actBf + ulong(start + uint(coord.y)) * kPmInter + col0 + coord.x;
         *(device bfloat4 *)dst =
-            bfloat4(bfloat(pm_silu(float(ga.x)) * float(bfloat(acc0[0]))),
-                    bfloat(pm_silu(float(ga.y)) * float(bfloat(acc0[1]))),
-                    bfloat(pm_silu(float(ga.z)) * float(bfloat(acc0[2]))),
-                    bfloat(pm_silu(float(ga.w)) * float(bfloat(acc0[3]))));
+            bfloat4(bfloat(silu(float(ga.x)) * float(bfloat(acc0[0]))),
+                    bfloat(silu(float(ga.y)) * float(bfloat(acc0[1]))),
+                    bfloat(silu(float(ga.z)) * float(bfloat(acc0[2]))),
+                    bfloat(silu(float(ga.w)) * float(bfloat(acc0[3]))));
         *(device bfloat4 *)(dst + 16u) =
-            bfloat4(bfloat(pm_silu(float(gb.x)) * float(bfloat(acc0[8]))),
-                    bfloat(pm_silu(float(gb.y)) * float(bfloat(acc0[9]))),
-                    bfloat(pm_silu(float(gb.z)) * float(bfloat(acc0[10]))),
-                    bfloat(pm_silu(float(gb.w)) * float(bfloat(acc0[11]))));
+            bfloat4(bfloat(silu(float(gb.x)) * float(bfloat(acc0[8]))),
+                    bfloat(silu(float(gb.y)) * float(bfloat(acc0[9]))),
+                    bfloat(silu(float(gb.z)) * float(bfloat(acc0[10]))),
+                    bfloat(silu(float(gb.w)) * float(bfloat(acc0[11]))));
       }
       return;
     }
@@ -433,30 +426,30 @@ inline void prefill_moe_gu_silu_impl(device const uchar *gp0, device const uchar
         const bfloat4 gb = *(threadgroup bfloat4 *)(&tgGate[coord.y][coord.x + 16u]);
         device bfloat *dst = actBf + ulong(start + r0) * kPmInter + col0 + coord.x;
         *(device bfloat4 *)dst =
-            bfloat4(bfloat(pm_silu(float(ga.x)) * float(bfloat(ac[0]))),
-                    bfloat(pm_silu(float(ga.y)) * float(bfloat(ac[1]))),
-                    bfloat(pm_silu(float(ga.z)) * float(bfloat(ac[2]))),
-                    bfloat(pm_silu(float(ga.w)) * float(bfloat(ac[3]))));
+            bfloat4(bfloat(silu(float(ga.x)) * float(bfloat(ac[0]))),
+                    bfloat(silu(float(ga.y)) * float(bfloat(ac[1]))),
+                    bfloat(silu(float(ga.z)) * float(bfloat(ac[2]))),
+                    bfloat(silu(float(ga.w)) * float(bfloat(ac[3]))));
         *(device bfloat4 *)(dst + 16u) =
-            bfloat4(bfloat(pm_silu(float(gb.x)) * float(bfloat(ac[8]))),
-                    bfloat(pm_silu(float(gb.y)) * float(bfloat(ac[9]))),
-                    bfloat(pm_silu(float(gb.z)) * float(bfloat(ac[10]))),
-                    bfloat(pm_silu(float(gb.w)) * float(bfloat(ac[11]))));
+            bfloat4(bfloat(silu(float(gb.x)) * float(bfloat(ac[8]))),
+                    bfloat(silu(float(gb.y)) * float(bfloat(ac[9]))),
+                    bfloat(silu(float(gb.z)) * float(bfloat(ac[10]))),
+                    bfloat(silu(float(gb.w)) * float(bfloat(ac[11]))));
       }
       if (r1 < nRows) {
         const bfloat4 ga = *(threadgroup bfloat4 *)(&tgGate[coord.y + 8u][coord.x]);
         const bfloat4 gb = *(threadgroup bfloat4 *)(&tgGate[coord.y + 8u][coord.x + 16u]);
         device bfloat *dst = actBf + ulong(start + r1) * kPmInter + col0 + coord.x;
         *(device bfloat4 *)dst =
-            bfloat4(bfloat(pm_silu(float(ga.x)) * float(bfloat(ac[4]))),
-                    bfloat(pm_silu(float(ga.y)) * float(bfloat(ac[5]))),
-                    bfloat(pm_silu(float(ga.z)) * float(bfloat(ac[6]))),
-                    bfloat(pm_silu(float(ga.w)) * float(bfloat(ac[7]))));
+            bfloat4(bfloat(silu(float(ga.x)) * float(bfloat(ac[4]))),
+                    bfloat(silu(float(ga.y)) * float(bfloat(ac[5]))),
+                    bfloat(silu(float(ga.z)) * float(bfloat(ac[6]))),
+                    bfloat(silu(float(ga.w)) * float(bfloat(ac[7]))));
         *(device bfloat4 *)(dst + 16u) =
-            bfloat4(bfloat(pm_silu(float(gb.x)) * float(bfloat(ac[12]))),
-                    bfloat(pm_silu(float(gb.y)) * float(bfloat(ac[13]))),
-                    bfloat(pm_silu(float(gb.z)) * float(bfloat(ac[14]))),
-                    bfloat(pm_silu(float(gb.w)) * float(bfloat(ac[15]))));
+            bfloat4(bfloat(silu(float(gb.x)) * float(bfloat(ac[12]))),
+                    bfloat(silu(float(gb.y)) * float(bfloat(ac[13]))),
+                    bfloat(silu(float(gb.z)) * float(bfloat(ac[14]))),
+                    bfloat(silu(float(gb.w)) * float(bfloat(ac[15]))));
       }
     }
   };
@@ -509,7 +502,7 @@ inline void prefill_moe_down_impl(device const uchar *dp0, device const uchar *d
   const uint expert = tileBuf[base + 0u];
   const uint start = tileBuf[base + 1u];
   const uint nRows = tileBuf[base + 2u];
-  const ushort2 coord = pm_lane_quad(ushort(lane));
+  const ushort2 coord = lane_quad(ushort(lane));
   auto storeQ8 = [&](uint slot, uint col0, float4 a, float4 b) __attribute__((always_inline)) {
     const float4 aa = fabs(a), ab = fabs(b);
     float m = max(max(max(aa.x, aa.y), max(aa.z, aa.w)), max(max(ab.x, ab.y), max(ab.z, ab.w)));

@@ -10,6 +10,7 @@
 #pragma clang fp reassociate(off)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
+#include "common.h"
 #include "prefill_args.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -21,16 +22,8 @@ constant constexpr uint kGdnC = 8192u;
 constant constexpr uint kGdnB = kPrefillGdnBlock; // 16
 constant constexpr uint kGdnKqStride = 2u * kGdnB * kGdnD; // 4096 bfloat elements per (block, key_head)
 constant constexpr float kGdnEps = 1e-6f;
-constant constexpr float kGdnLog2e = 1.44269504089f;
 
-inline float pg_sigm(float x) { return 1.f / (1.f + fast::exp2(-kGdnLog2e * x)); }
-inline float pg_silu(float x) { return x / (1.f + fast::exp2(-kGdnLog2e * x)); }
 inline float pg_exp_clamped(float x) { return x <= -88.f ? 0.f : fast::exp(x); }
-
-inline ushort2 pg_lane_xy(ushort lane) {
-  return ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
-                 ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
-}
 
 struct GdnHalfParts {
   half4 high, low;
@@ -145,10 +138,10 @@ kernel void prefill_gdn_conv_prep_solve(device const bfloat *convIn [[buffer(0)]
     const bfloat4 x2 = loadTap(int(r) - 1);
     const bfloat4 cur = loadTap(int(r));
     const float4 acc = ((float4(x0) * w0 + float4(x1) * w1) + float4(x2) * w2) + float4(cur) * w3;
-    const bfloat4 convBf = bfloat4(bfloat(pg_silu(float(bfloat(acc.x)))),
-                                   bfloat(pg_silu(float(bfloat(acc.y)))),
-                                   bfloat(pg_silu(float(bfloat(acc.z)))),
-                                   bfloat(pg_silu(float(bfloat(acc.w)))));
+    const bfloat4 convBf = bfloat4(bfloat(silu(float(bfloat(acc.x)))),
+                                   bfloat(silu(float(bfloat(acc.y)))),
+                                   bfloat(silu(float(bfloat(acc.z)))),
+                                   bfloat(silu(float(bfloat(acc.w)))));
     if (sg == 0u) {
       const float4 qf = float4(convBf);
       const float qInv = rsqrt(simd_sum(dot(qf, qf)) / 128.f + kGdnEps);
@@ -173,9 +166,9 @@ kernel void prefill_gdn_conv_prep_solve(device const bfloat *convIn [[buffer(0)]
       if (lane == 0u) {
         const float bv = float(BA[ulong(r) * 64u + tv]);
         const float al = float(BA[ulong(r) * 64u + 32u + tv]);
-        const bfloat bet = bfloat(pg_sigm(bv));
+        const bfloat bet = bfloat(sigm(bv));
         const float xa = float(bfloat(al + dtBias[tv]));
-        const float sp = float(bfloat(max(xa, 0.f) + fast::log2(1.f + fast::exp2(-kGdnLog2e * fabs(xa))) * 0.69314718056f));
+        const float sp = float(bfloat(max(xa, 0.f) + fast::log2(1.f + fast::exp2(-kLog2e * fabs(xa))) * 0.69314718056f));
         betaLocal[sg - 2u][tr] = float(bet);
         decayLocal[sg - 2u][tr] = pg_exp_clamped(ssmA[tv] * sp);
       }
@@ -190,7 +183,7 @@ kernel void prefill_gdn_conv_prep_solve(device const bfloat *convIn [[buffer(0)]
   if (sg < 2u) {
     constexpr auto kGdnOuter16 =
         matmul2d_descriptor(16, 16, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    const ushort2 at = pg_lane_xy(ushort(lane));
+    const ushort2 at = lane_quad(ushort(lane));
     matmul2d<kGdnOuter16, execution_simdgroup> op;
     const array<int, 2> stKq{1, int(kGdnD)};
     const uint leftBase = sg * kGdnB;
@@ -265,7 +258,7 @@ kernel void prefill_gdn_scan_blocks(device float *S [[buffer(0)]],
   const uint tv = index / HeadGroups;
   const uint h = tv & 15u;
   const uint firstRow = (index % HeadGroups) * kGdnB;
-  const ushort2 at = pg_lane_xy(ushort(lane));
+  const ushort2 at = lane_quad(ushort(lane));
 
   matmul2d<kGdnOuter, execution_simdgroup> outer;
   matmul2d<kGdnOuterFirst, execution_simdgroup> outerFirst;
@@ -437,10 +430,10 @@ kernel void prefill_gdn_norm_gate(device const bfloat *oIn [[buffer(0)]], device
   const float n2 = float(bfloat((v.z * inv) * nw.z));
   const float n3 = float(bfloat((v.w * inv) * nw.w));
   ((device bfloat4 *)(hOutBf + ulong(row) * 4096u + tv * kGdnD))[lane] =
-      bfloat4(bfloat(n0 / (1.f + fast::exp2(-kGdnLog2e * z.x))),
-              bfloat(n1 / (1.f + fast::exp2(-kGdnLog2e * z.y))),
-              bfloat(n2 / (1.f + fast::exp2(-kGdnLog2e * z.z))),
-              bfloat(n3 / (1.f + fast::exp2(-kGdnLog2e * z.w))));
+      bfloat4(bfloat(n0 / (1.f + fast::exp2(-kLog2e * z.x))),
+              bfloat(n1 / (1.f + fast::exp2(-kLog2e * z.y))),
+              bfloat(n2 / (1.f + fast::exp2(-kLog2e * z.z))),
+              bfloat(n3 / (1.f + fast::exp2(-kLog2e * z.w))));
 }
 
 // 4b. Gated RMSNorm fused directly into tiled INT8 codes/scales/bfloat4-terms (skips writing dead hOutBf!).
@@ -475,10 +468,10 @@ kernel void prefill_gdn_norm_gate_i8(device const bfloat *oIn [[buffer(0)]], dev
       const float4 z = float4(reinterpret_cast<device const bfloat4 *>(P + ulong(row) * 12288u + 8192u + tv * kGdnD)[lane]);
       const float4 n = float4(bfloat4(bfloat((v.x * inv) * nw.x), bfloat((v.y * inv) * nw.y),
                                       bfloat((v.z * inv) * nw.z), bfloat((v.w * inv) * nw.w)));
-      o = float4(bfloat4(bfloat(n.x / (1.f + fast::exp2(-kGdnLog2e * z.x))),
-                         bfloat(n.y / (1.f + fast::exp2(-kGdnLog2e * z.y))),
-                         bfloat(n.z / (1.f + fast::exp2(-kGdnLog2e * z.z))),
-                         bfloat(n.w / (1.f + fast::exp2(-kGdnLog2e * z.w)))));
+      o = float4(bfloat4(bfloat(n.x / (1.f + fast::exp2(-kLog2e * z.x))),
+                         bfloat(n.y / (1.f + fast::exp2(-kLog2e * z.y))),
+                         bfloat(n.z / (1.f + fast::exp2(-kLog2e * z.z))),
+                         bfloat(n.w / (1.f + fast::exp2(-kLog2e * z.w)))));
     }
     const float4 ax = fabs(o);
     float m = max(max(ax.x, ax.y), max(ax.z, ax.w));

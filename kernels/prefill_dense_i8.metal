@@ -10,6 +10,7 @@
 #pragma clang fp reassociate(off)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
+#include "common.h"
 #include "prefill_args.h"
 #include "../src/quant_tables.h"
 #include "../src/types.h"
@@ -39,11 +40,6 @@ constexpr IQ4Int8Pairs make_iq4_pairs() {
   return p;
 }
 constant constexpr IQ4Int8Pairs kIQ4Pairs = make_iq4_pairs();
-
-__attribute__((always_inline)) inline ushort2 lane_quad(ushort lane) {
-  return ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
-                 ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
-}
 
 __attribute__((always_inline)) inline uint2 out_offset(uint e) {
   return uint2(((e >> 3) & 1u) * 16u + (e & 3u),
@@ -347,7 +343,7 @@ inline void run_staged_i8(device const uint4 *codes, device const float4 *scales
       const ulong o = ulong(m) * a.yStride + col0 + coord.x + off.x;
       if constexpr (SILU_MUL) {
         const float gv = float(gateIn[o]);
-        Y[o] = bfloat((gv / (1.0f + fast::exp2(-1.44269504089f * gv))) * sums[f][e]);
+        Y[o] = bfloat((gv / (1.0f + fast::exp2(-kLog2e * gv))) * sums[f][e]);
       } else {
         Y[o] = bfloat(sums[f][e]);
       }

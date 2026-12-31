@@ -6,6 +6,7 @@
 #pragma clang fp reassociate(off)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
+#include "common.h"
 #include "prefill_args.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -16,14 +17,6 @@ constant constexpr uint kAttnKvHeads = 2u;
 constant constexpr uint kAttnGqa = 8u;
 constant constexpr float kAttnEps = 1e-6f;
 constant constexpr float kAttnScale = 0.0625f; // 1 / sqrt(256)
-constant constexpr float kAttnLog2e = 1.44269504089f;
-
-inline float pa_sigm(float x) { return 1.f / (1.f + fast::exp2(-kAttnLog2e * x)); }
-
-inline ushort2 pa_lane_xy(ushort lane) {
-  return ushort2(((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u,
-                 ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u));
-}
 
 // Fast matmul2d(16, 32, 16) causal GQA-8 attention!
 // Grid: (ceil(rows / 2), 2 kvHeads, 2 dimHalves), group: (32 = 1 SG handling 2 rows x 8 Q heads = 16 query rows!).
@@ -40,7 +33,7 @@ kernel void prefill_attn_causal(device const bfloat *qIn [[buffer(0)]], device c
   const uint dStart = dHalf * 128u;
   const uint nRows = min(2u, a.maxRows - rBase);
   const uint maxPos = a.pos0 + rBase + nRows - 1u;
-  const ushort2 xy = pa_lane_xy(ushort(lane)); // x in {0,4,8,12}, y in 0..7
+  const ushort2 xy = lane_quad(ushort(lane)); // x in {0,4,8,12}, y in 0..7
 
   // Map 16 query rows: qRow = (rLocal * 8 + gqa) where rLocal = qRow >> 3, gqa = qRow & 7.
   const uint r0Local = 0u;
@@ -225,13 +218,13 @@ kernel void prefill_attn_causal(device const bfloat *qIn [[buffer(0)]], device c
     for (uint i = 0; i < 4u; ++i) {
       const float o0a = float(bfloat(oAcc[d][i] * invL0));
       const float o0b = float(bfloat(oAcc[d][8u + i] * invL0));
-      dst0[c0 + i] = bfloat(o0a * pa_sigm(float(gate0[c0 + i])));
-      dst0[c1 + i] = bfloat(o0b * pa_sigm(float(gate0[c1 + i])));
+      dst0[c0 + i] = bfloat(o0a * sigm(float(gate0[c0 + i])));
+      dst0[c1 + i] = bfloat(o0b * sigm(float(gate0[c1 + i])));
       if (nRows > 1u) {
         const float o1a = float(bfloat(oAcc[d][4u + i] * invL1));
         const float o1b = float(bfloat(oAcc[d][12u + i] * invL1));
-        dst1[c0 + i] = bfloat(o1a * pa_sigm(float(gate1[c0 + i])));
-        dst1[c1 + i] = bfloat(o1b * pa_sigm(float(gate1[c1 + i])));
+        dst1[c0 + i] = bfloat(o1a * sigm(float(gate1[c0 + i])));
+        dst1[c1 + i] = bfloat(o1b * sigm(float(gate1[c1 + i])));
       }
     }
   }
@@ -345,7 +338,7 @@ kernel void prefill_attn_causal_q8q(device const char *qCodes [[buffer(0)]], dev
     }
   };
 
-  const ushort2 xy = pa_lane_xy(ushort(lane));
+  const ushort2 xy = lane_quad(ushort(lane));
   const ushort x = xy.x, y = xy.y;
 
   for (uint base = 0u; base < endPos; base += Tokens) {
@@ -478,7 +471,7 @@ kernel void prefill_attn_causal_q8q(device const char *qCodes [[buffer(0)]], dev
 #pragma unroll
     for (ushort i = 0; i < 4u; ++i) {
       const float val = float(bfloat(denom > 0.f ? running[e + i] / denom : 0.f));
-      out[i] = bfloat(val * pa_sigm(float(gate[i])));
+      out[i] = bfloat(val * sigm(float(gate[i])));
     }
     *reinterpret_cast<device bfloat4 *>(gOutBf + ulong(r) * 4096u + ulong(qh) * kAttnHeadDim + col) = out;
   }
@@ -580,7 +573,7 @@ struct SparseChunkScratch {
 constant constexpr float kSparseChunkHead = 4.0f;
 constant constexpr float kSparseChunkMostWeight = 0x1p15f;
 constant constexpr float kSparseChunkLeastValueScale = 0x1p-40f;
-constant constexpr float kSparseScoreScale = kAttnScale * kAttnLog2e;
+constant constexpr float kSparseScoreScale = kAttnScale * kLog2e;
 
 inline float pa_row_max(float v) {
   v = max(v, simd_shuffle_xor(v, 1));
@@ -690,7 +683,7 @@ kernel void prefill_attn_sparse_q8q(device const char *qCodes [[buffer(0)]], dev
   device int8_t *partQ = reinterpret_cast<device int8_t *>(
       const_cast<device char *>(qCodes + (ulong(kh) * (a.rows + 6u) + ulong(rOff + 3)) * 2048u));
 
-  const ushort2 at = pa_lane_xy(ushort(lane));
+  const ushort2 at = lane_quad(ushort(lane));
   const ushort x = at.x, y = at.y;
   const ushort own = x / BlockTokens;
   const ushort tid = ushort(sg * 32u + lane);
@@ -915,7 +908,7 @@ kernel void prefill_attn_sparse_q8q(device const char *qCodes [[buffer(0)]], dev
 #pragma unroll
     for (ushort i = 0; i < 4u; ++i) {
       const float val = float(bfloat(denom > 0.f ? running[e + i] / denom : 0.f));
-      out[i] = bfloat(val * pa_sigm(float(gate[i])));
+      out[i] = bfloat(val * sigm(float(gate[i])));
     }
     *reinterpret_cast<device bfloat4 *>(gOutBf + ulong(r) * 4096u + ulong(qh) * kAttnHeadDim + col) = out;
   }

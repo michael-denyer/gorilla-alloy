@@ -2,6 +2,7 @@
 // Values that splash rounds to bf16 between ops are rounded here at the same
 // points (docs/spec/hc_ple_moe_head.md §6.1) and kept in float buffers.
 #include <metal_stdlib>
+#include "common.h"
 #include "../src/kernel_args.h"
 using namespace metal;
 
@@ -9,11 +10,6 @@ constant constexpr uint kStreams = 4;
 constant constexpr uint kHidden = 2048;
 constant constexpr uint kWidth = kStreams * kHidden;
 constant constexpr float kEps = 1e-6f;
-constant constexpr float kLog2e = 1.44269504089f;
-
-inline float bf16r(float x) { return float(bfloat(x)); }
-inline float sigm(float x) { return 1.f / (1.f + fast::exp2(-kLog2e * x)); }
-inline float silu(float x) { return x / (1.f + fast::exp2(-kLog2e * x)); }
 
 // Sum over a threadgroup of 256 threads (8 simdgroups), partials added in simdgroup order.
 inline float tg_sum(float v, threadgroup float *scratch, uint tid) {

@@ -16,6 +16,7 @@
 //
 // P rows: [rows][12288] bf16 projection (qkv 8192 | z 4096); BA rows: [rows][64] (beta 32 | alpha 32).
 #include <metal_stdlib>
+#include "common.h"
 #include "../src/kernel_args.h"
 using namespace metal;
 
@@ -24,7 +25,6 @@ constant constexpr uint kGdnKeyHeads = 16;
 constant constexpr uint kGdnValHeads = 32;
 constant constexpr uint kGdnConvDim = 8192;
 constant constexpr float kGdnEps = 1e-6f;
-constant constexpr float kGdnLog2e = 1.44269504089f;
 
 // Compact bfloat tape byte offsets inside st.tape[0/1]:
 //   inputs: bfloat[16][8192]  @ 0         (262,144 B)
@@ -39,9 +39,6 @@ constant constexpr ulong kTapeOffDecay = 458752;
 constant constexpr ulong kTapeOffBeta = 460800;
 static_assert(kTapeOffBeta + 16 * kGdnValHeads * sizeof(bfloat) == kGdnTapeBytes, "the tape fills its buffer");
 
-inline float gdn_sigm(float x) { return 1.f / (1.f + fast::exp2(-kGdnLog2e * x)); }
-inline float gdn_silu(float x) { return x / (1.f + fast::exp2(-kGdnLog2e * x)); }
-
 // 4-tap causal conv + bf16 round + SiLU + bf16 round for 4 contiguous channels.
 inline bfloat4 gdn_conv4_silu(float4 x0, float4 x1, float4 x2, float4 cur,
                               device const float *w, uint cBase) {
@@ -55,8 +52,8 @@ inline bfloat4 gdn_conv4_silu(float4 x0, float4 x1, float4 x2, float4 cur,
   const float4 w2 = float4(wt0.z, wt1.z, wt2.z, wt3.z);
   const float4 w3 = float4(wt0.w, wt1.w, wt2.w, wt3.w);
   const float4 acc = ((x0 * w0 + x1 * w1) + x2 * w2) + cur * w3;
-  return bfloat4(bfloat(gdn_silu(float(bfloat(acc.x)))), bfloat(gdn_silu(float(bfloat(acc.y)))),
-                 bfloat(gdn_silu(float(bfloat(acc.z)))), bfloat(gdn_silu(float(bfloat(acc.w)))));
+  return bfloat4(bfloat(silu(float(bfloat(acc.x)))), bfloat(silu(float(bfloat(acc.y)))),
+                 bfloat(silu(float(bfloat(acc.z)))), bfloat(silu(float(bfloat(acc.w)))));
 }
 
 // Advances one 128-element fp32 state row (4 lanes per row, 8 float4s per lane
@@ -209,10 +206,10 @@ inline void gdn_fused_impl(device float *S, device const bfloat *convIn, device 
     if (lane == 0) {
       const float b = BA[tok * 64 + tv];
       const float al = BA[tok * 64 + 32 + tv];
-      const bfloat bet = bfloat(gdn_sigm(b));
+      const bfloat bet = bfloat(sigm(b));
       const float xa = float(bfloat(al + dtBias[tv]));
       const float sp =
-          float(bfloat(max(xa, 0.f) + fast::log2(1.f + fast::exp2(-kGdnLog2e * fabs(xa))) * 0.69314718056f));
+          float(bfloat(max(xa, 0.f) + fast::log2(1.f + fast::exp2(-kLog2e * fabs(xa))) * 0.69314718056f));
       const float dec = fast::exp(ssmA[tv] * sp);
       sh.beta[tok] = bet;
       sh.decay[tok] = dec;
@@ -309,10 +306,10 @@ inline void gdn_fused_impl(device float *S, device const bfloat *convIn, device 
     const float n1 = float(bfloat((v.y * inv) * nw.y));
     const float n2 = float(bfloat((v.z * inv) * nw.z));
     const float n3 = float(bfloat((v.w * inv) * nw.w));
-    const bfloat4 outBf = bfloat4(bfloat(n0 / (1.f + fast::exp2(-kGdnLog2e * z.x))),
-                                  bfloat(n1 / (1.f + fast::exp2(-kGdnLog2e * z.y))),
-                                  bfloat(n2 / (1.f + fast::exp2(-kGdnLog2e * z.z))),
-                                  bfloat(n3 / (1.f + fast::exp2(-kGdnLog2e * z.w))));
+    const bfloat4 outBf = bfloat4(bfloat(n0 / (1.f + fast::exp2(-kLog2e * z.x))),
+                                  bfloat(n1 / (1.f + fast::exp2(-kLog2e * z.y))),
+                                  bfloat(n2 / (1.f + fast::exp2(-kLog2e * z.z))),
+                                  bfloat(n3 / (1.f + fast::exp2(-kLog2e * z.w))));
     ((device bfloat4 *)(hOutBf + ulong(r) * 4096 + tv * kGdnHeadDim))[lane] = outBf;
   }
 }
