@@ -13,20 +13,10 @@ namespace q4e {
 
 namespace {
 
-constexpr uint32_t P = DraftModel::kProposals, C = DraftModel::kCandidates;
+static_assert(kMaxVerifyRows == Engine::kMaxRows);
 
 using Clock = std::chrono::steady_clock;
 double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
-
-// Position p's candidate scores after the candidate `pred` of position p - 1
-// (position 0's predecessor 0 is the anchor), and their softmax.
-void probabilities(const DraftModel::Lattice &l, uint32_t p, uint32_t pred, double *scores, double *q) {
-  double top = -INFINITY;
-  for (uint32_t c = 0; c < C; ++c) top = std::max(top, scores[c] = double(l.logits[p][c]) + l.edges[p][pred][c]);
-  double mass = 0;
-  for (uint32_t c = 0; c < C; ++c) mass += q[c] = std::exp(scores[c] - top);
-  for (uint32_t c = 0; c < C; ++c) q[c] /= mass;
-}
 
 // The longest path along which each row holds the target's own next token and no stop token, and the token after it.
 TreeSampleResult greedyPath(const VerifyTree &tree, uint32_t most, const uint32_t *next) {
@@ -48,163 +38,7 @@ TreeSampleResult samplePath(const VerifyTree &tree, uint32_t most, TreeSampleRes
   return sampled;
 }
 
-LookupAgreement tokenAgreement(uint32_t token, uint32_t depth, const DraftModel::Lattice &l) {
-  if (depth >= P) return LookupAgreement::Unknown;
-  if (l.ids[depth][0] == token) return LookupAgreement::Top;
-  for (uint32_t c = 1; c < C; ++c)
-    if (l.ids[depth][c] == token) return LookupAgreement::Candidate;
-  return LookupAgreement::Absent;
-}
-
 } // namespace
-
-uint32_t selectAdaptiveRows(const VerifyTree &tree, const TreePolicy &policy, double baseCostRatio) {
-  if (!policy.cost.adaptive || tree.estimates.size() != tree.tokens.size()) return uint32_t(tree.tokens.size());
-  return selectAdaptiveRows(tree.estimates, policy.cost, baseCostRatio);
-}
-
-VerifyTree buildVerify(const DraftModel::Lattice &l, uint32_t anchor, const LookupMatch &match,
-                       const LookupAcceptance &acceptance, const TreePolicy &policy) {
-  VerifyTree t{{anchor}, {-1}, {0}, {1.0}, 0};
-  double scores[C], q[C];
-  if (policy.rows == 0) {
-    uint32_t pred = 0;
-    for (uint32_t p = 0; p < P; ++p) {
-      probabilities(l, p, pred, scores, q);
-      uint32_t best = 0;
-      for (uint32_t c = 1; c < C; ++c)
-        if (scores[c] > scores[best]) best = c;
-      t.tokens.push_back(l.ids[p][best]);
-      t.parents.push_back(int32_t(p));
-      t.fromLookup.push_back(0);
-      pred = best;
-    }
-    return t;
-  }
-  if (policy.rows >= Engine::kMaxRows) throw std::runtime_error("a verify tree takes at most 15 draft rows");
-
-  const uint32_t chainLen =
-      (policy.lookupRows > 0 && match.length >= kLookupShortest)
-          ? uint32_t(std::min<size_t>({match.tokens.size(), size_t(policy.lookupRows), size_t(policy.rows)}))
-          : 0u;
-  double chainRates[Engine::kMaxRows] = {};
-  for (uint32_t d = 0; d < chainLen; ++d) {
-    const LookupAgreement ag = tokenAgreement(match.tokens[d], d, l);
-    double r = double(acceptance.rate(match.length, d, ag));
-    // When a lookup token is not even in the draft's top-16 candidates, discount
-    // it so an edit boundary does not evict a confident draft continuation.
-    if (ag == LookupAgreement::Absent) r *= 0.35;
-    chainRates[d] = r;
-  }
-
-  struct Row {
-    uint32_t depth, candIndex;
-    double estimate;
-    bool onChain;
-    bool draftExpanded;
-  };
-  struct Entry {
-    double estimate;
-    uint32_t parent, depth, candIndex, token;
-    bool fromChain;
-  };
-
-  std::vector<Row> rows{{0, 0, 1.0, chainLen > 0, true}};
-  std::vector<Entry> entries;
-
-  const auto chance = [&](double x, uint32_t p) {
-    x = std::clamp(x, 1e-6, 1 - 1e-6);
-    return 1.0 / (1.0 + std::exp(-(policy.slope * std::log(x / (1.0 - x)) + policy.intercepts[p])));
-  };
-
-  const auto expandDraft = [&](uint32_t row, uint32_t predCand, double rowEstimate) {
-    const Row &r = rows[row];
-    if (r.depth >= P) return;
-    probabilities(l, r.depth, r.depth ? predCand : 0, scores, q);
-    uint32_t order[C];
-    std::iota(order, order + C, 0u);
-    std::stable_sort(order, order + C, [&](uint32_t a, uint32_t b) { return scores[a] > scores[b]; });
-    double left = 1.0, previous = 1.0;
-    for (uint32_t k = 0; k < std::min(policy.children, C); ++k) {
-      const uint32_t c = order[k];
-      const uint32_t tok = l.ids[r.depth][c];
-      const double own = std::min({chance(q[c], r.depth), left, previous});
-      left -= own;
-      previous = own;
-      entries.push_back({rowEstimate * own, row, r.depth, c, tok, false});
-    }
-  };
-
-  expandDraft(0, 0, 1.0);
-  if (chainLen > 0) entries.push_back({chainRates[0], 0, 0, 0, match.tokens[0], true});
-
-  while (rows.size() < policy.rows + 1 && !entries.empty()) {
-    auto best = entries.begin();
-    for (auto it = entries.begin(); it != entries.end(); ++it)
-      if (it->estimate > best->estimate) best = it;
-    const Entry e = *best;
-    entries.erase(best);
-
-    // Deduplicate: a lookup token and a draft candidate can propose the same (parent, token).
-    uint32_t existing = 0;
-    for (uint32_t r = e.parent + 1; r < rows.size(); ++r)
-      if (t.parents[r] == int32_t(e.parent) && t.tokens[r] == e.token) {
-        existing = r;
-        break;
-      }
-
-    if (existing != 0) {
-      if (e.fromChain) {
-        if (e.depth + 1 < chainLen)
-          entries.push_back({e.estimate * chainRates[e.depth + 1], existing, e.depth + 1, 0, match.tokens[e.depth + 1], true});
-      } else if (!rows[existing].draftExpanded) {
-        rows[existing].candIndex = e.candIndex;
-        rows[existing].draftExpanded = true;
-        if (e.depth + 1 < P) expandDraft(existing, e.candIndex, e.estimate);
-      }
-      continue;
-    }
-
-    const uint32_t newRow = uint32_t(rows.size());
-    const bool onChain = rows[e.parent].onChain && e.depth < chainLen && e.token == match.tokens[e.depth];
-    rows.push_back({e.depth + 1, e.candIndex, e.estimate, onChain, !e.fromChain});
-    t.tokens.push_back(e.token);
-    t.parents.push_back(int32_t(e.parent));
-    t.fromLookup.push_back(e.fromChain ? 1 : 0);
-    t.estimates.push_back(e.estimate);
-    if (e.fromChain) ++t.lookupRows;
-
-    if (e.fromChain) {
-      if (e.depth + 1 < chainLen)
-        entries.push_back({e.estimate * chainRates[e.depth + 1], newRow, e.depth + 1, 0, match.tokens[e.depth + 1], true});
-    } else if (e.depth + 1 < P) {
-      expandDraft(newRow, e.candIndex, e.estimate);
-    }
-  }
-  return t;
-}
-
-void observeLookup(const DraftModel::Lattice &lattice, const VerifyTree &tree, const LookupMatch &match,
-                   const std::vector<uint32_t> &acceptedTokens, LookupAcceptance &acceptance) {
-  if (match.length < kLookupShortest || match.tokens.empty()) return;
-  std::vector<LookupAgreement> verified;
-  uint32_t accepted = 0;
-  uint32_t row = 0;
-  for (uint32_t d = 0; d < match.tokens.size() && d < acceptedTokens.size(); ++d) {
-    uint32_t child = 0;
-    for (uint32_t r = row + 1; r < tree.tokens.size(); ++r)
-      if (tree.parents[r] == int32_t(row) && tree.tokens[r] == match.tokens[d]) {
-        child = r;
-        break;
-      }
-    if (child == 0) break;
-    verified.push_back(tokenAgreement(match.tokens[d], d, lattice));
-    if (acceptedTokens[d] != match.tokens[d]) break;
-    ++accepted;
-    row = child;
-  }
-  if (!verified.empty()) acceptance.observe(match.length, verified, accepted);
-}
 
 Speculator::Speculator(Engine &target, DraftModel &draft) : target_(target), draft_(draft) {}
 
@@ -285,19 +119,6 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   st.firstEmission = st.generated;
 
   double adaptiveBase = double(policy.cost.baseCostRatio);
-  auto trimTree = [&](VerifyTree &tree) {
-    if (!policy.cost.adaptive) return;
-    const uint32_t keepT = selectAdaptiveRows(tree, policy, adaptiveBase);
-    if (keepT < tree.tokens.size()) {
-      tree.tokens.resize(keepT);
-      tree.parents.resize(keepT);
-      tree.fromLookup.resize(keepT);
-      tree.estimates.resize(keepT);
-      uint32_t lk = 0;
-      for (uint8_t fl : tree.fromLookup) lk += (fl != 0);
-      tree.lookupRows = lk;
-    }
-  };
   auto observeStepCost = [&](uint32_t T, double verifyGpuSec, double draftSec) {
     if (!policy.cost.adaptive || !policy.onlineCost) return;
     bool accepted = false;
@@ -321,7 +142,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
                                   ? lookup.proposals(std::min(policy.lookupRows, policy.rows))
                                   : LookupMatch{};
     VerifyTree tree = buildVerify(lat, next, match, lookupAcceptance_, policy);
-    trimTree(tree);
+    trimTree(tree, policy, adaptiveBase);
     const auto c2 = Clock::now();
     const uint32_t rows = uint32_t(tree.tokens.size());
     const uint32_t maxAccept = 1 + std::min(rows - 1, maxTokens - st.generated);
