@@ -45,37 +45,39 @@ Gpu::Gpu(const std::string &metallibPath) {
   library_ = [device_ newLibraryWithURL:url error:&err];
   if (!library_) throw std::runtime_error("cannot load " + metallibPath + ": " + err.localizedDescription.UTF8String);
   grids_ = makeGrids(device_);
+  residency_ = [device_ newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
+  if (!residency_) throw std::runtime_error(std::string("no residency set: ") + err.localizedDescription.UTF8String);
+  [(id<MTLCommandQueue>)queue_ addResidencySet:residency_];
 }
 
 Gpu::~Gpu() = default;
 
+id Gpu::own(id buffer) {
+  if (!buffer) throw std::runtime_error("GPU buffer allocation failed");
+  [residency_ addAllocation:buffer];
+  [residency_ commit];
+  return buffer;
+}
+
 BufView Gpu::wrap(void *base, uint64_t bytes) {
-  const uint64_t page = 16384;
-  const uint64_t len = (bytes + page - 1) / page * page;
-  id<MTLBuffer> b = [device_ newBufferWithBytesNoCopy:base
-                                               length:len
-                                              options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
-                                          deallocator:nil];
-  if (!b) throw std::runtime_error("newBufferWithBytesNoCopy failed");
-  owned_.push_back(b);
+  id<MTLBuffer> b = own([device_ newBufferWithBytesNoCopy:base
+                                                   length:(bytes + kPage - 1) / kPage * kPage
+                                                  options:MTLResourceStorageModeShared |
+                                                          MTLResourceHazardTrackingModeUntracked
+                                              deallocator:nil]);
   return {b, 0, static_cast<uint8_t *>(base)};
 }
 
 BufView Gpu::alloc(uint64_t bytes, const char *label) {
-  id<MTLBuffer> b = [device_ newBufferWithLength:std::max<uint64_t>(bytes, 16) options:MTLResourceStorageModeShared];
-  if (!b) throw std::runtime_error("buffer allocation failed");
-  if (label) b.label = [NSString stringWithUTF8String:label];
-  std::memset(b.contents, 0, b.length);
-  owned_.push_back(b);
-  allocated_ += b.length;
-  return {b, 0, static_cast<uint8_t *>(b.contents)};
+  const BufView v = allocScratch(bytes, label);
+  std::memset(v.host, 0, [v.buffer length]);
+  return v;
 }
 
 BufView Gpu::allocScratch(uint64_t bytes, const char *label) {
-  id<MTLBuffer> b = [device_ newBufferWithLength:std::max<uint64_t>(bytes, 16) options:MTLResourceStorageModeShared];
-  if (!b) throw std::runtime_error("buffer allocation failed");
+  id<MTLBuffer> b =
+      own([device_ newBufferWithLength:std::max<uint64_t>(bytes, 16) options:MTLResourceStorageModeShared]);
   if (label) b.label = [NSString stringWithUTF8String:label];
-  owned_.push_back(b);
   allocated_ += b.length;
   return {b, 0, static_cast<uint8_t *>(b.contents)};
 }

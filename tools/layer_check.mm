@@ -116,7 +116,7 @@ std::vector<Snap> runStep(Engine &e, ref::Model &r, uint32_t L, const Step &st, 
         idx[i * 16 + h] = i * 16 + h;
       }
     }
-    e.pleTable.view = mini;
+    e.pleTable = mini;
   }
   const auto take = [&] {
     const auto v = [&](BufView b, uint32_t n) { return std::vector<float>(f(b), f(b) + n); };
@@ -159,7 +159,6 @@ std::vector<Snap> runStep(Engine &e, ref::Model &r, uint32_t L, const Step &st, 
 
 EngineOptions layerOptions(uint32_t L) {
   EngineOptions opt;
-  opt.copyWeights = true;
   opt.allLayers = false;
   opt.layers = {L};
   opt.globals = false;
@@ -330,7 +329,6 @@ int checkTreeBits(const std::string &gguf, const std::string &lib, uint32_t L) {
 
 int checkHead(const std::string &gguf, const std::string &lib) {
   EngineOptions opt;
-  opt.copyWeights = true;
   opt.allLayers = false;
   Engine e(gguf, lib, opt);
   const GgufModel &m = e.model();

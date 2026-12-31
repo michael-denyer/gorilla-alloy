@@ -328,7 +328,7 @@ void Engine::accept(const std::vector<uint32_t> &path) {
 
 void Engine::embed(Encoder &enc, uint32_t rows) {
   const uint32_t vocab = kVocab;
-  enc.dispatchThreads("hc_init", {embedding.view, s.tokens, s.streams}, size(2048, rows), size(256), &vocab,
+  enc.dispatchThreads("hc_init", {embedding, s.tokens, s.streams}, size(2048, rows), size(256), &vocab,
                       sizeof vocab);
 }
 
@@ -460,7 +460,7 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
     if (needQsa) {
       // Single-dispatch fused 8-way K-split N=32 matmul2d (tg 0..31) + previous-step commit (tg 32).
       enc.dispatch(rows <= 8 ? "qsa_proj_k_commit_s8_r8" : "qsa_proj_k_commit_s8_r16",
-                   {w.qsaKProj.view, s.xBf16, s.attnPart, s.m2dCounters, qsaPendIn, qsaPendOut, qsaPrevTape,
+                   {w.qsaKProj, s.xBf16, s.attnPart, s.m2dCounters, qsaPendIn, qsaPendOut, qsaPrevTape,
                     qsaCurTape, st.qsaIndex, w.qsaKNorm, invFreq},
                    size(33), size(128), &step_, sizeof step_);
     }
@@ -478,7 +478,7 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
   } else {
     // 4-way K-split full N=32 matmul2d using s.attnPart as temp scratch, reduced in qsa_prep_commit_s4.
     enc.dispatch(rows <= 8 ? "qsa_proj_qk_m2d_s4_r8" : "qsa_proj_qk_m2d_s4_r16",
-                 {w.qsaQProj.view, w.qsaKProj.view, s.xBf16, s.attnPart}, size(20, 4), size(256), &rows, sizeof rows);
+                 {w.qsaQProj, w.qsaKProj, s.xBf16, s.attnPart}, size(20, 4), size(256), &rows, sizeof rows);
     enc.dispatch(rows <= 8 ? "qsa_prep_commit_s4_r8" : "qsa_prep_commit_s4_r16",
                  {qsaPendIn, qsaPendOut, qsaPrevTape, qsaCurTape, s.attnPart, st.qsaIndex, s.qsaBlockKeys, s.qsaQBf,
                   w.qsaKNorm, w.qsaQNorm, invFreq},
@@ -530,7 +530,7 @@ void Engine::pleHash(Encoder &enc, uint32_t rows) {
 
 void Engine::pleFromIdx(Encoder &enc, uint32_t rows) {
   const LayerWeights &w = layers[1];
-  enc.dispatchThreads("ple_gather", {pleTable.view, s.pleIdx, s.pleRows}, size(64, rows), size(64));
+  enc.dispatchThreads("ple_gather", {pleTable, s.pleIdx, s.pleRows}, size(64, rows), size(64));
   denseMatmul(*this, enc, w.pleKey, s.pleRows, XType::F32, s.pleK, rows, 2048, 8192, true);
   denseMatmul(*this, enc, w.pleValue, s.pleRows, XType::F32, s.pleV, rows, 2048, 2048, true);
   enc.dispatch("ple_gate",

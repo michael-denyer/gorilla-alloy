@@ -20,10 +20,9 @@ struct DenseM2d {
   explicit operator bool() const { return buf.buffer != nullptr; }
 };
 
-// A weight matrix in place in the mmapped GGUF: its buffer view and row shape.
+// A weight matrix in the mmapped GGUF, its row shape and its repacked copy, which the GPU reads.
 struct Weight {
   const Tensor *t = nullptr;
-  BufView view;
   DenseM2d m2d;               // optional lossless plane-of-64 repack for matmul2d(16, 32, 16)
   uint32_t K = 0, N = 0;      // inputs per row, rows (per expert for 3-D tensors)
   uint64_t rowBytes = 0, expertBytes = 0;
@@ -47,7 +46,7 @@ struct LayerWeights {
   Weight q, k, v, o;
   BufView qNorm, kNorm; // F32
   // QSA indexer (attention layers)
-  Weight qsaQProj, qsaKProj; // BF16 [2048, 512], [2048, 128]
+  BufView qsaQProj, qsaKProj; // BF16 [2048, 512], [2048, 128]
   BufView qsaQNorm, qsaKNorm; // F32 [128]
   // MoE
   Weight router;      // F32 [256][2048]
@@ -99,14 +98,9 @@ struct Scratch {
 };
 
 struct EngineOptions {
-  // Copy weights into GPU buffers instead of binding the mmapped files, so a
-  // test makes only the layers it binds resident.
-  // The embedding and the PLE table are never copied (tests feed the streams
-  // and the gathered rows).
-  bool copyWeights = false;
   bool allLayers = true;
   std::vector<uint32_t> layers; // bound when allLayers is false
-  bool globals = true;          // final mix and head, and the tables when not copying
+  bool globals = true;          // embedding, PLE table, final mix and head
   uint32_t maxContext = 0;      // KV and QSA capacity; 0: kDefaultMaxContext
   bool useCache = true;         // persistent on-disk repack cache (--no-cache / GORILLA_ALLOY_NO_CACHE=1 disables)
   std::string cacheDir;         // override cache directory (--cache-dir PATH / GORILLA_ALLOY_CACHE_DIR)
@@ -189,12 +183,15 @@ public:
 
   Weight weight(const std::string &name);
   BufView f32(const std::string &name);  // F32 tensor in place, or a widened copy of a BF16 one
+  // GPU memory with a tensor's bytes: a copy if it is small, else its pages of the mapped file. Metal keeps whole buffers
+  // resident, so a buffer over the file would hold all of it in memory, beside the repacked weights.
   BufView view(const Tensor &t);
 
   std::vector<LayerWeights> layers;
   std::vector<LayerState> state;
   HyperWeights finalHyper;
-  Weight embedding, output, pleTable;
+  BufView embedding, pleTable;
+  Weight output;
   PleArgs ple{};
   Scratch s;
   BufView invFreq; // RoPE inverse frequencies [32]
@@ -206,7 +203,6 @@ private:
   std::unique_ptr<RepackCache> repackCache_;
   std::unique_ptr<Gpu> gpu_;
   EngineOptions options_;
-  std::vector<BufView> files_;
   std::vector<uint32_t> history_, pending_, folded_;
   uint32_t maxContext_ = kDefaultMaxContext, maxQsaBlocks_ = 0, maxQsaMaskWords_ = 0;
   uint32_t position_ = 0, fold_ = 0, parity_ = 0;

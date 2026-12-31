@@ -110,14 +110,9 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
       gpu_(std::make_unique<Gpu>(metallib)), options_(options) {
   requireModelShapes(*model_);
   checkDecodeKernels(*gpu_);
-  if (!options_.copyWeights)
-    for (auto &f : model_->files) files_.push_back(gpu_->wrap(f.base, f.size));
-
   if (options_.globals) {
-    if (!options_.copyWeights) {
-      embedding = weight("token_embd.weight");
-      pleTable = weight("per_layer_token_embd.weight");
-    }
+    embedding = view(model_->tensor("token_embd.weight"));
+    pleTable = view(model_->tensor("per_layer_token_embd.weight"));
     output = weight("output.weight");
     finalHyper = hyper("output_hc", false);
   }
@@ -194,7 +189,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
 
   // Persistent repack cache applies to full-model non-copy runs.
   const std::string cacheDir =
-      (options_.allLayers && options_.globals && !options_.copyWeights)
+      (options_.allLayers && options_.globals)
           ? RepackCache::resolveCacheDir(options_.useCache, options_.cacheDir)
           : std::string{};
   std::array<uint8_t, 32> fingerprint{};
@@ -423,8 +418,8 @@ void Engine::bindLayer(uint32_t L) {
     w.o = weight(b + "attn_output.weight");
     w.qNorm = f32(b + "attn_q_norm.weight");
     w.kNorm = f32(b + "attn_k_norm.weight");
-    w.qsaQProj = weight(b + "indexer.q_proj.weight");
-    w.qsaKProj = weight(b + "indexer.k_proj.weight");
+    w.qsaQProj = view(model_->tensor(b + "indexer.q_proj.weight"));
+    w.qsaKProj = view(model_->tensor(b + "indexer.k_proj.weight"));
     w.qsaQNorm = f32(b + "indexer.q_norm.weight");
     w.qsaKNorm = f32(b + "indexer.k_norm.weight");
   } else {
@@ -455,20 +450,20 @@ void Engine::bindLayer(uint32_t L) {
 }
 
 BufView Engine::view(const Tensor &t) {
-  if (options_.copyWeights) {
+  if (t.bytes < (1u << 20)) {
     BufView out = gpu_->alloc(t.bytes, t.name.c_str());
     std::memcpy(out.host, t.data, t.bytes);
     return out;
   }
-  const BufView &file = files_[t.file];
-  return {file.buffer, t.offset, file.host + t.offset};
+  const uint64_t pad = reinterpret_cast<uintptr_t>(t.data) % Gpu::kPage;
+  const BufView pages = gpu_->wrap(const_cast<uint8_t *>(t.data) - pad, t.bytes + pad);
+  return {pages.buffer, pad, pages.host + pad};
 }
 
 Weight Engine::weight(const std::string &name) {
   const Tensor &t = model_->tensor(name);
   Weight w;
   w.t = &t;
-  w.view = view(t);
   w.K = uint32_t(t.dims[0]);
   w.N = uint32_t(t.dims.size() > 1 ? t.dims[1] : 1);
   w.rowBytes = t.rowBytes();

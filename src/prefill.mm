@@ -230,7 +230,7 @@ Prefill::Prefill(Engine &eng) : eng_(eng) {
   i8Scales_ = slice(i8Act_, offI8Scales);
   i8Terms_ = slice(i8Act_, offI8Terms);
 
-  const bool hasQsaAlloc = eng_.maxContext() > kQsaThreshold && eng_.maxQsaBlocks() > 0 && eng_.layers[3].qsaKProj.t;
+  const bool hasQsaAlloc = eng_.maxContext() > kQsaThreshold && eng_.maxQsaBlocks() > 0 && eng_.layers[3].qsaKProj.buffer;
   if (hasQsaAlloc) {
     qsaScoreStride_ = ceilDiv(eng_.maxQsaBlocks(), 64u) * 64u;
     qsaMaskWords_ = ceilDiv(eng_.maxQsaBlocks(), 32u);
@@ -470,7 +470,7 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
   dispatchTriple(enc, fromDense(w.q), Q_, 8192u, fromDense(w.k), K_, 512u, fromDense(w.v), V_, 512u,
                  xBf_, rows, 2048u, &act, xPreQ);
 
-  const bool hasQsa = st.qsaIndex.buffer && w.qsaKProj.t && qsaK_.buffer;
+  const bool hasQsa = st.qsaIndex.buffer && w.qsaKProj.buffer && qsaK_.buffer;
   const uint32_t endPos = pos0 + rows; // exclusive
   const bool needSparse = hasQsa && (endPos > kQsaThreshold);
   const uint32_t sparse0 = needSparse ? (pos0 >= kQsaThreshold ? 0u : (kQsaThreshold - pos0)) : rows;
@@ -487,11 +487,11 @@ void Prefill::attention(Encoder &enc, uint32_t L, uint32_t pos0, uint32_t rows, 
                             qsaMaskWords_};
     if (rows <= 256u) {
       enc.dispatch("prefill_qsa_proj_qk_ksplit",
-                   {w.qsaQProj.view, w.qsaKProj.view, xBf_, qsaQ_, qsaK_},
+                   {w.qsaQProj, w.qsaKProj, xBf_, qsaQ_, qsaK_},
                    sz(needSparse ? 20u : 4u, ceilDiv(rows, 16u)), sz(256), &qa, sizeof qa);
     } else {
       enc.dispatch("prefill_qsa_proj_qk",
-                   {w.qsaQProj.view, w.qsaKProj.view, xBf_, qsaQ_, qsaK_},
+                   {w.qsaQProj, w.qsaKProj, xBf_, qsaQ_, qsaK_},
                    sz(needSparse ? 10u : 2u, ceilDiv(rows, 32u)), sz(128), &qa, sizeof qa);
     }
     if (nNewBlks > 0u) {
@@ -638,7 +638,7 @@ void Prefill::ple(Encoder &enc, uint32_t pos0, uint32_t rows) {
   pa.pos0 = pos0;
   pa.rows = rows;
   enc.dispatchThreads("prefill_ple_hash", {allTokens_, pleIdx_}, sz(16, rows), sz(16, 1), &pa, sizeof pa);
-  enc.dispatchThreads("prefill_ple_gather", {eng_.pleTable.view, pleIdx_, pleRows_}, sz(64, rows), sz(64, 1));
+  enc.dispatchThreads("prefill_ple_gather", {eng_.pleTable, pleIdx_, pleRows_}, sz(64, rows), sz(64, 1));
   const I8ActViews act{i8Codes_, i8Scales_, i8Terms_};
   dispatchPair(enc, fromDense(w.pleKey), pleK_, 8192u, fromDense(w.pleValue), pleV_, 2048u, pleRows_, rows, 2048u, &act);
   enc.dispatch("prefill_ple_gate",
@@ -653,7 +653,7 @@ void Prefill::ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t c
                           bool isFinal, bool wantCaptures, bool allRowsHead) {
   const uint32_t vocab = Engine::kVocab;
   const BufView tokChunk{allTokens_.buffer, allTokens_.offset + uint64_t(pos0) * 4ull, nullptr};
-  enc.dispatchThreads("prefill_hc_init", {eng_.embedding.view, tokChunk, streams_}, sz(2048, rows), sz(256, 1),
+  enc.dispatchThreads("prefill_hc_init", {eng_.embedding, tokChunk, streams_}, sz(2048, rows), sz(256, 1),
                       &vocab, sizeof vocab);
   bool prevCombFused = false;
   for (uint32_t L = 0; L < Engine::kLayers; ++L) {
