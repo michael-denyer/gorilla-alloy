@@ -131,7 +131,11 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     const LookupMatch match = (policy.lookupRows > 0 && policy.rows > 0)
                                   ? lookup.proposals(std::min(policy.lookupRows, policy.rows))
                                   : LookupMatch{};
-    const VerifyTree tree = buildVerify(lat, next, match, lookupAcceptance_, policy);
+    // All rows of a step use the same kind of attention. A tree with rows on both sides of the position where plain
+    // decoding changes from dense to sparse attention would round its first rows in another way than plain decoding.
+    const uint32_t position = target_.position();
+    const uint32_t deepest = position < kQsaThreshold ? kQsaThreshold - 1 - position : kMaxVerifyRows - 1;
+    const VerifyTree tree = buildVerify(lat, next, match, lookupAcceptance_, policy, deepest);
     const auto c2 = Clock::now();
     const uint32_t rows = uint32_t(tree.tokens.size());
     const uint32_t maxAccept = 1 + std::min(rows - 1, maxTokens - st.generated);

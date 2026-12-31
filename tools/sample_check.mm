@@ -294,7 +294,7 @@ int main(int argc, char **argv) {
 
     bool allOk = runSyntheticTests(engine.gpu(), 0.001 / 9.0); // Bonferroni over its 9 tests
 
-    const std::vector<std::pair<const char *, std::string>> prompts = {
+    std::vector<std::pair<const char *, std::string>> prompts = {
         {"prose", "Explain why the sky is blue."}, // under 33 tokens, so ingested without Prefill
         {"code", "Write a C function int gcd(int a, int b) that returns the greatest common divisor."},
         {"math", "Solve for x: 3x + 7 = 22. Answer concisely."},
@@ -354,6 +354,11 @@ int main(int argc, char **argv) {
       }
     };
 
+    // A reply that begins with dense attention and changes to sparse attention at kQsaThreshold.
+    std::string sky = prompts[0].second;
+    while (chatTokens(tok, sky).size() < kQsaThreshold - 16) sky += " " + prompts[0].second;
+    prompts.emplace_back("long", sky);
+
     // Speculation must not change the text: greedy, and for each seed when sampling.
     std::printf("\n=== Speculation vs plain decoding, token for token (rows=%u) ===\n", policy.rows);
     SamplingParams pure;
@@ -383,6 +388,7 @@ int main(int argc, char **argv) {
     if (policy.rows != Engine::kMaxRows - 1) {
       TreePolicy fullTree = policy;
       fullTree.rows = Engine::kMaxRows - 1;
+      fullTree.leastEstimate = 0;
       const auto prompt = chatTokens(tok, prompts[1].second);
       uint32_t same16 = 0;
       for (SamplingParams ssp : {sp, minPOnly}) {

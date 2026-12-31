@@ -59,6 +59,15 @@ int main() {
     if (i % 3 == 1)
       for (uint32_t p = 0; p < Lattice::kProposals; ++p) found.tokens[p] = l.ids[p][rng() % 4];
     checkShape(buildVerify(l, 5, found, acceptance, policy), 5, policy.rows);
+    // With a depth limit, the same tree without the rows below it, or with others in their place.
+    policy.rows = i % 5 ? policy.rows : 0;
+    for (uint32_t deepest = 0; deepest < 9; ++deepest) {
+      const VerifyTree t = buildVerify(l, 5, found, acceptance, policy, deepest);
+      std::vector<uint32_t> depth(t.tokens.size());
+      for (size_t r = 1; r < depth.size(); ++r) depth[r] = depth[t.parents[r]] + 1;
+      check(*std::max_element(depth.begin(), depth.end()) <= deepest, "no row is below the depth limit");
+      check(deepest == 0 || depth.size() > 1, "a limit above 0 leaves rows");
+    }
   }
 
   // A draft that is certain gives one chain of its best tokens, whether or not the policy builds a tree.
