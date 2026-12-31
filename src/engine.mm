@@ -298,6 +298,7 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
         items.push_back({dt.key, dt.w->m2d.buf.host, dt.bytes, dt.p1Off, dt.metaOff, dt.type, 0});
       for (const auto &mt : moeM2dTargets)
         items.push_back({mt.key, mt.out->p0.host, mt.bytes, mt.p1Off, mt.metaOff, mt.type, 0});
+      RepackCache::saveAtomic(repackCachePath_, fingerprint, items);
     }
   }
 
