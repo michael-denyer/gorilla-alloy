@@ -124,6 +124,8 @@ The two engines ran on different schedules, so a few tokens per second between t
 
 On average, a decode cycle takes 1.40 ms for the draft and 17.92 ms for the check, **19.3 ms** in all, and writes 4.57 tokens. A cycle of Splash takes 20.60 ms.
 
+The code on `main` is faster than this release. It scores **294.9 tok/s** over five rounds (275.3 to 306.0, with `--nonce-seed 42`). [docs/results.md](docs/results.md#300-toks) says what limits it.
+
 ### Other measurements
 
 These are from 21 December 2026, from the versions just before release v0.1.0.
