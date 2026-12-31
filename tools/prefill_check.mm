@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -93,6 +94,18 @@ void checkFlushedBranch(Engine &eng, const std::vector<uint32_t> &tokens) {
   if (nextLogits({tokens[0], tokens[2], tokens[1]}, branch, {0, 2}) !=
       nextLogits({tokens[0], tokens[1]}, nullptr, {0, 1}))
     throw std::runtime_error("flushPending() left another state after a branch than after a chain");
+
+  // Nine or more kept rows take the kernels for 16. Row 1 is a dropped guess, so every kept row after it moves.
+  std::vector<uint32_t> chain(tokens.begin(), tokens.begin() + std::min<size_t>(tokens.size(), 11)), wide = chain;
+  wide.insert(wide.begin() + 1, tokens[2]);
+  std::vector<int32_t> parents(wide.size());
+  std::iota(parents.begin(), parents.end(), -1);
+  parents[1] = parents[2] = 0;
+  std::vector<uint32_t> chainPath(chain.size()), widePath(chain.size());
+  std::iota(chainPath.begin(), chainPath.end(), 0);
+  std::iota(widePath.begin() + 1, widePath.end(), 2);
+  if (nextLogits(wide, parents.data(), widePath) != nextLogits(chain, nullptr, chainPath))
+    throw std::runtime_error("flushPending() left another state after a wide branch than after a chain");
 }
 
 // The 8 experts of every token at every layer, [token][layer][8].
