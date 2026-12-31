@@ -97,7 +97,9 @@ def preflight() -> str:
             for _ in range(50):
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
-                        client.sendall(b"OPTIONS /v1/chat/completions HTTP/1.1\r\nOrigin: http://localhost:3000\r\n\r\n")
+                        client.sendall(
+                            b"OPTIONS /v1/chat/completions HTTP/1.1\r\nOrigin: http://localhost:3000\r\n\r\n"
+                        )
                         return client.recv(4096).decode()
                 except ConnectionRefusedError:
                     time.sleep(0.1)
