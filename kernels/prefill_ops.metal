@@ -29,6 +29,87 @@ inline float p_tg_sum(float v, threadgroup float *scratch, uint tid) {
   return out;
 }
 
+// The hyper-connection norms run 1024 threads a row, 256 for each stream, and each thread holds two runs of 4 values:
+// at d0 and d1 of its stream, c0 and c1 of the row.
+struct HcPlace {
+  uint s, sg, lane, d0, d1, c0, c1;
+};
+
+[[clang::always_inline]] inline HcPlace hc_place(uint tid) {
+  HcPlace p;
+  p.s = tid >> 8;
+  p.sg = (tid & 255u) >> 5;
+  p.lane = tid & 31u;
+  p.d0 = (tid & 255u) * 4u;
+  p.d1 = p.d0 + 1024u;
+  p.c0 = p.s * kPHidden + p.d0;
+  p.c1 = p.s * kPHidden + p.d1;
+  return p;
+}
+
+// A thread's part of the 4 products with the Q8_0 injection rows, which are interleaved.
+[[clang::always_inline]] inline void hc_inject_q8(device const uchar *inject, uint c0, uint c1, float4 xn0, float4 xn1, thread float (&p)[4]) {
+  device const uint4 *iq = (device const uint4 *)inject;
+  device const half4 *isc = (device const half4 *)(inject + 32768);
+  const uint4 u0 = iq[c0 >> 2];
+  const uint4 u1 = iq[c1 >> 2];
+  const float4 sc0 = float4(isc[c0 >> 5]);
+  const float4 sc1 = float4(isc[c1 >> 5]);
+  p[0] = dot(xn0, float4(as_type<char4>(u0.x)) * sc0.x) + dot(xn1, float4(as_type<char4>(u1.x)) * sc1.x);
+  p[1] = dot(xn0, float4(as_type<char4>(u0.y)) * sc0.y) + dot(xn1, float4(as_type<char4>(u1.y)) * sc1.y);
+  p[2] = dot(xn0, float4(as_type<char4>(u0.z)) * sc0.z) + dot(xn1, float4(as_type<char4>(u1.z)) * sc1.z);
+  p[3] = dot(xn0, float4(as_type<char4>(u0.w)) * sc0.w) + dot(xn1, float4(as_type<char4>(u1.w)) * sc1.w);
+}
+
+// Each simdgroup's sums of a stream's squares and injection products.
+[[clang::always_inline]] inline void hc_sums(threadgroup float (&scratch)[5][8], HcPlace at, float squares, thread float (&p)[4], bool inject) {
+  const float ss = simd_sum(squares);
+  if (inject) p[0] = simd_sum(p[0]), p[1] = simd_sum(p[1]), p[2] = simd_sum(p[2]), p[3] = simd_sum(p[3]);
+  if (at.lane == 0u) {
+    scratch[0][at.sg] = ss;
+    if (inject) scratch[1][at.sg] = p[0], scratch[2][at.sg] = p[1], scratch[3][at.sg] = p[2], scratch[4][at.sg] = p[3];
+  }
+}
+
+[[clang::always_inline]] inline float hc_total(threadgroup const float (&sums)[8]) {
+  return sums[0] + sums[1] + sums[2] + sums[3] + sums[4] + sums[5] + sums[6] + sums[7];
+}
+
+[[clang::always_inline]] inline bfloat4 hc_scaled(float4 x, float scale) {
+  return bfloat4(bfloat(x.x * scale), bfloat(x.y * scale), bfloat(x.z * scale), bfloat(x.w * scale));
+}
+
+// Codes a group of 32 values, 4 on each of 8 lanes, as INT8 with one scale: NaN where a value is not finite.
+[[clang::always_inline]] inline void hc_code(float4 v, bool finiteStream, uint lane, device char4 *code, device float *scale) {
+  const float4 ax = fabs(v);
+  float m = max(max(ax.x, ax.y), max(ax.z, ax.w));
+  m = max(m, simd_shuffle_xor(m, 1));
+  m = max(m, simd_shuffle_xor(m, 2));
+  m = max(m, simd_shuffle_xor(m, 4));
+  uint fin = (finiteStream && all(isfinite(v))) ? 1u : 0u;
+  fin &= simd_shuffle_xor(fin, 1);
+  fin &= simd_shuffle_xor(fin, 2);
+  fin &= simd_shuffle_xor(fin, 4);
+  const bool coded = (fin != 0u) && (m > 0.f);
+  *code = char4(clamp(rint(v * (coded ? 127.f / m : 0.f)), -127.f, 127.f));
+  if ((lane & 7u) == 0u) *scale = fin ? (m / 127.f) : as_type<float>(0x7fc00000u);
+}
+
+// The 4 streams' next mixing weights from their sums, on the first simdgroup.
+[[clang::always_inline]] inline void hc_mix_weights(threadgroup const float (&scratch)[kPStreams][5][8], uint tid, device float *wNew) {
+  const uint st = tid >> 3;
+  const uint k = tid & 7u;
+  float sv = scratch[st][0][k];
+  sv += simd_shuffle_xor(sv, 1);
+  sv += simd_shuffle_xor(sv, 2);
+  sv += simd_shuffle_xor(sv, 4);
+  const float scs = rsqrt(sv / float(kPHidden) + kPEps);
+  for (uint j = 0; j < 4u; ++j) {
+    const float tot = simd_sum(scratch[st][1 + j][k] * scs);
+    if (tid == 0u) wNew[j] = 2.f * sigm(tot / float(kPStreams));
+  }
+}
+
 // Embed tokens[0..rows-1] into all 4 bf16 hyper-connection streams.
 // Grid: (2048, rows), group: (256, 1).
 kernel void prefill_hc_init(device const ushort *embd [[buffer(0)]], device const uint *tokens [[buffer(1)]],
@@ -67,14 +148,8 @@ kernel void prefill_hc_norm_q8(device bfloat *streams [[buffer(0)]], device cons
                                device const float *wPrev [[buffer(6)]], constant PrefillHcArgs &a [[buffer(7)]],
                                uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float scratch[kPStreams][5][8];
-  const uint s = tid >> 8;
-  const uint lt = tid & 255u;
-  const uint sg = lt >> 5;
-  const uint lane = lt & 31u;
-  const uint d0 = lt * 4u;
-  const uint d1 = d0 + 1024u;
-  const uint c0 = s * kPHidden + d0;
-  const uint c1 = s * kPHidden + d1;
+  const HcPlace at = hc_place(tid);
+  const uint s = at.s, d0 = at.d0, d1 = at.d1, c0 = at.c0, c1 = at.c1;
 
   device bfloat4 *st4 = (device bfloat4 *)(streams + ulong(row) * kPWidth);
   device const float4 *nm4 = (device const float4 *)norm;
@@ -91,50 +166,25 @@ kernel void prefill_hc_norm_q8(device bfloat *streams [[buffer(0)]], device cons
   }
   const float4 xn0 = x0 * nm0;
   const float4 xn1 = x1 * nm1;
-  float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+  float p[4] = {};
   if (a.inject) {
-    device const uint4 *iq = (device const uint4 *)inject;
-    device const half4 *isc = (device const half4 *)(inject + 32768);
-    const uint4 u0 = iq[c0 >> 2];
-    const uint4 u1 = iq[c1 >> 2];
-    const float4 sc0 = float4(isc[c0 >> 5]);
-    const float4 sc1 = float4(isc[c1 >> 5]);
-    p0 = dot(xn0, float4(as_type<char4>(u0.x)) * sc0.x) + dot(xn1, float4(as_type<char4>(u1.x)) * sc1.x);
-    p1 = dot(xn0, float4(as_type<char4>(u0.y)) * sc0.y) + dot(xn1, float4(as_type<char4>(u1.y)) * sc1.y);
-    p2 = dot(xn0, float4(as_type<char4>(u0.z)) * sc0.z) + dot(xn1, float4(as_type<char4>(u1.z)) * sc1.z);
-    p3 = dot(xn0, float4(as_type<char4>(u0.w)) * sc0.w) + dot(xn1, float4(as_type<char4>(u1.w)) * sc1.w);
+    hc_inject_q8(inject, c0, c1, xn0, xn1, p);
   }
   if (a.combine) {
     st4[c0 >> 2] = bfloat4(x0);
     st4[c1 >> 2] = bfloat4(x1);
   }
-  const float ss = simd_sum(dot(x0, x0) + dot(x1, x1));
-  if (a.inject) p0 = simd_sum(p0), p1 = simd_sum(p1), p2 = simd_sum(p2), p3 = simd_sum(p3);
-  if (lane == 0u) {
-    scratch[s][0][sg] = ss;
-    if (a.inject) scratch[s][1][sg] = p0, scratch[s][2][sg] = p1, scratch[s][3][sg] = p2, scratch[s][4][sg] = p3;
-  }
+  hc_sums(scratch[s], at, dot(x0, x0) + dot(x1, x1), p, a.inject);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float ssTot = scratch[s][0][0] + scratch[s][0][1] + scratch[s][0][2] + scratch[s][0][3] +
-                      scratch[s][0][4] + scratch[s][0][5] + scratch[s][0][6] + scratch[s][0][7];
+  const float ssTot = hc_total(scratch[s][0]);
   const float scale = rsqrt(ssTot / float(kPHidden) + kPEps);
-  const bfloat4 nb0 = bfloat4(bfloat(xn0.x * scale), bfloat(xn0.y * scale), bfloat(xn0.z * scale), bfloat(xn0.w * scale));
-  const bfloat4 nb1 = bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale));
+  const bfloat4 nb0 = hc_scaled(xn0, scale);
+  const bfloat4 nb1 = hc_scaled(xn1, scale);
   device bfloat4 *nb4 = (device bfloat4 *)(nBf + ulong(row) * kPWidth);
   nb4[c0 >> 2] = nb0;
   nb4[c1 >> 2] = nb1;
   if (!a.inject || tid >= 32u) return;
-  const uint st = tid >> 3;
-  const uint k = tid & 7u;
-  float sv = scratch[st][0][k];
-  sv += simd_shuffle_xor(sv, 1);
-  sv += simd_shuffle_xor(sv, 2);
-  sv += simd_shuffle_xor(sv, 4);
-  const float scs = rsqrt(sv / float(kPHidden) + kPEps);
-  for (uint j = 0; j < 4u; ++j) {
-    const float tot = simd_sum(scratch[st][1 + j][k] * scs);
-    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * sigm(tot / float(kPStreams));
-  }
+  hc_mix_weights(scratch, tid, wNew + row * kPStreams);
 }
 
 // INT8 HC norm (Q8_0 inject): writes ONLY int8 nCodes (half the bytes of nBf) + float nScales.
@@ -148,14 +198,8 @@ kernel void prefill_hc_norm_q8_codes(device bfloat *streams [[buffer(0)]], devic
                                      uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float scratch[kPStreams][5][8];
   if (row >= a.rows) return;
-  const uint s = tid >> 8;
-  const uint lt = tid & 255u;
-  const uint sg = lt >> 5;
-  const uint lane = lt & 31u;
-  const uint d0 = lt * 4u;
-  const uint d1 = d0 + 1024u;
-  const uint c0 = s * kPHidden + d0;
-  const uint c1 = s * kPHidden + d1;
+  const HcPlace at = hc_place(tid);
+  const uint s = at.s, d0 = at.d0, d1 = at.d1, c0 = at.c0, c1 = at.c1;
 
   device bfloat4 *st4 = (device bfloat4 *)(streams + ulong(row) * kPWidth);
   device const float4 *nm4 = (device const float4 *)norm;
@@ -172,78 +216,27 @@ kernel void prefill_hc_norm_q8_codes(device bfloat *streams [[buffer(0)]], devic
   }
   const float4 xn0 = x0 * nm0;
   const float4 xn1 = x1 * nm1;
-  float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+  float p[4] = {};
   if (a.inject) {
-    device const uint4 *iq = (device const uint4 *)inject;
-    device const half4 *isc = (device const half4 *)(inject + 32768);
-    const uint4 u0 = iq[c0 >> 2];
-    const uint4 u1 = iq[c1 >> 2];
-    const float4 sc0 = float4(isc[c0 >> 5]);
-    const float4 sc1 = float4(isc[c1 >> 5]);
-    p0 = dot(xn0, float4(as_type<char4>(u0.x)) * sc0.x) + dot(xn1, float4(as_type<char4>(u1.x)) * sc1.x);
-    p1 = dot(xn0, float4(as_type<char4>(u0.y)) * sc0.y) + dot(xn1, float4(as_type<char4>(u1.y)) * sc1.y);
-    p2 = dot(xn0, float4(as_type<char4>(u0.z)) * sc0.z) + dot(xn1, float4(as_type<char4>(u1.z)) * sc1.z);
-    p3 = dot(xn0, float4(as_type<char4>(u0.w)) * sc0.w) + dot(xn1, float4(as_type<char4>(u1.w)) * sc1.w);
+    hc_inject_q8(inject, c0, c1, xn0, xn1, p);
   }
   if (a.combine) {
     st4[c0 >> 2] = bfloat4(x0);
     st4[c1 >> 2] = bfloat4(x1);
   }
-  const float ss = simd_sum(dot(x0, x0) + dot(x1, x1));
-  if (a.inject) p0 = simd_sum(p0), p1 = simd_sum(p1), p2 = simd_sum(p2), p3 = simd_sum(p3);
-  if (lane == 0u) {
-    scratch[s][0][sg] = ss;
-    if (a.inject) scratch[s][1][sg] = p0, scratch[s][2][sg] = p1, scratch[s][3][sg] = p2, scratch[s][4][sg] = p3;
-  }
+  hc_sums(scratch[s], at, dot(x0, x0) + dot(x1, x1), p, a.inject);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float ssTot = scratch[s][0][0] + scratch[s][0][1] + scratch[s][0][2] + scratch[s][0][3] +
-                      scratch[s][0][4] + scratch[s][0][5] + scratch[s][0][6] + scratch[s][0][7];
+  const float ssTot = hc_total(scratch[s][0]);
   const float scale = rsqrt(ssTot / float(kPHidden) + kPEps);
-  const float4 v0 = float4(bfloat4(bfloat(xn0.x * scale), bfloat(xn0.y * scale), bfloat(xn0.z * scale), bfloat(xn0.w * scale)));
-  const float4 v1 = float4(bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale)));
+  const float4 v0 = float4(hc_scaled(xn0, scale));
+  const float4 v1 = float4(hc_scaled(xn1, scale));
   device char4 *nc4 = reinterpret_cast<device char4 *>(nCodes + ulong(row) * kPWidth);
   device float *ns = nScales + ulong(row) * (kPWidth >> 5);
-  {
-    const float4 ax = fabs(v0);
-    float m = max(max(ax.x, ax.y), max(ax.z, ax.w));
-    m = max(m, simd_shuffle_xor(m, 1));
-    m = max(m, simd_shuffle_xor(m, 2));
-    m = max(m, simd_shuffle_xor(m, 4));
-    uint fin = (isfinite(ssTot) && all(isfinite(v0))) ? 1u : 0u;
-    fin &= simd_shuffle_xor(fin, 1);
-    fin &= simd_shuffle_xor(fin, 2);
-    fin &= simd_shuffle_xor(fin, 4);
-    const bool coded = (fin != 0u) && (m > 0.f);
-    nc4[c0 >> 2] = char4(clamp(rint(v0 * (coded ? 127.f / m : 0.f)), -127.f, 127.f));
-    if ((lane & 7u) == 0u) ns[c0 >> 5] = fin ? (m / 127.f) : as_type<float>(0x7fc00000u);
-  }
-  {
-    const float4 ax = fabs(v1);
-    float m = max(max(ax.x, ax.y), max(ax.z, ax.w));
-    m = max(m, simd_shuffle_xor(m, 1));
-    m = max(m, simd_shuffle_xor(m, 2));
-    m = max(m, simd_shuffle_xor(m, 4));
-    uint fin = (isfinite(ssTot) && all(isfinite(v1))) ? 1u : 0u;
-    fin &= simd_shuffle_xor(fin, 1);
-    fin &= simd_shuffle_xor(fin, 2);
-    fin &= simd_shuffle_xor(fin, 4);
-    const bool coded = (fin != 0u) && (m > 0.f);
-    nc4[c1 >> 2] = char4(clamp(rint(v1 * (coded ? 127.f / m : 0.f)), -127.f, 127.f));
-    if ((lane & 7u) == 0u) ns[c1 >> 5] = fin ? (m / 127.f) : as_type<float>(0x7fc00000u);
-  }
+  hc_code(v0, isfinite(ssTot), at.lane, nc4 + (c0 >> 2), ns + (c0 >> 5));
+  hc_code(v1, isfinite(ssTot), at.lane, nc4 + (c1 >> 2), ns + (c1 >> 5));
 
   if (!a.inject || tid >= 32u) return;
-  const uint st = tid >> 3;
-  const uint k = tid & 7u;
-  float sv = scratch[st][0][k];
-  sv += simd_shuffle_xor(sv, 1);
-  sv += simd_shuffle_xor(sv, 2);
-  sv += simd_shuffle_xor(sv, 4);
-  const float scs = rsqrt(sv / float(kPHidden) + kPEps);
-  for (uint j = 0; j < 4u; ++j) {
-    const float tot = simd_sum(scratch[st][1 + j][k] * scs);
-    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * sigm(tot / float(kPStreams));
-  }
+  hc_mix_weights(scratch, tid, wNew + row * kPStreams);
 }
 
 // Fused moe_combine + INT8 HC norm (mixerHyper, layers 2..39): eliminates branchBf DRAM round-trip
@@ -284,14 +277,8 @@ kernel void prefill_moe_combine_hc_norm_q8_codes(device bfloat *streams [[buffer
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint s = tid >> 8;
-  const uint lt = tid & 255u;
-  const uint sg = lt >> 5;
-  const uint lane = lt & 31u;
-  const uint d0 = lt * 4u;
-  const uint d1 = d0 + 1024u;
-  const uint c0 = s * kPHidden + d0;
-  const uint c1 = s * kPHidden + d1;
+  const HcPlace at = hc_place(tid);
+  const uint s = at.s, d0 = at.d0, d1 = at.d1, c0 = at.c0, c1 = at.c1;
 
   device bfloat4 *st4 = (device bfloat4 *)(streams + ulong(row) * kPWidth);
   device const float4 *nm4 = (device const float4 *)norm;
@@ -302,74 +289,24 @@ kernel void prefill_moe_combine_hc_norm_q8_codes(device bfloat *streams [[buffer
   const float4 x1 = float4(st4[c1 >> 2]) + float4(br4[d1 >> 2]) * wp;
   const float4 xn0 = x0 * nm4[c0 >> 2];
   const float4 xn1 = x1 * nm4[c1 >> 2];
-  device const uint4 *iq = (device const uint4 *)inject;
-  device const half4 *isc = (device const half4 *)(inject + 32768);
-  const uint4 u0 = iq[c0 >> 2];
-  const uint4 u1 = iq[c1 >> 2];
-  const float4 sc0 = float4(isc[c0 >> 5]);
-  const float4 sc1 = float4(isc[c1 >> 5]);
-  float p0 = dot(xn0, float4(as_type<char4>(u0.x)) * sc0.x) + dot(xn1, float4(as_type<char4>(u1.x)) * sc1.x);
-  float p1 = dot(xn0, float4(as_type<char4>(u0.y)) * sc0.y) + dot(xn1, float4(as_type<char4>(u1.y)) * sc1.y);
-  float p2 = dot(xn0, float4(as_type<char4>(u0.z)) * sc0.z) + dot(xn1, float4(as_type<char4>(u1.z)) * sc1.z);
-  float p3 = dot(xn0, float4(as_type<char4>(u0.w)) * sc0.w) + dot(xn1, float4(as_type<char4>(u1.w)) * sc1.w);
+  float p[4];
+  hc_inject_q8(inject, c0, c1, xn0, xn1, p);
   st4[c0 >> 2] = bfloat4(x0);
   st4[c1 >> 2] = bfloat4(x1);
 
-  const float ss = simd_sum(dot(x0, x0) + dot(x1, x1));
-  p0 = simd_sum(p0), p1 = simd_sum(p1), p2 = simd_sum(p2), p3 = simd_sum(p3);
-  if (lane == 0u) {
-    scratch[s][0][sg] = ss;
-    scratch[s][1][sg] = p0, scratch[s][2][sg] = p1, scratch[s][3][sg] = p2, scratch[s][4][sg] = p3;
-  }
+  hc_sums(scratch[s], at, dot(x0, x0) + dot(x1, x1), p, true);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float ssTot = scratch[s][0][0] + scratch[s][0][1] + scratch[s][0][2] + scratch[s][0][3] +
-                      scratch[s][0][4] + scratch[s][0][5] + scratch[s][0][6] + scratch[s][0][7];
+  const float ssTot = hc_total(scratch[s][0]);
   const float scale = rsqrt(ssTot / float(kPHidden) + kPEps);
-  const float4 v0 = float4(bfloat4(bfloat(xn0.x * scale), bfloat(xn0.y * scale), bfloat(xn0.z * scale), bfloat(xn0.w * scale)));
-  const float4 v1 = float4(bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale)));
+  const float4 v0 = float4(hc_scaled(xn0, scale));
+  const float4 v1 = float4(hc_scaled(xn1, scale));
   device char4 *nc4 = reinterpret_cast<device char4 *>(nCodes + ulong(row) * kPWidth);
   device float *ns = nScales + ulong(row) * (kPWidth >> 5);
-  {
-    const float4 ax = fabs(v0);
-    float m = max(max(ax.x, ax.y), max(ax.z, ax.w));
-    m = max(m, simd_shuffle_xor(m, 1));
-    m = max(m, simd_shuffle_xor(m, 2));
-    m = max(m, simd_shuffle_xor(m, 4));
-    uint fin = (isfinite(ssTot) && all(isfinite(v0))) ? 1u : 0u;
-    fin &= simd_shuffle_xor(fin, 1);
-    fin &= simd_shuffle_xor(fin, 2);
-    fin &= simd_shuffle_xor(fin, 4);
-    const bool coded = (fin != 0u) && (m > 0.f);
-    nc4[c0 >> 2] = char4(clamp(rint(v0 * (coded ? 127.f / m : 0.f)), -127.f, 127.f));
-    if ((lane & 7u) == 0u) ns[c0 >> 5] = fin ? (m / 127.f) : as_type<float>(0x7fc00000u);
-  }
-  {
-    const float4 ax = fabs(v1);
-    float m = max(max(ax.x, ax.y), max(ax.z, ax.w));
-    m = max(m, simd_shuffle_xor(m, 1));
-    m = max(m, simd_shuffle_xor(m, 2));
-    m = max(m, simd_shuffle_xor(m, 4));
-    uint fin = (isfinite(ssTot) && all(isfinite(v1))) ? 1u : 0u;
-    fin &= simd_shuffle_xor(fin, 1);
-    fin &= simd_shuffle_xor(fin, 2);
-    fin &= simd_shuffle_xor(fin, 4);
-    const bool coded = (fin != 0u) && (m > 0.f);
-    nc4[c1 >> 2] = char4(clamp(rint(v1 * (coded ? 127.f / m : 0.f)), -127.f, 127.f));
-    if ((lane & 7u) == 0u) ns[c1 >> 5] = fin ? (m / 127.f) : as_type<float>(0x7fc00000u);
-  }
+  hc_code(v0, isfinite(ssTot), at.lane, nc4 + (c0 >> 2), ns + (c0 >> 5));
+  hc_code(v1, isfinite(ssTot), at.lane, nc4 + (c1 >> 2), ns + (c1 >> 5));
 
   if (tid >= 32u) return;
-  const uint st = tid >> 3;
-  const uint k = tid & 7u;
-  float sv = scratch[st][0][k];
-  sv += simd_shuffle_xor(sv, 1);
-  sv += simd_shuffle_xor(sv, 2);
-  sv += simd_shuffle_xor(sv, 4);
-  const float scs = rsqrt(sv / float(kPHidden) + kPEps);
-  for (uint j = 0; j < 4u; ++j) {
-    const float tot = simd_sum(scratch[st][1 + j][k] * scs);
-    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * sigm(tot / float(kPStreams));
-  }
+  hc_mix_weights(scratch, tid, wNew + row * kPStreams);
 }
 
 // Fallback F32 inject variant (if any layer's down_inject is not Q8_0).
@@ -380,14 +317,8 @@ kernel void prefill_hc_norm_f32(device bfloat *streams [[buffer(0)]], device con
                                 device const float *wPrev [[buffer(6)]], constant PrefillHcArgs &a [[buffer(7)]],
                                 uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float scratch[kPStreams][5][8];
-  const uint s = tid >> 8;
-  const uint lt = tid & 255u;
-  const uint sg = lt >> 5;
-  const uint lane = lt & 31u;
-  const uint d0 = lt * 4u;
-  const uint d1 = d0 + 1024u;
-  const uint c0 = s * kPHidden + d0;
-  const uint c1 = s * kPHidden + d1;
+  const HcPlace at = hc_place(tid);
+  const uint s = at.s, d0 = at.d0, d1 = at.d1, c0 = at.c0, c1 = at.c1;
 
   device bfloat4 *st4 = (device bfloat4 *)(streams + ulong(row) * kPWidth);
   device const float4 *nm4 = (device const float4 *)norm;
@@ -412,33 +343,15 @@ kernel void prefill_hc_norm_f32(device bfloat *streams [[buffer(0)]], device con
     for (uint j = 0; j < 4u; ++j)
       p[j] = dot(xn0, inj4[(j * kPWidth + c0) >> 2]) + dot(xn1, inj4[(j * kPWidth + c1) >> 2]);
   }
-  const float ss = simd_sum(dot(x0, x0) + dot(x1, x1));
-  if (a.inject)
-    for (uint j = 0; j < 4u; ++j) p[j] = simd_sum(p[j]);
-  if (lane == 0u) {
-    scratch[s][0][sg] = ss;
-    if (a.inject)
-      for (uint j = 0; j < 4u; ++j) scratch[s][1 + j][sg] = p[j];
-  }
+  hc_sums(scratch[s], at, dot(x0, x0) + dot(x1, x1), p, a.inject);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float ssTot = scratch[s][0][0] + scratch[s][0][1] + scratch[s][0][2] + scratch[s][0][3] +
-                      scratch[s][0][4] + scratch[s][0][5] + scratch[s][0][6] + scratch[s][0][7];
+  const float ssTot = hc_total(scratch[s][0]);
   const float scale = rsqrt(ssTot / float(kPHidden) + kPEps);
   device bfloat4 *nb4 = (device bfloat4 *)(nBf + ulong(row) * kPWidth);
-  nb4[c0 >> 2] = bfloat4(bfloat(xn0.x * scale), bfloat(xn0.y * scale), bfloat(xn0.z * scale), bfloat(xn0.w * scale));
-  nb4[c1 >> 2] = bfloat4(bfloat(xn1.x * scale), bfloat(xn1.y * scale), bfloat(xn1.z * scale), bfloat(xn1.w * scale));
+  nb4[c0 >> 2] = hc_scaled(xn0, scale);
+  nb4[c1 >> 2] = hc_scaled(xn1, scale);
   if (!a.inject || tid >= 32u) return;
-  const uint st = tid >> 3;
-  const uint k = tid & 7u;
-  float sv = scratch[st][0][k];
-  sv += simd_shuffle_xor(sv, 1);
-  sv += simd_shuffle_xor(sv, 2);
-  sv += simd_shuffle_xor(sv, 4);
-  const float scs = rsqrt(sv / float(kPHidden) + kPEps);
-  for (uint j = 0; j < 4u; ++j) {
-    const float tot = simd_sum(scratch[st][1 + j][k] * scs);
-    if (tid == 0u) wNew[row * kPStreams + j] = 2.f * sigm(tot / float(kPStreams));
-  }
+  hc_mix_weights(scratch, tid, wNew + row * kPStreams);
 }
 
 // Copy xBf [rows][2048] -> F32 captures [rows][5][2048] at slot `slot`.
