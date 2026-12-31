@@ -4,8 +4,11 @@
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
+import tempfile
+import time
 
 PROGRAM = sys.argv[1] if len(sys.argv) > 1 else "build/gorilla-alloy"
 HOME = {"HOME": "/nowhere"}
@@ -50,6 +53,8 @@ CASES = [
     ("greedy hi", {**HOME, "GORILLA_ALLOY_MAX_CONTEXT": "4096", "Q4E_MAX_CONTEXT": "auto"}, "cannot open /nowhere/"),
     ("greedy hi --max-context 4096", {**HOME, "GORILLA_ALLOY_MAX_CONTEXT": "128k"}, "cannot open /nowhere/"),
     ("tokenize hi --model /nowhere/a.gguf", HOME, "cannot open /nowhere/a.gguf"),
+    ("tokenize hello world", HOME, "unexpected argument world (put the prompt in quotes)"),
+    ("tokenize hi --model=/nowhere/a.gguf", HOME, "unexpected argument --model=/nowhere/a.gguf"),
     ("tokenize hi", {}, "HOME is not set, so name the model files with --model and --draft"),
     ("tokenize hi", HOME, f"cannot open /nowhere/.cache/huggingface/hub{MODEL}"),
     ("tokenize hi", {**HOME, "HF_HOME": "/hf"}, f"cannot open /hf/hub{MODEL}"),
@@ -76,6 +81,32 @@ def unlisted() -> list[str]:
     return [name for kind, name in taken if (f"gorilla-alloy {name} " if kind == "cmd" else f"{name} ") not in shown]
 
 
+def preflight() -> str:
+    """What serve answers when a browser asks whether a page of an allowed origin may send a request.
+
+    The model is a pipe that nobody writes to, so the server stays at loading it.
+    """
+    with tempfile.TemporaryDirectory() as folder, socket.create_server(("127.0.0.1", 0)) as free:
+        model, port = os.path.join(folder, "model.gguf"), free.getsockname()[1]
+        os.mkfifo(model)
+        free.close()
+        command = [os.path.abspath(PROGRAM), "--model", model, "--draft", model]
+        command += ["serve", "--port", str(port), "--cors-origin", "http://localhost:3000"]
+        server = subprocess.Popen(command, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(50):
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                        client.sendall(b"OPTIONS /v1/chat/completions HTTP/1.1\r\nOrigin: http://localhost:3000\r\n\r\n")
+                        return client.recv(4096).decode()
+                except ConnectionRefusedError:
+                    time.sleep(0.1)
+            return "no server"
+        finally:
+            server.kill()
+            server.wait()
+
+
 def main() -> int:
     failed = 0
     # Each gets past its arguments, to a model that is missing or a port that is in use.
@@ -90,6 +121,10 @@ def main() -> int:
             outcome, ok = "still running after 5 s", False
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'} {' '.join(f'{k}={v}' for k, v in env.items())} {arguments}: {outcome}")
+    # Pages that use OpenAI's library send headers of its own. * lets them in, but does not cover Authorization.
+    headers = re.findall(r"Access-Control-Allow-Headers: (.*)\r", preflight())
+    failed += headers != ["*, Authorization"]
+    print(f"{'PASS' if headers == ['*, Authorization'] else 'FAIL'} headers a web page may send: {headers}")
     missing = unlisted()
     print(f"{'FAIL' if missing else 'PASS'} --help leaves out: {', '.join(missing) or 'nothing'}")
     return 1 if failed or missing else 0

@@ -9,6 +9,7 @@
 
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -40,6 +41,13 @@ std::string trimAscii(const std::string &s) {
   while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
   while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
   return s.substr(a, b - a);
+}
+
+// Takes digits only, where strtoull also takes spaces, a sign and 0x.
+bool parseSize(const std::string &s, int base, uint64_t &n) {
+  const char *end = s.data() + s.size();
+  const auto r = std::from_chars(s.data(), end, n, base);
+  return r.ec == std::errc() && r.ptr == end;
 }
 
 bool readSome(int fd, std::string &buf) {
@@ -106,7 +114,12 @@ bool parseHttpRequestHeader(const std::string &headerBlock, HttpRequest &req, Ht
           lineEnd == std::string::npos ? headerBlock.substr(lineStart) : headerBlock.substr(lineStart, lineEnd - lineStart);
       const size_t colon = line.find(':');
       if (colon != std::string::npos) {
-        req.headers[toLowerAscii(trimAscii(line.substr(0, colon)))] = trimAscii(line.substr(colon + 1));
+        const std::string name = toLowerAscii(trimAscii(line.substr(0, colon))), value = trimAscii(line.substr(colon + 1));
+        if (name == "content-length" && req.headers.contains(name) && req.headers[name] != value) {
+          err = {400, "invalid_request_error", "conflicting Content-Length headers"};
+          return false;
+        }
+        req.headers[name] = value;
       }
       if (lineEnd == std::string::npos) break;
       lineStart = lineEnd + 2;
@@ -115,6 +128,8 @@ bool parseHttpRequestHeader(const std::string &headerBlock, HttpRequest &req, Ht
   return true;
 }
 
+constexpr size_t kMaxChunkLine = 128;
+
 bool decodeChunkedBody(std::string &raw, size_t pos, std::string &out, HttpError &err, const ReadMoreFn &readMore) {
   out.clear();
   if (pos > raw.size()) {
@@ -122,37 +137,23 @@ bool decodeChunkedBody(std::string &raw, size_t pos, std::string &out, HttpError
     return false;
   }
   for (;;) {
-    size_t crlf = raw.find("\r\n", pos);
-    while (crlf == std::string::npos) {
-      if (raw.size() - pos > 128) {
-        err = {400, "invalid_request_error", "malformed chunk header"};
-        return false;
-      }
+    size_t crlf;
+    while ((crlf = raw.find("\r\n", pos)) == std::string::npos && raw.size() - pos < kMaxChunkLine + 2) {
       if (!readMore || !readMore(raw)) {
         err = {400, "invalid_request_error", "unexpected EOF in chunked body"};
         return false;
       }
-      crlf = raw.find("\r\n", pos);
+    }
+    if (crlf == std::string::npos || crlf - pos > kMaxChunkLine) {
+      err = {400, "invalid_request_error", "malformed chunk header"};
+      return false;
     }
     std::string sizeLine = raw.substr(pos, crlf - pos);
     const size_t semi = sizeLine.find(';');
     if (semi != std::string::npos) sizeLine.resize(semi);
     sizeLine = trimAscii(sizeLine);
-    if (sizeLine.empty()) {
-      err = {400, "invalid_request_error", "empty chunk size"};
-      return false;
-    }
-    // Reject the signs and 0x prefixes that strtoull accepts.
-    for (unsigned char c : sizeLine) {
-      if (!std::isxdigit(c)) {
-        err = {400, "invalid_request_error", "invalid chunk size"};
-        return false;
-      }
-    }
-    char *end = nullptr;
-    errno = 0;
-    const unsigned long long chunkSize = std::strtoull(sizeLine.c_str(), &end, 16);
-    if (errno == ERANGE || end != sizeLine.c_str() + sizeLine.size()) {
+    uint64_t chunkSize = 0;
+    if (!parseSize(sizeLine, 16, chunkSize)) {
       err = {400, "invalid_request_error", "invalid chunk size"};
       return false;
     }
@@ -174,6 +175,11 @@ bool decodeChunkedBody(std::string &raw, size_t pos, std::string &out, HttpError
       return false;
     }
     pos += size_t(chunkSize) + 2;
+    // A one-byte chunk can bring 130 bytes of size line, so the bytes already read must not pile up.
+    if (pos >= kMaxHeaderBytes) {
+      raw.erase(0, pos);
+      pos = 0;
+    }
   }
 }
 
@@ -243,10 +249,8 @@ bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
 
   size_t contentLength = 0;
   if (auto it = req.headers.find("content-length"); it != req.headers.end()) {
-    char *end = nullptr;
-    errno = 0;
-    const unsigned long long n = std::strtoull(it->second.c_str(), &end, 10);
-    if (errno == ERANGE || end != it->second.c_str() + it->second.size()) {
+    uint64_t n = 0;
+    if (!parseSize(it->second, 10, n)) {
       err = {400, "invalid_request_error", "invalid Content-Length"};
       return false;
     }

@@ -3,6 +3,7 @@
 #include "json.hpp"
 #include "tokenizer.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace q4e {
@@ -26,7 +27,10 @@ std::string extractContent(const JsonValue &v) {
     std::string out;
     for (const JsonValue &part : v.arr) {
       if (!part.isObject()) throw std::runtime_error("message content array elements must be objects");
-      if (const JsonValue *t = part.get("text"); t && t->isString()) out += t->str;
+      const JsonValue *type = part.get("type"), *text = part.get("text");
+      if ((type && type->str != "text") || !text || !text->isString())
+        throw std::runtime_error("message content parts must be text");
+      out += text->str;
     }
     return out;
   }
@@ -65,7 +69,7 @@ ChatRequest parseChatRequest(const std::string &body, const std::string &default
   auto parseMaxTok = [&](const char *key) {
     if (const JsonValue *v = root.get(key); v && !v->isNull()) {
       if (!v->isNumber() || !v->isInt || v->i64 < 0 || v->i64 > 1000000)
-        throw std::runtime_error(std::string(key) + " must be a non-negative integer");
+        throw std::runtime_error(std::string(key) + " must be an integer from 0 to 1000000");
       req.maxTokens = uint32_t(v->i64);
     }
   };
@@ -78,7 +82,7 @@ ChatRequest parseChatRequest(const std::string &body, const std::string &default
   }
   if (const JsonValue *v = root.get("top_k"); v && !v->isNull()) {
     if (!v->isNumber() || !v->isInt || v->i64 < 0) throw std::runtime_error("top_k must be a non-negative integer");
-    req.sampling.topK = uint32_t(v->i64);
+    req.sampling.topK = uint32_t(std::min<int64_t>(v->i64, UINT32_MAX));
   }
   if (const JsonValue *v = root.get("top_p"); v && !v->isNull()) {
     if (!v->isNumber()) throw std::runtime_error("top_p must be a number");
