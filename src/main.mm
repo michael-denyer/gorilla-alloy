@@ -324,7 +324,10 @@ int refTreeRoutes(const char *targetPath, const char *treesPath) {
       throw std::runtime_error("short Q4TR file");
     while (stepped < anchor) base.step(tokens[stepped++]);
     std::vector<int> children(rows, 0);
-    for (uint32_t r = 1; r < rows; ++r) ++children[parents[r]];
+    for (uint32_t r = 1; r < rows; ++r) {
+      if (parents[r] < 0 || uint32_t(parents[r]) >= r) throw std::runtime_error("a row of the Q4TR file has no parent before it");
+      ++children[parents[r]];
+    }
     std::vector<std::unique_ptr<ref::Model>> state(rows);
     std::vector<std::array<bool, 256>> used(40, std::array<bool, 256>{});
     for (uint32_t r = 0; r < rows; ++r) {
@@ -501,6 +504,10 @@ bool samplingFlag(int argc, char **argv, int &i, SamplingParams &sp) {
   return true;
 }
 
+std::runtime_error unexpectedArgument(const std::string &arg) {
+  return std::runtime_error("unexpected argument " + arg + " (put the prompt in quotes)");
+}
+
 // The arguments from argv[at] on that are not sampling flags, at most `most` of them.
 std::vector<std::string> splitSamplingFlags(int argc, char **argv, int at, size_t most, SamplingParams &sp) {
   std::vector<std::string> pos;
@@ -508,7 +515,7 @@ std::vector<std::string> splitSamplingFlags(int argc, char **argv, int at, size_
     if (samplingFlag(argc, argv, i, sp)) continue;
     const std::string arg = argv[i];
     if (arg.rfind("--", 0) == 0) throw std::runtime_error("unknown flag " + arg);
-    if (pos.size() == most) throw std::runtime_error("unexpected argument " + arg + " (put the prompt in quotes)");
+    if (pos.size() == most) throw unexpectedArgument(arg);
     pos.push_back(arg);
   }
   sp.validate();
@@ -837,7 +844,10 @@ int main(int argc, char **argv) {
       usage();
       return 0;
     }
-    if (cmd == "tokenize" && argc >= 3) return tokenize(argv[2]);
+    if (cmd == "tokenize" && argc >= 3) {
+      if (argc > 3) throw unexpectedArgument(argv[3]);
+      return tokenize(argv[2]);
+    }
     if (cmd == "bandwidth") {
       const double gib = argc >= 3 ? number<double>("GiB", argv[2]) : 2.0;
       if (!(gib > 0.0)) throw std::runtime_error("GiB: must be above 0");

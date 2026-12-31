@@ -216,7 +216,7 @@ void handleClient(ServerState &st, int fd) {
     const std::string cors =
         "HTTP/1.1 204 No Content\r\n" + gCorsHeader +
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        "Access-Control-Allow-Headers: *, Authorization\r\n" // * does not cover Authorization
         "Connection: close\r\n\r\n";
     sendAll(fd, cors);
     return;

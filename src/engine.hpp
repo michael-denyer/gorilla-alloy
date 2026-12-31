@@ -219,7 +219,6 @@ private:
   uint32_t maxContext_ = kDefaultMaxContext, maxQsaBlocks_ = 0, maxQsaMaskWords_ = 0;
   uint32_t position_ = 0, fold_ = 0, parity_ = 0;
   StepTree step_{};
-  bool moved_ = false; // the previous step committed rows off its first ones
   bool open_ = false;
   double gpuSeconds_ = 0, encodeSeconds_ = 0;
   bool repackCacheHit_ = false;

@@ -252,29 +252,33 @@ void probePrefillMoe(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelPr
   probes.push_back(std::move(p));
 }
 
-// prefill_attn_causal for 2 rows at positions 30 and 31 over a 32-token INT8 cache.
+// prefill_attn_causal_q8q for 2 rows at positions 30 and 31 over a 32-token INT8 cache.
 void probePrefillAttention(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelProbe> &probes) {
-  constexpr uint32_t R = 2, T = 32, D = 256, QH = 16, KVH = 2, pos0 = T - R;
-  const std::vector<float> q = eighths(rng, R * QH * D), qRaw = eighths(rng, R * QH * 2 * D);
-  std::vector<int8_t> kc(T * KVH * D), vc(T * KVH * D);
+  constexpr uint32_t R = 2, T = 32, D = 256, QH = 16, KVH = 2, G = QH / KVH, pos0 = T - R;
+  const std::vector<float> qRaw = eighths(rng, R * QH * 2 * D);
+  // Queries lie as [KVH][3 rows, R rows, 3 rows][G][D].
+  std::vector<int8_t> kc(T * KVH * D), vc(T * KVH * D), qc(KVH * (R + 6) * G * D);
+  for (int8_t &c : qc) c = int8_t(rng.in(-127, 127));
   for (int8_t &c : kc) c = int8_t(rng.in(-127, 127));
   for (int8_t &c : vc) c = int8_t(rng.in(-127, 127));
-  std::vector<float> ks(T * KVH), vs(T * KVH);
+  std::vector<float> ks(T * KVH), vs(T * KVH), qs(KVH * (R + 6) * G);
+  for (float &s : qs) s = float(rng.in(5, 10)) / 1000.0f;
   for (float &s : ks) s = float(rng.in(20, 50)) / 1000.0f;
   for (float &s : vs) s = float(rng.in(5, 10)) / 1000.0f;
-  BufView kCodes = probeBuffer(gpu, kc.size()), vCodes = probeBuffer(gpu, vc.size());
+  BufView qCodes = probeBuffer(gpu, qc.size()), kCodes = probeBuffer(gpu, kc.size()), vCodes = probeBuffer(gpu, vc.size());
+  std::memcpy(qCodes.host, qc.data(), qc.size());
   std::memcpy(kCodes.host, kc.data(), kc.size());
   std::memcpy(vCodes.host, vc.data(), vc.size());
 
-  KernelProbe p{"prefill_attn_causal", probeBuffer(gpu, R * QH * D * 2), true, std::vector<float>(R * QH * D), 0.03};
+  KernelProbe p{"prefill_attn_causal_q8q", probeBuffer(gpu, R * QH * D * 2), true, std::vector<float>(R * QH * D), 0.03};
   for (uint32_t r = 0; r < R; ++r) {
     for (uint32_t h = 0; h < QH; ++h) {
-      const uint32_t kh = h / 8, last = pos0 + r;
+      const uint32_t kh = h / G, last = pos0 + r, at = (kh * (R + 6) + r + 3) * G + h % G;
       float s[T], m = -INFINITY, l = 0;
       for (uint32_t t = 0; t <= last; ++t) {
         double sum = 0;
-        for (uint32_t i = 0; i < D; ++i) sum += double(q[(r * QH + h) * D + i]) * kc[(t * KVH + kh) * D + i];
-        s[t] = float(sum) * ks[t * KVH + kh] * 0.0625f;
+        for (uint32_t i = 0; i < D; ++i) sum += double(qc[at * D + i]) * kc[(t * KVH + kh) * D + i];
+        s[t] = float(sum) * qs[at] * ks[t * KVH + kh] * 0.0625f;
         m = std::max(m, s[t]);
       }
       for (uint32_t t = 0; t <= last; ++t) {
@@ -289,16 +293,11 @@ void probePrefillAttention(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<Ke
       }
     }
   }
-  std::vector<float> qPad(size_t(KVH) * (R + 6) * 8 * D, 0.0f);
-  for (uint32_t r = 0; r < R; ++r)
-    for (uint32_t kh = 0; kh < KVH; ++kh)
-      for (uint32_t qg = 0; qg < 8; ++qg)
-        std::copy_n(&q[(r * QH + kh * 8 + qg) * D], D, &qPad[(size_t(kh) * (R + 6) + (r + 3)) * 8 * D + qg * D]);
   const PrefillAttnArgs a{pos0, R, R, R, 0u, 0u, T / 4u, 0u};
   enc.dispatch(p.kernel,
-               {bf16ProbeBuffer(gpu, qPad), bf16ProbeBuffer(gpu, qRaw), kCodes, f32ProbeBuffer(gpu, ks), vCodes,
+               {qCodes, f32ProbeBuffer(gpu, qs), bf16ProbeBuffer(gpu, qRaw), kCodes, f32ProbeBuffer(gpu, ks), vCodes,
                 f32ProbeBuffer(gpu, vs), p.out},
-               MTLSizeMake(1, KVH, 2), MTLSizeMake(32, 1, 1), &a, sizeof a);
+               MTLSizeMake(1, KVH, 1), MTLSizeMake(256, 1, 1), &a, sizeof a);
   probes.push_back(std::move(p));
 }
 

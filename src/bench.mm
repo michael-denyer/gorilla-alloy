@@ -1,5 +1,6 @@
 #include "bench.hpp"
 
+#include "json.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -238,11 +239,11 @@ int runBench(Engine &target, DraftModel &draft, const BenchOptions &options) {
       std::fflush(stdout);
       if (out)
         std::fprintf(out,
-                     "{\"round\": %u, \"nonce_seed\": %llu, \"category\": \"%s\", \"prompt_tokens\": %u, \"completion_tokens\": %u, "
+                     "{\"round\": %u, \"nonce_seed\": %llu, \"category\": %s, \"prompt_tokens\": %u, \"completion_tokens\": %u, "
                      "\"finish_reason\": \"%s\", \"ttft_s\": %.6f, \"prefill_tps\": %.3f, \"decode_tps\": %.3f, "
                      "\"decode_s\": %.6f, \"cycles\": %u, \"draft_n\": %u, \"draft_accepted\": %u, "
                      "\"draft_s\": %.6f, \"tree_s\": %.6f, \"verify_s\": %.6f, \"verify_gpu_s\": %.6f}\n",
-                     round, static_cast<unsigned long long>(nonceSeed), p.category.c_str(), st.promptTokens,
+                     round, static_cast<unsigned long long>(nonceSeed), jsonEscape(p.category).c_str(), st.promptTokens,
                      st.generated, st.stopped ? "stop" : "length", st.ttft,
                      prefillTps, decodeTps, st.decode, st.cycles, st.drafted, st.accepted, st.draftTime, st.buildTime,
                      st.verifyTime, st.verifyGpuTime);
@@ -267,11 +268,12 @@ int runBench(Engine &target, DraftModel &draft, const BenchOptions &options) {
   uint64_t cycles = 0, drafted = 0, accepted = 0, tokens = 0;
   double draftTime = 0, verifyTime = 0;
   for (const Prompt &p : prompts) {
-    const auto &rows = byCategory[p.category];
+    const auto category = byCategory.extract(p.category); // several prompts can share one
+    if (category.empty()) continue;
     std::vector<Result> mine;
     uint64_t c = 0, d = 0, a = 0, t = 0;
     double dt = 0, vt = 0;
-    for (const Result *x : rows) {
+    for (const Result *x : category.mapped()) {
       mine.push_back(*x);
       c += x->st.cycles, d += x->st.drafted, a += x->st.accepted, t += x->st.generated - x->st.firstEmission;
       dt += x->st.draftTime, vt += x->st.verifyTime;
