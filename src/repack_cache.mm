@@ -100,6 +100,10 @@ void shaUpdatePackers(CC_SHA256_CTX &ctx) {
   }
   packHcInjectQ8(src.data(), 256 * 34, dst.data());
   update();
+  t.type = GgmlType::Q6_K;
+  for (uint64_t at = 208; at < N * t.rowBytes(); at += 210) src[at + 1] = 0x10; // a finite scale in each block
+  q6UpperErrorNorms(src.data(), t.rowBytes(), 0, N, reinterpret_cast<float *>(dst.data()));
+  update();
 }
 
 bool mkdirParents(const std::string &dir) {
