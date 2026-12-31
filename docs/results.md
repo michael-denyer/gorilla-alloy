@@ -73,9 +73,9 @@ The time by rows shows the same limit. One row takes 11.3 ms and eight take 15.9
 
 ## 300 tok/s
 
-With the head's shortcut a cycle takes about 17.3 ms: 1.36 ms for the draft, 15.6 ms for the check and 0.3 ms between them. With 4.74 tokens a cycle that gives about 278 tok/s on a cool GPU, and 300 tok/s needs a check of about 14.5 ms. The tree's row limit takes the mean check to 15.0 ms, but also the tokens of a cycle to 4.61, and the benchmark scores 278.9 tok/s.
+With the head's shortcut a cycle takes about 17.3 ms: 1.36 ms for the draft, 15.6 ms for the check and 0.3 ms between them. With 4.74 tokens a cycle, four benchmark runs of one round scored 274 to 280 tok/s, 278 on average. At that yield 300 tok/s needs a cycle of 16.0 ms, so a check of about 14.4 ms. The tree's row limit takes the mean check to 15.0 ms, but also the tokens of a cycle to 4.61, and the benchmark scores 278.9 tok/s.
 
-With the shortcut, the experts and the dense products read 3,179 MB in about 13.1 ms, which is 89% of the measured bandwidth. The other kernels take 2.5 ms. For a check of 14.5 ms the same bytes would have to arrive in 12.0 ms, at 97% of the bandwidth. Timed alone, the experts reach 88% and the dense products 82%.
+With the shortcut, the experts and the dense products read 3,179 MB in about 13.1 ms, which is 89% of the measured bandwidth. The other kernels take 2.5 ms. For a check of 14.4 ms the same bytes would have to arrive in 11.9 ms, at 98% of the bandwidth. Timed alone, the experts reach 88% and the dense products 82%.
 
 These would lower the bytes or raise the tokens of a cycle. Each changes a model or the output:
 
