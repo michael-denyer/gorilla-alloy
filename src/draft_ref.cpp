@@ -107,8 +107,9 @@ void Draft::kv(uint32_t L, const float *hc, uint32_t pos, uint32_t rows, float *
   const auto K = mv(b + "k_proj.weight", kvDim_, H, hc, rows), V = mv(b + "v_proj.weight", kvDim_, H, hc, rows);
   const auto kn = vec(b + "k_norm.weight", {dim_});
   for (uint32_t h = 0; h < rows * kKvHeads; ++h) {
-    rms(&K[h * dim_], kn.data(), dim_, k + h * dim_);
-    rope(k + h * dim_, pos + h / kKvHeads, dim_);
+    const size_t off = size_t(h) * dim_;
+    rms(&K[off], kn.data(), dim_, k + off);
+    rope(k + off, pos + h / kKvHeads, dim_);
   }
   std::copy(V.begin(), V.end(), v);
 }
@@ -120,9 +121,11 @@ void Draft::addContext(uint32_t pos, const float *captures, uint32_t rows) {
   std::vector<float> hc(rows * H);
   for (uint32_t r = 0; r < rows; ++r) rms(&f[r * H], norm.data(), H, &hc[r * H]);
   for (uint32_t L = 0; L < kLayers; ++L) {
-    k_[L].resize((pos + rows) * kvDim_);
-    v_[L].resize((pos + rows) * kvDim_);
-    kv(L, hc.data(), pos, rows, &k_[L][pos * kvDim_], &v_[L][pos * kvDim_]);
+    const size_t n = (size_t(pos) + rows) * kvDim_;
+    const size_t base = size_t(pos) * kvDim_;
+    k_[L].resize(n);
+    v_[L].resize(n);
+    kv(L, hc.data(), pos, rows, &k_[L][base], &v_[L][base]);
   }
 }
 
