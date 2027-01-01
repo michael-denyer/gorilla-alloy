@@ -12,6 +12,7 @@
 #include "tokenizer.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <climits>
@@ -22,6 +23,7 @@
 #include <mach-o/dyld.h>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
 #include <vector>
@@ -38,8 +40,8 @@ const char *kDefaultGguf =
     "/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/snapshots/"
     "9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b/Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf";
 
-const char *kDefaultDraft = "/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/"
-                            "c5a9152602aa9af9165e518f1df3aa09688217fe/model.safetensors";
+const char *kDefaultDraft = "/models--RedHatAI--Qwen4-35B-A3B-speculator.dflash2/snapshots/"
+                            "49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a/model.safetensors";
 
 // All of `text` as a finite number.
 template <class T> T number(const std::string &name, const std::string &text) {
@@ -128,7 +130,7 @@ int usage() {
   std::fprintf(stderr,
                "usage:\n"
                "  gorilla-alloy tokenize TEXT          print token ids\n"
-               "  gorilla-alloy bandwidth [GiB]        measure GPU streaming-read bandwidth\n"
+               "  gorilla-alloy bandwidth [GiB]        measure GPU streaming-read bandwidth (up to 16 GiB)\n"
                "  gorilla-alloy greedy TEXT [N] [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
                "                             chat prompt, greedy (or sampled if T > 0) decode of N tokens on the GPU\n"
                "  gorilla-alloy ref-greedy TEXT [N]    the same on the slow CPU reference\n"
@@ -144,9 +146,10 @@ int usage() {
                "                             (default tools/bench_prompts.json); --nonce-seed N repeats the tag\n"
                "                             before each prompt (unlike --seed, which sets sampling only)\n"
                "  gorilla-alloy serve [--host 127.0.0.1] [--port 8123] [--rows R] [--lookup-rows N]\n"
-               "            [--cors-origin ORIGIN]\n"
+               "            [--cors-origin ORIGIN] [--allowed-host NAME]\n"
                "                             OpenAI-compatible HTTP/1.1 server; web pages may use it only from\n"
-               "                             ORIGIN, such as http://localhost:3000, or '*' for any\n"
+               "                             ORIGIN, such as http://localhost:3000, or '*' for any; repeat\n"
+               "                             --allowed-host to accept extra Host names on loopback binds\n"
                "  Flags of every command:\n"
                "    --model PATH             target GGUF, its first shard (default: in the Hugging Face cache)\n"
                "    --draft PATH             draft safetensors file (default: in the Hugging Face cache)\n"
@@ -374,8 +377,15 @@ int serve(const GlobalFlags &g, const char *argv0, int argc, char **argv) {
     else if (flag == "--cors-origin") {
       o.corsOrigin = value();
       if (o.corsOrigin.ends_with('/')) o.corsOrigin.pop_back();
+    } else if (flag == "--allowed-host") {
+      o.allowedHosts.push_back(value());
     } else
       throw std::runtime_error("serve: unknown flag " + flag);
+  }
+  if (g.draft.empty()) {
+    struct stat st {};
+    if (::stat(o.draftPath.c_str(), &st) != 0 && errno == ENOENT)
+      throw std::runtime_error("cannot open " + o.draftPath);
   }
   return runServer(o);
 }
@@ -390,8 +400,10 @@ int tokenize(const GlobalFlags &g, const std::string &text) {
 }
 
 int bandwidth(const char *argv0, double gib) {
+  if (!std::isfinite(gib) || gib <= 0.0 || gib > 16.0)
+    throw std::runtime_error("bandwidth size must be between 0 and 16 GiB");
   Gpu gpu(metallibPath(argv0));
-  const uint64_t bytes = uint64_t(gib * (1ull << 30)) / 16 * 16;
+  const uint64_t bytes = uint64_t(gib * double(1ull << 30)) / 16 * 16;
   BufView src = gpu.alloc(bytes, "probe");
   std::memset(src.host, 1, bytes);
   const uint32_t threads = 1u << 18;
@@ -502,7 +514,11 @@ int main(int argc, char **argv) {
     if (cmd == "ref-spec" && argc >= 3) return refSpec(g.modelPath(), g.draftPath(), argv[2], count(3, 32));
     if (cmd == "ref-greedy" && argc >= 3) return refGreedy(g.modelPath(), argv[2], count(3, 16));
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "gorilla-alloy: %s\n", e.what());
+    std::string msg = e.what();
+    if (msg.rfind("cannot open ", 0) == 0 && msg.find(kDefaultDraft) != std::string::npos)
+      msg += "\n  download it with: hf download RedHatAI/Qwen4-35B-A3B-speculator.dflash2 model.safetensors "
+             "config.json --revision 49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a";
+    std::fprintf(stderr, "gorilla-alloy: %s\n", msg.c_str());
     return 1;
   }
   return usage();

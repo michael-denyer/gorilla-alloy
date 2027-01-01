@@ -12,8 +12,8 @@
 namespace q4e::ref {
 
 namespace {
-constexpr uint32_t H = 2048, kHeads = 16, kKvHeads = 2, kDim = 128, kInter = 6144;
-constexpr uint32_t kKv = kKvHeads * kDim, kDyn = 512, kSel = 256;
+constexpr uint32_t H = 2048, kHeads = 16, kKvHeads = 2, kInter = 6144;
+constexpr uint32_t kDyn = 512, kSel = 256;
 constexpr float kEps = 1e-6f, kTheta = 1e7f;
 
 float bf16(const uint8_t *p, uint64_t i) {
@@ -29,14 +29,15 @@ void rms(const float *x, const float *w, uint32_t n, float *out) {
   for (uint32_t i = 0; i < n; ++i) out[i] = x[i] * inv * w[i];
 }
 
-// NeoX rotation over the whole 128-dim head: pairs (i, i + 64).
-void rope(float *x, uint32_t pos) {
-  for (uint32_t i = 0; i < 64; ++i) {
-    const double ang = double(pos) / std::pow(double(kTheta), double(i) / 64.0);
+// NeoX rotation over the full head dimension: pairs (i, i + half).
+void rope(float *x, uint32_t pos, uint32_t dim) {
+  const uint32_t half = dim / 2u;
+  for (uint32_t i = 0; i < half; ++i) {
+    const double ang = double(pos) / std::pow(double(kTheta), double(i) / double(half));
     const float c = float(std::cos(ang)), s = float(std::sin(ang));
-    const float a = x[i], b = x[i + 64];
+    const float a = x[i], b = x[i + half];
     x[i] = a * c - b * s;
-    x[i + 64] = b * c + a * s;
+    x[i + half] = b * c + a * s;
   }
 }
 
@@ -76,8 +77,12 @@ std::vector<float> product(uint64_t N, uint64_t K, const float *X, uint32_t nx, 
 }
 } // namespace
 
-Draft::Draft(const Safetensors &weights, const GgufModel &target) : w_(weights), target_(target) {
+Draft::Draft(const Safetensors &weights, const GgufModel &target)
+    : w_(weights), target_(target), cfg_(loadDraftConfig(weights.path())) {
   requireModelShapes(target);
+  dim_ = cfg_.headDim;
+  qDim_ = kHeads * dim_;
+  kvDim_ = kKvHeads * dim_;
 }
 
 std::vector<float> Draft::vec(const std::string &name, const std::vector<uint64_t> &shape) const {
@@ -99,11 +104,11 @@ std::vector<float> Draft::mv(const std::string &name, uint64_t N, uint64_t K, co
 // The context rows' K and V for one layer, from hc (no input norm, no conv).
 void Draft::kv(uint32_t L, const float *hc, uint32_t pos, uint32_t rows, float *k, float *v) const {
   const std::string b = "layers." + std::to_string(L) + ".self_attn.";
-  const auto K = mv(b + "k_proj.weight", kKv, H, hc, rows), V = mv(b + "v_proj.weight", kKv, H, hc, rows);
-  const auto kn = vec(b + "k_norm.weight", {kDim});
+  const auto K = mv(b + "k_proj.weight", kvDim_, H, hc, rows), V = mv(b + "v_proj.weight", kvDim_, H, hc, rows);
+  const auto kn = vec(b + "k_norm.weight", {dim_});
   for (uint32_t h = 0; h < rows * kKvHeads; ++h) {
-    rms(&K[h * kDim], kn.data(), kDim, k + h * kDim);
-    rope(k + h * kDim, pos + h / kKvHeads);
+    rms(&K[h * dim_], kn.data(), dim_, k + h * dim_);
+    rope(k + h * dim_, pos + h / kKvHeads, dim_);
   }
   std::copy(V.begin(), V.end(), v);
 }
@@ -115,9 +120,9 @@ void Draft::addContext(uint32_t pos, const float *captures, uint32_t rows) {
   std::vector<float> hc(rows * H);
   for (uint32_t r = 0; r < rows; ++r) rms(&f[r * H], norm.data(), H, &hc[r * H]);
   for (uint32_t L = 0; L < kLayers; ++L) {
-    k_[L].resize((pos + rows) * 256);
-    v_[L].resize((pos + rows) * 256);
-    kv(L, hc.data(), pos, rows, &k_[L][pos * 256], &v_[L][pos * 256]);
+    k_[L].resize((pos + rows) * kvDim_);
+    v_[L].resize((pos + rows) * kvDim_);
+    kv(L, hc.data(), pos, rows, &k_[L][pos * kvDim_], &v_[L][pos * kvDim_]);
   }
 }
 
@@ -135,7 +140,7 @@ std::vector<uint32_t> Draft::propose(uint32_t anchor) {
   const uint32_t pos = contextLength(), R = kBlock;
   const Tensor &embd = target_.tensor("token_embd.weight");
   std::vector<float> h(R * H);
-  for (uint32_t r = 0; r < R; ++r) dequantizeRow(embd, r == 0 ? anchor : kMask, &h[r * H]);
+  for (uint32_t r = 0; r < R; ++r) dequantizeRow(embd, r == 0 ? anchor : cfg_.maskTokenId, &h[r * H]);
 
   for (uint32_t L = 0; L < kLayers; ++L) {
     const std::string b = "layers." + std::to_string(L) + ".";
@@ -159,53 +164,56 @@ std::vector<uint32_t> Draft::propose(uint32_t anchor) {
     const auto dyn = mv(b + "attention_conv.kernel_projection.weight", kDyn, H, x.data(), R);
     const auto base = vec(b + "attention_conv.base_kernel", {2, 2, H});
     const auto c = conv(0, x, dyn, base, nullptr);
-    auto q = mv(b + "self_attn.q_proj.weight", H, H, c.data(), R);
-    auto k = mv(b + "self_attn.k_proj.weight", kKv, H, c.data(), R);
-    const auto v = mv(b + "self_attn.v_proj.weight", kKv, H, c.data(), R);
-    const auto qn = vec(b + "self_attn.q_norm.weight", {kDim}), kn = vec(b + "self_attn.k_norm.weight", {kDim});
+    auto q = mv(b + "self_attn.q_proj.weight", qDim_, H, c.data(), R);
+    auto k = mv(b + "self_attn.k_proj.weight", kvDim_, H, c.data(), R);
+    const auto v = mv(b + "self_attn.v_proj.weight", kvDim_, H, c.data(), R);
+    const auto qn = vec(b + "self_attn.q_norm.weight", {dim_}), kn = vec(b + "self_attn.k_norm.weight", {dim_});
     for (uint32_t r = 0; r < R; ++r) {
       for (uint32_t hd = 0; hd < kHeads; ++hd) {
-        float *p = &q[r * H + hd * kDim];
-        rms(p, qn.data(), kDim, p);
-        rope(p, pos + r);
+        float *p = &q[r * qDim_ + hd * dim_];
+        rms(p, qn.data(), dim_, p);
+        rope(p, pos + r, dim_);
       }
       for (uint32_t hd = 0; hd < kKvHeads; ++hd) {
-        float *p = &k[r * 256 + hd * kDim];
-        rms(p, kn.data(), kDim, p);
-        rope(p, pos + r);
+        float *p = &k[r * kvDim_ + hd * dim_];
+        rms(p, kn.data(), dim_, p);
+        rope(p, pos + r, dim_);
       }
     }
-    // Attention over the context window and the block rows up to r.
-    std::vector<float> a(R * H);
+    // Attention over the context window and the block rows (causal or bidirectional).
+    std::vector<float> a(R * qDim_);
     for (uint32_t r = 0; r < R; ++r)
       for (uint32_t hd = 0; hd < kHeads; ++hd) {
         const uint32_t kh = hd / (kHeads / kKvHeads);
-        const float *qr = &q[r * H + hd * kDim];
-        const uint32_t first = pos + r + 1 > kWindow ? pos + r + 1 - kWindow : 0;
+        const float *qr = &q[r * qDim_ + hd * dim_];
+        const uint32_t blockLen = cfg_.nonCausalBlock ? R : (r + 1u);
+        const uint32_t end = pos + r + 1u;
+        const uint32_t first = end > kWindow ? end - kWindow : 0;
         std::vector<double> sc;
         std::vector<const float *> vs;
         for (uint32_t j = first; j < pos; ++j) {
           double d = 0;
-          for (uint32_t i = 0; i < kDim; ++i) d += double(qr[i]) * k_[L][j * 256 + kh * kDim + i];
-          sc.push_back(d / std::sqrt(double(kDim)));
-          vs.push_back(&v_[L][j * 256 + kh * kDim]);
+          for (uint32_t i = 0; i < dim_; ++i) d += double(qr[i]) * k_[L][j * kvDim_ + kh * dim_ + i];
+          sc.push_back(d / std::sqrt(double(dim_)));
+          vs.push_back(&v_[L][j * kvDim_ + kh * dim_]);
         }
-        for (uint32_t j = 0; j <= r; ++j) {
+        for (uint32_t j = 0; j < blockLen; ++j) {
           double d = 0;
-          for (uint32_t i = 0; i < kDim; ++i) d += double(qr[i]) * k[j * 256 + kh * kDim + i];
-          sc.push_back(d / std::sqrt(double(kDim)));
-          vs.push_back(&v[j * 256 + kh * kDim]);
+          for (uint32_t i = 0; i < dim_; ++i) d += double(qr[i]) * k[j * kvDim_ + kh * dim_ + i];
+          sc.push_back(d / std::sqrt(double(dim_)));
+          vs.push_back(&v[j * kvDim_ + kh * dim_]);
         }
         const double m = *std::max_element(sc.begin(), sc.end());
-        double den = 0, num[kDim] = {};
+        double den = 0;
+        std::vector<double> num(dim_, 0.0);
         for (size_t j = 0; j < sc.size(); ++j) {
           const double p = std::exp(sc[j] - m);
           den += p;
-          for (uint32_t i = 0; i < kDim; ++i) num[i] += p * vs[j][i];
+          for (uint32_t i = 0; i < dim_; ++i) num[i] += p * vs[j][i];
         }
-        for (uint32_t i = 0; i < kDim; ++i) a[r * H + hd * kDim + i] = float(num[i] / den);
+        for (uint32_t i = 0; i < dim_; ++i) a[r * qDim_ + hd * dim_ + i] = float(num[i] / den);
       }
-    const auto o = mv(b + "self_attn.o_proj.weight", H, H, a.data(), R);
+    const auto o = mv(b + "self_attn.o_proj.weight", H, qDim_, a.data(), R);
     const auto h1 = conv(1, o, dyn, base, &h);
     std::vector<float> x2(R * H);
     const auto pln = vec(b + "post_attention_layernorm.weight", {H});

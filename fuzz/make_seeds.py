@@ -127,6 +127,44 @@ SEEDS = {
         "http": b"POST /v1/chat/completions?foo=1 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked",
         "utf8": "日本語テスト 🚀 ".encode() + b"\xff\xc0\xaf\xed\xa0\x80\xf0\x9f\x9a",
     },
+    "fuzz_draft_config": {
+        "specforge": json.dumps(
+            {
+                "head_dim": 128,
+                "dflash_config": {"target_layer_ids": [19, 23, 27, 31, 35], "mask_token_id": 248077},
+            }
+        ).encode(),
+        "speculators": json.dumps(
+            {
+                "transformer_layer_config": {"head_dim": 256},
+                "aux_hidden_state_layer_ids": [0, 3, 28, 35, 39],
+                "mask_token_id": 248044,
+                "sliding_window_non_causal": True,
+            }
+        ).encode(),
+    },
+    "fuzz_chat": {
+        "basic": json.dumps(
+            {
+                "model": "qwen4",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 16,
+                "stop": ["END"],
+            }
+        ).encode(),
+        "multipart": json.dumps(
+            {
+                "messages": [
+                    {"role": "system", "content": "Be brief."},
+                    {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+                    {"role": "assistant", "reasoning_content": "ok", "content": "Hello"},
+                ],
+                "temperature": 0.7,
+                "top_p": 0.95,
+                "chat_template_kwargs": {"enable_thinking": True},
+            }
+        ).encode(),
+    },
 }
 
 

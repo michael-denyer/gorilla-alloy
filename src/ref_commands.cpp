@@ -92,6 +92,7 @@ int refSpec(const std::string &modelPath, const std::string &draftPath, const st
   ref::Model target(model);
   Safetensors weights(draftPath);
   ref::Draft draft(weights, model);
+  target.captureLayers = draft.captureLayers();
   const auto prompt = chatTokens(tok, text);
   const auto argmax = [](const ref::Vec &l) { return uint32_t(std::max_element(l.begin(), l.end()) - l.begin()); };
   const auto feed = [&](uint32_t t) {
@@ -230,6 +231,10 @@ int refDraftDump(const std::string &modelPath, const std::string &draftPath, con
   GgufModel model(modelPath);
   Safetensors weights(draftPath);
   ref::Draft draft(weights, model);
+  if (draft.captureLayers() != DraftConfig::kDefaultCaptureLayers)
+    throw std::runtime_error("ref-draft-dump: target dumps record layers " +
+                             formatCaptureLayers(DraftConfig::kDefaultCaptureLayers) + ", but this draft expects " +
+                             formatCaptureLayers(draft.captureLayers()));
   draft.narrow = true;
   FilePtr f = openFile(path, "wb", "write");
   const uint32_t out[3] = {kLatticeMagic, promptLen, total};
@@ -266,6 +271,7 @@ int refDraftEval(const std::string &modelPath, const std::string &draftPath, con
   ref::Model target(model);
   Safetensors weights(draftPath);
   ref::Draft draft(weights, model);
+  target.captureLayers = draft.captureLayers();
   std::vector<uint32_t> seq = chatTokens(tok, text);
   const size_t promptLen = seq.size();
   std::vector<std::vector<float>> caps;

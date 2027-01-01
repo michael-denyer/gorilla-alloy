@@ -38,6 +38,10 @@
 namespace q4e {
 namespace {
 
+constexpr int kMaxActiveConns = 64;
+constexpr int kMaxGenConns = 16;
+constexpr size_t kMaxPromptBytes = 4 * 1024 * 1024;
+
 volatile sig_atomic_t gStopRequested = 0;
 
 // The first signal lets the requests in progress finish, the second one does not.
@@ -75,7 +79,7 @@ struct ServerState {
   std::atomic<bool> ready{false};
   std::atomic<bool> loadFailed{false};
 
-  std::mutex inferMutex;
+  std::timed_mutex inferMutex;
   std::unique_ptr<Safetensors> draftWeights;
   std::unique_ptr<Engine> engine;
   std::unique_ptr<DraftModel> draft;
@@ -87,6 +91,27 @@ struct ServerState {
   std::mutex connMutex;
   std::condition_variable connCv;
   int activeConns = 0;
+  int activeGenConns = 0;
+};
+
+struct GenSlot {
+  ServerState &st;
+  bool held = false;
+
+  bool tryAcquire() {
+    std::lock_guard<std::mutex> lock(st.connMutex);
+    if (st.activeGenConns >= kMaxGenConns) return false;
+    ++st.activeGenConns;
+    held = true;
+    return true;
+  }
+
+  ~GenSlot() {
+    if (held) {
+      std::lock_guard<std::mutex> lock(st.connMutex);
+      --st.activeGenConns;
+    }
+  }
 };
 
 std::string makeRequestId(uint64_t seq) {
@@ -109,6 +134,15 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
   } catch (const std::exception &e) {
     sendError(fd, 400, "invalid_request_error", e.what(), st.corsHeaders);
     return;
+  }
+
+  size_t totalMsgBytes = 0;
+  for (const auto &m : req.messages) {
+    totalMsgBytes += m.content.size() + m.reasoningContent.size();
+    if (totalMsgBytes > kMaxPromptBytes) {
+      sendError(fd, 413, "invalid_request_error", "prompt text exceeds maximum size", st.corsHeaders);
+      return;
+    }
   }
 
   std::vector<uint32_t> promptIds;
@@ -142,12 +176,21 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     const uint32_t maxAvail = st.engine->maxContext() - uint32_t(promptIds.size()) - Engine::kMaxRows;
     const uint32_t effectiveMax = std::min(req.maxTokens, maxAvail);
 
+    GenSlot genSlot{st};
+    if (!genSlot.tryAcquire()) {
+      sendError(fd, 503, "service_unavailable", "too many concurrent generation requests", st.corsHeaders);
+      return;
+    }
+
     if (!sendAll(fd, reply.start())) return;
 
     // Other requests wait while this one holds the model, so nothing below waits for the
-    // client until the lock is released.
-    std::unique_lock<std::mutex> lock(st.inferMutex);
-    if (clientGone(fd)) return;
+    // client until the lock is released. Poll briefly so dead queued clients drop their slot.
+    std::unique_lock<std::timed_mutex> lock(st.inferMutex, std::defer_lock);
+    while (!lock.try_lock_for(std::chrono::milliseconds(50))) {
+      if (clientGone(fd) || gStopRequested) return;
+    }
+    if (clientGone(fd) || gStopRequested) return;
 
     SendQueue unsent;
     bool clientDisconnected = false;
@@ -172,7 +215,8 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       stats = st.session->generate(promptIds, effectiveMax, st.opts.policy, emitToken, req.sampling, clientStays);
     } catch (const std::exception &e) {
       lock.unlock();
-      unsent.append(reply.fail(e.what()));
+      std::fprintf(stderr, "gorilla-alloy serve: generation error: %s\n", e.what());
+      unsent.append(reply.fail("internal server error"));
       unsent.flush(fd);
       return;
     }
@@ -202,6 +246,13 @@ void handleClient(ServerState &st, int fd) {
   }
 
   if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK); // for sendReady()
+
+  // Reject unexpected Host headers (mitigates DNS rebinding on same-origin GET endpoints).
+  if (const auto it = req.headers.find("host");
+      it != req.headers.end() && !isAllowedHost(it->second, st.opts.host, st.opts.allowedHosts)) {
+    sendError(fd, 403, "invalid_request_error", "disallowed Host header", st.corsHeaders);
+    return;
+  }
 
   // Browsers name the web page that sends a request. Any page can reach this port, so only the
   // one the user allowed is served.
@@ -291,6 +342,9 @@ int runServer(const ServerOptions &options) {
   st.createdAt = int64_t(std::time(nullptr));
 
   const int listenFd = bindListenSocket(options.host, options.port);
+  if (!isLoopbackHost(options.host))
+    std::fprintf(stderr, "gorilla-alloy serve: WARNING: bound to non-loopback host %s without authentication or TLS\n",
+                 options.host.c_str());
   std::fprintf(stderr, "gorilla-alloy serve: listening on http://%s:%u (loading model %s ...)\n",
                options.host.c_str(), unsigned(options.port), st.modelId.c_str());
   std::fflush(stderr);
@@ -307,7 +361,7 @@ int runServer(const ServerOptions &options) {
         auto tok = std::make_unique<Tokenizer>(eng->model());
         se->warmup(options.policy);
         {
-          std::lock_guard<std::mutex> lock(st.inferMutex);
+          std::lock_guard<std::timed_mutex> lock(st.inferMutex);
           st.draftWeights = std::move(dw);
           st.engine = std::move(eng);
           st.draft = std::move(dr);
@@ -340,9 +394,20 @@ int runServer(const ServerOptions &options) {
     const int clientFd = ::accept(listenFd, reinterpret_cast<struct sockaddr *>(&addr), &addrLen);
     if (clientFd < 0) continue;
 
+    bool overLimit = false;
     {
       std::lock_guard<std::mutex> lock(st.connMutex);
-      ++st.activeConns;
+      if (st.activeConns >= kMaxActiveConns) {
+        overLimit = true;
+      } else {
+        ++st.activeConns;
+      }
+    }
+    if (overLimit) {
+      if (const int flags = ::fcntl(clientFd, F_GETFL, 0); flags >= 0) ::fcntl(clientFd, F_SETFL, flags | O_NONBLOCK);
+      sendError(clientFd, 503, "service_unavailable", "too many concurrent connections", st.corsHeaders);
+      ::close(clientFd);
+      continue;
     }
     const auto finish = [&st, clientFd] {
       ::close(clientFd);

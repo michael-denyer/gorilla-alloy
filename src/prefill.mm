@@ -599,9 +599,11 @@ void Prefill::ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t c
       hcNorm(enc, w.mixerHyper, rows, L >= 2, w1_, w0_);
     prevCombFused = false;
     hcDownUp(enc, w.mixerHyper, rows);
-    if (wantCaptures && L >= 20 && L <= 36 && (L % 4) == 0) {
-      const uint32_t slot = (L - 20) / 4;
-      enc.dispatchThreads("prefill_capture_rows", {xBf_, captures_}, sz(512, rows), sz(256, 1), &slot, sizeof slot);
+    if (wantCaptures) {
+      const auto &caps = eng_.captureLayers();
+      for (uint32_t slot = 0; slot < 5; ++slot)
+        if (caps[slot] == L)
+          enc.dispatchThreads("prefill_capture_rows", {xBf_, captures_}, sz(512, rows), sz(256, 1), &slot, sizeof slot);
     }
     if (w.attention)
       attention(enc, L, pos0, rows, qsaPendHalf);

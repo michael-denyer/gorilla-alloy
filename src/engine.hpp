@@ -100,7 +100,7 @@ struct Scratch {
   // Logits::None (kernels/dense_m2d.metal): |x| of each row, HeadBound[rows][tiles], the tiles to rescore, and their
   // HeadScore[tile][kMaxRows]. The last two start with one tile a row, the seeds.
   BufView headNorms, headBounds, headTiles, headGroups, headScores;
-  BufView captures; // [rows][5][2048]: the mixer mix of layers 20, 24, 28, 32, 36, the draft's features
+  BufView captures; // [rows][5][2048]: the mixer mix of the configured capture layers (default 20, 24, 28, 32, 36)
 };
 
 struct EngineOptions {
@@ -160,6 +160,12 @@ public:
     bool valid() const { return !tokens.empty(); }
     void clear() { tokens.clear(); }
   };
+  void setCaptureLayers(const std::array<uint32_t, 5> &layers) {
+    for (uint32_t L : layers)
+      if (L >= kLayers) throw std::runtime_error("capture layer out of range");
+    captureLayers_ = layers;
+  }
+  const std::array<uint32_t, 5> &captureLayers() const { return captureLayers_; }
   void saveSnapshot(Snapshot &snap);
   void restoreSnapshot(const Snapshot &snap);
   double lastGpuSeconds() const { return gpuSeconds_; }
@@ -231,6 +237,7 @@ private:
   std::vector<uint32_t> folded_;  // the last step's rows that were committed, which the next step folds into the state
   uint32_t maxContext_ = kDefaultMaxContext, maxQsaBlocks_ = 0, maxQsaMaskWords_ = 0;
   uint32_t parity_ = 0;
+  std::array<uint32_t, 5> captureLayers_ = {20, 24, 28, 32, 36};
   StepTree step_{};
   bool open_ = false;
   double gpuSeconds_ = 0, encodeSeconds_ = 0;

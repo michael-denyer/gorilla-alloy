@@ -2,6 +2,7 @@
 // vocabularies to the tokenizer. Each has to be refused with a reason or to do
 // no harm. A case runs in a process of its own with 1 s of CPU time, so that a
 // crash or an endless loop fails only that case.
+#include "../src/draft_config.hpp"
 #include "../src/gguf.hpp"
 #include "../src/safetensors.hpp"
 #include "../src/tokenizer.hpp"
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -221,6 +223,141 @@ void tokenizerCases() {
         "loaded");
 }
 
+void draftConfigCases() {
+  const char *tmp = std::getenv("TMPDIR");
+  std::string dir = std::string(tmp ? tmp : "/tmp") + "/draft_cfg_test.XXXXXX";
+  if (!::mkdtemp(dir.data())) std::abort();
+  const std::string weights = dir + "/model.safetensors";
+  const std::string cfgPath = dir + "/config.json";
+  const auto writeCfg = [&](const std::string &body) {
+    FILE *f = std::fopen(cfgPath.c_str(), "wb");
+    if (!f || std::fwrite(body.data(), 1, body.size(), f) != body.size() || std::fclose(f)) std::abort();
+  };
+
+  // Missing config.json falls back to incoai defaults.
+  ::unlink(cfgPath.c_str());
+  check("draft config: missing defaults", outcome([&] {
+          const DraftConfig c = loadDraftConfig(weights);
+          const std::array<uint32_t, 5> want{20, 24, 28, 32, 36};
+          if (c.headDim != 128 || c.maskTokenId != 248077 || c.nonCausalBlock || c.captureLayers != want)
+            throw std::runtime_error("unexpected defaults");
+        }),
+        "loaded");
+
+  // specforge schema (+1 target_layer_ids shift).
+  writeCfg(R"({"head_dim":128,"dflash_config":{"mask_token_id":248077,"target_layer_ids":[19,23,27,31,35]}})");
+  check("draft config: specforge incoai", outcome([&] {
+          const DraftConfig c = loadDraftConfig(weights);
+          const std::array<uint32_t, 5> want{20, 24, 28, 32, 36};
+          if (c.headDim != 128 || c.maskTokenId != 248077 || c.nonCausalBlock || c.captureLayers != want)
+            throw std::runtime_error("unexpected specforge config");
+        }),
+        "loaded");
+
+  // speculators schema (nested head_dim, direct aux_hidden_state_layer_ids, non-causal block).
+  writeCfg(
+      R"({"mask_token_id":248044,"sliding_window_non_causal":true,"aux_hidden_state_layer_ids":[0,3,28,35,39],"transformer_layer_config":{"head_dim":256}})");
+  check("draft config: speculators redhat", outcome([&] {
+          const DraftConfig c = loadDraftConfig(weights);
+          const std::array<uint32_t, 5> want{0, 3, 28, 35, 39};
+          if (c.headDim != 256 || c.maskTokenId != 248044 || !c.nonCausalBlock || c.captureLayers != want)
+            throw std::runtime_error("unexpected speculators config");
+        }),
+        "loaded");
+
+  writeCfg("[]");
+  check("draft config: non-object root", outcome([&] { (void)loadDraftConfig(weights); }), "must be an object");
+  writeCfg(R"({"head_dim":64})");
+  check("draft config: bad head_dim", outcome([&] { (void)loadDraftConfig(weights); }), "unsupported draft head_dim");
+  writeCfg(R"({"transformer_layer_config":{"head_dim":"256"}})");
+  check("draft config: non-int head_dim", outcome([&] { (void)loadDraftConfig(weights); }), "invalid draft head_dim");
+  writeCfg(R"({"mask_token_id":248320})");
+  check("draft config: mask out of range", outcome([&] { (void)loadDraftConfig(weights); }), "out of range");
+  writeCfg(R"({"sliding_window_non_causal":1})");
+  check("draft config: non-bool non_causal", outcome([&] { (void)loadDraftConfig(weights); }),
+        "invalid sliding_window_non_causal");
+  writeCfg(R"({"aux_hidden_state_layer_ids":[0,3,28,35]})");
+  check("draft config: short layer array", outcome([&] { (void)loadDraftConfig(weights); }),
+        "invalid aux_hidden_state_layer_ids");
+  writeCfg(R"({"aux_hidden_state_layer_ids":[0,3,28,35,40]})");
+  check("draft config: aux layer out of range", outcome([&] { (void)loadDraftConfig(weights); }), "out of range");
+  writeCfg(R"({"dflash_config":{"target_layer_ids":[19,23,27,31,39]}})");
+  check("draft config: shifted layer out of range", outcome([&] { (void)loadDraftConfig(weights); }), "out of range");
+  writeCfg(R"({"dflash_config":{"target_layer_ids":[19,23,27,31,4294967295]}})");
+  check("draft config: layer overflow", outcome([&] { (void)loadDraftConfig(weights); }), "out of range");
+
+  // speculators_model_type defaults sliding_window_non_causal to true when omitted.
+  writeCfg(R"({"speculators_model_type":"dflash2","transformer_layer_config":{"head_dim":256}})");
+  check("draft config: speculators default non-causal", outcome([&] {
+          const DraftConfig c = loadDraftConfig(weights);
+          if (!c.nonCausalBlock || c.headDim != 256) throw std::runtime_error("expected non-causal");
+        }),
+        "loaded");
+
+  // Explicit is_causal and dflash_config.causal flags and conflict rejection.
+  writeCfg(R"({"speculators_model_type":"dflash2","is_causal":true})");
+  check("draft config: is_causal overrides speculators default", outcome([&] {
+          if (loadDraftConfig(weights).nonCausalBlock) throw std::runtime_error("expected causal");
+        }),
+        "loaded");
+  writeCfg(R"({"is_causal":false})");
+  check("draft config: is_causal false", outcome([&] {
+          if (!loadDraftConfig(weights).nonCausalBlock) throw std::runtime_error("expected non-causal");
+        }),
+        "loaded");
+  writeCfg(R"({"dflash_config":{"causal":false}})");
+  check("draft config: dflash_config.causal false", outcome([&] {
+          if (!loadDraftConfig(weights).nonCausalBlock) throw std::runtime_error("expected non-causal");
+        }),
+        "loaded");
+  writeCfg(R"({"dflash_config":{"causal":true}})");
+  check("draft config: dflash_config.causal true", outcome([&] {
+          if (loadDraftConfig(weights).nonCausalBlock) throw std::runtime_error("expected causal");
+        }),
+        "loaded");
+  writeCfg(R"({"sliding_window_non_causal":true,"is_causal":true})");
+  check("draft config: conflicting causality", outcome([&] { (void)loadDraftConfig(weights); }), "conflicting");
+  writeCfg(R"({"is_causal":"yes"})");
+  check("draft config: non-bool is_causal", outcome([&] { (void)loadDraftConfig(weights); }), "invalid is_causal");
+  writeCfg(R"({"dflash_config":{"causal":1}})");
+  check("draft config: non-bool dflash_config.causal", outcome([&] { (void)loadDraftConfig(weights); }),
+        "invalid dflash_config.causal");
+
+  // Root mask_token_id is used when dflash_config exists without mask_token_id.
+  writeCfg(R"({"mask_token_id":248044,"dflash_config":{"target_layer_ids":[19,23,27,31,35]}})");
+  check("draft config: root mask fallback with dflash_config", outcome([&] {
+          if (loadDraftConfig(weights).maskTokenId != 248044) throw std::runtime_error("lost root mask_token_id");
+        }),
+        "loaded");
+
+  // Hardcoded geometry / RoPE / window constants must match what the engine implements.
+  writeCfg(R"({"block_size":16})");
+  check("draft config: bad block_size", outcome([&] { (void)loadDraftConfig(weights); }), "block_size");
+  writeCfg(R"({"dflash_config":{"block_size":4}})");
+  check("draft config: bad dflash_config.block_size", outcome([&] { (void)loadDraftConfig(weights); }), "block_size");
+  writeCfg(R"({"sliding_window":4096})");
+  check("draft config: bad sliding_window", outcome([&] { (void)loadDraftConfig(weights); }), "sliding_window");
+  writeCfg(R"({"transformer_layer_config":{"sliding_window":1024}})");
+  check("draft config: bad nested sliding_window", outcome([&] { (void)loadDraftConfig(weights); }), "sliding_window");
+  writeCfg(R"({"rope_theta":1000000})");
+  check("draft config: bad rope_theta", outcome([&] { (void)loadDraftConfig(weights); }), "rope_theta");
+  writeCfg(R"({"transformer_layer_config":{"rope_parameters":{"rope_theta":500000.0}}})");
+  check("draft config: bad nested rope_theta", outcome([&] { (void)loadDraftConfig(weights); }), "rope_theta");
+  writeCfg(R"({"block_size":8,"sliding_window":2048,"rope_theta":10000000})");
+  check("draft config: supported constants", outcome([&] { (void)loadDraftConfig(weights); }), "loaded");
+
+  // Unreadable path (directory) and dangling symlink must throw instead of falling back to defaults.
+  ::unlink(cfgPath.c_str());
+  if (::mkdir(cfgPath.c_str(), 0700) != 0) std::abort();
+  check("draft config: directory config.json", outcome([&] { (void)loadDraftConfig(weights); }), "regular file");
+  ::rmdir(cfgPath.c_str());
+  if (::symlink((dir + "/missing.json").c_str(), cfgPath.c_str()) != 0) std::abort();
+  check("draft config: dangling symlink config.json", outcome([&] { (void)loadDraftConfig(weights); }),
+        "dangling symlink");
+  ::unlink(cfgPath.c_str());
+  ::rmdir(dir.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -233,6 +370,7 @@ int main() {
   ggufCases();
   safetensorsCases();
   tokenizerCases();
+  draftConfigCases();
   ::unlink(path.c_str());
   std::printf("%d failed\n", failures);
   return failures != 0;

@@ -470,7 +470,8 @@ Vec Model::step(uint32_t token) {
   for (uint32_t L = 0; L < kLayers; ++L) {
     if (L == 1) ple(streams.data(), token, back1, back2);
     const Vec x = mix("blk." + std::to_string(L) + ".hc_attn", streams.data(), L >= 2 ? branch.data() : nullptr, wFfn, wMix);
-    if (L >= 20 && L <= 36 && L % 4 == 0) std::copy(x.begin(), x.end(), captures.begin() + (L - 20) / 4 * H);
+    for (uint32_t slot = 0; slot < 5; ++slot)
+      if (captureLayers[slot] == L) std::copy(x.begin(), x.end(), captures.begin() + slot * H);
     branch = (L + 1) % 4 == 0 ? attention(L, pos, x.data()) : gdn(L, x.data());
     const Vec y = mix("blk." + std::to_string(L) + ".hc_ffn", streams.data(), branch.data(), wMix, wFfn);
     branch = moe(L, y.data());

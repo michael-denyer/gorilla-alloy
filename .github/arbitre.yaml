@@ -1,0 +1,6 @@
+# Own config so arbitre does not inherit actionlint.yaml without a profile.
+profile: default
+
+self-hosted-runner:
+  labels:
+    - xcode-27

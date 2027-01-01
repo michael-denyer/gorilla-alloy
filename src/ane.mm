@@ -1,13 +1,19 @@
 #include "ane.hpp"
 
+#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <stdexcept>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
 
 @protocol Q4eAneModel
 + (id)modelAtURL:(NSURL *)url key:(NSString *)key;
@@ -78,20 +84,48 @@ const Api &api() {
 }
 
 [[noreturn]] void fail(const char *what, NSError *error) {
+  const char *msg = error ? error.description.UTF8String : nullptr;
   throw std::runtime_error(std::string("ANE ") + what + " failed" +
-                           (error ? std::string(": ") + error.description.UTF8String : std::string()));
+                           (msg ? std::string(": ") + msg : std::string()));
 }
 
-uint64_t fnv1a(const void *data, size_t n, uint64_t h = 14695981039346656037ULL) {
-  const auto *p = static_cast<const uint8_t *>(data);
-  for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ULL;
-  return h;
+std::string sha256Hex16(const std::string &mil, const std::vector<uint8_t> &weights) {
+  CC_SHA256_CTX ctx;
+  CC_SHA256_Init(&ctx);
+  CC_SHA256_Update(&ctx, mil.data(), CC_LONG(mil.size()));
+  if (!weights.empty()) CC_SHA256_Update(&ctx, weights.data(), CC_LONG(weights.size()));
+  uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256_Final(digest, &ctx);
+  char hex[17];
+  for (int i = 0; i < 8; ++i) std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+  hex[16] = '\0';
+  return hex;
 }
 
 void writeFile(const std::filesystem::path &path, const void *data, size_t n) {
-  std::ofstream out(path, std::ios::binary);
-  out.write(static_cast<const char *>(data), std::streamsize(n));
-  if (!out) throw std::runtime_error("cannot write " + path.string());
+  std::string tmpl = path.string() + ".tmp.XXXXXX";
+  std::vector<char> buf(tmpl.begin(), tmpl.end());
+  buf.push_back('\0');
+  const int fd = ::mkstemp(buf.data());
+  if (fd < 0) throw std::runtime_error("cannot create temp file for " + path.string());
+  ::fchmod(fd, 0600);
+  const auto *p = static_cast<const uint8_t *>(data);
+  size_t off = 0;
+  while (off < n) {
+    const ssize_t w = ::write(fd, p + off, n - off);
+    if (w > 0) {
+      off += size_t(w);
+      continue;
+    }
+    if (w < 0 && errno == EINTR) continue;
+    ::close(fd);
+    ::unlink(buf.data());
+    throw std::runtime_error("cannot write " + path.string());
+  }
+  if (::close(fd) != 0 || ::rename(buf.data(), path.c_str()) != 0) {
+    ::unlink(buf.data());
+    throw std::runtime_error("cannot commit " + path.string());
+  }
 }
 
 } // namespace
@@ -169,44 +203,62 @@ struct Program::Impl {
 };
 
 Program::Program(const std::string &mil, const std::vector<uint8_t> &weights) : impl_(new Impl) {
-  const Api &a = api();
-  char key[17];
-  std::snprintf(key, sizeof key, "%016llx",
-                (unsigned long long)fnv1a(weights.data(), weights.size(), fnv1a(mil.data(), mil.size())));
-  const std::filesystem::path dir =
-      std::filesystem::path(getenv("HOME")) / "Library/Caches/q4e-ane" / key;
-  std::filesystem::create_directories(dir);
-  writeFile(dir / "model.mil", mil.data(), mil.size());
-  writeFile(dir / "weights.bin", weights.data(), weights.size());
-  @autoreleasepool {
-    impl_->model = [a.model modelAtURL:[NSURL fileURLWithPath:@(dir.c_str()) isDirectory:YES] key:@(key)];
-    if (!impl_->model) fail("model creation", nil);
-    NSError *err = nil;
-    if (![a.client compiledModelExistsFor:impl_->model]) {
-      NSDictionary *opts = @{@"kANEFModelType" : @"kANEFModelMIL", @"kANEFNetPlistFilenameKey" : @"model.mil"};
-      if (![a.client compileModel:impl_->model options:opts qos:kQos error:&err]) fail("compilation", err);
+  try {
+    const Api &a = api();
+    const char *home = ::getenv("HOME");
+    if (!home || !*home) throw std::runtime_error("HOME environment variable is unset");
+    const std::string key = sha256Hex16(mil, weights);
+    const std::filesystem::path dir = std::filesystem::path(home) / "Library/Caches/q4e-ane" / key;
+    std::filesystem::create_directories(dir);
+    ::chmod(dir.c_str(), 0700);
+    writeFile(dir / "model.mil", mil.data(), mil.size());
+    writeFile(dir / "weights.bin", weights.data(), weights.size());
+    @autoreleasepool {
+      impl_->model = [a.model modelAtURL:[NSURL fileURLWithPath:@(dir.c_str()) isDirectory:YES] key:@(key.c_str())];
+      if (!impl_->model) fail("model creation", nil);
+      NSError *err = nil;
+      if (![a.client compiledModelExistsFor:impl_->model]) {
+        NSDictionary *opts = @{@"kANEFModelType" : @"kANEFModelMIL", @"kANEFNetPlistFilenameKey" : @"model.mil"};
+        if (![a.client compileModel:impl_->model options:opts qos:kQos error:&err]) fail("compilation", err);
+      }
+      if (![a.client loadModel:impl_->model options:@{} qos:kQos error:&err]) fail("load", err);
+      impl_->loaded = true;
+      NSDictionary *desc = [impl_->model modelAttributes][@"ANEFModelDescription"];
+      NSDictionary *names = desc[@"kANEFModelProcedureNameToIDMapKey"];
+      NSArray *entries = desc[@"ANEFModelProcedures"];
+      if (![names isKindOfClass:NSDictionary.class] || ![entries isKindOfClass:NSArray.class])
+        throw std::runtime_error("ANE program does not describe its procedures");
+      std::map<uint32_t, Impl::Proc> byIndex;
+      for (NSDictionary *e in entries) {
+        NSArray *outs = e[@"ANEFModelOutputSymbolIndexArray"];
+        if (![outs isKindOfClass:NSArray.class] || outs.count == 0)
+          throw std::runtime_error("ANE procedure missing output symbol");
+        Impl::Proc p;
+        p.index = [e[@"ANEFModelProcedureID"] unsignedIntValue];
+        for (NSNumber *n in e[@"ANEFModelInputSymbolIndexArray"]) p.inputs.push_back(n.unsignedIntValue);
+        p.output = [outs[0] unsignedIntValue];
+        byIndex[p.index] = p;
+      }
+      for (NSString *name in names) {
+        if (!name.UTF8String) throw std::runtime_error("ANE procedure name is invalid UTF-8");
+        impl_->procs[name.UTF8String] = byIndex.at([names[name] unsignedIntValue]);
+      }
     }
-    if (![a.client loadModel:impl_->model options:@{} qos:kQos error:&err]) fail("load", err);
-    impl_->loaded = true;
-    NSDictionary *desc = [impl_->model modelAttributes][@"ANEFModelDescription"];
-    NSDictionary *names = desc[@"kANEFModelProcedureNameToIDMapKey"];
-    NSArray *entries = desc[@"ANEFModelProcedures"];
-    if (![names isKindOfClass:NSDictionary.class] || ![entries isKindOfClass:NSArray.class])
-      throw std::runtime_error("ANE program does not describe its procedures");
-    std::map<uint32_t, Impl::Proc> byIndex;
-    for (NSDictionary *e in entries) {
-      Impl::Proc p;
-      p.index = [e[@"ANEFModelProcedureID"] unsignedIntValue];
-      for (NSNumber *n in e[@"ANEFModelInputSymbolIndexArray"]) p.inputs.push_back(n.unsignedIntValue);
-      p.output = [e[@"ANEFModelOutputSymbolIndexArray"][0] unsignedIntValue];
-      byIndex[p.index] = p;
+  } catch (...) {
+    if (impl_ && impl_->loaded) {
+      @autoreleasepool {
+        NSError *err = nil;
+        [api().client unloadModel:impl_->model options:@{} qos:kQos error:&err];
+      }
+      impl_->loaded = false;
     }
-    for (NSString *name in names) impl_->procs[name.UTF8String] = byIndex.at([names[name] unsignedIntValue]);
+    impl_.reset();
+    throw;
   }
 }
 
 Program::~Program() {
-  if (!impl_->loaded) return;
+  if (!impl_ || !impl_->loaded) return;
   @autoreleasepool {
     NSError *err = nil;
     [api().client unloadModel:impl_->model options:@{} qos:kQos error:&err];
