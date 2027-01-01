@@ -51,7 +51,8 @@ const char *typeName(GgmlType type) {
 
 uint64_t Tensor::elements() const {
   uint64_t n = 1;
-  for (uint64_t d : dims) n *= d;
+  for (uint64_t d : dims)
+    if (__builtin_mul_overflow(n, d, &n)) throw std::runtime_error("gguf: tensor element count overflow: " + name);
   return n;
 }
 
@@ -158,10 +159,13 @@ MetaValue readValue(Reader &r, uint32_t t) {
 MappedFile mapFile(const std::string &path) {
   MappedFile f;
   f.path = path;
-  f.fd = ::open(path.c_str(), O_RDONLY);
+  f.fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
   if (f.fd < 0) throw std::runtime_error("cannot open " + path);
   struct stat st {};
-  ::fstat(f.fd, &st);
+  if (::fstat(f.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+    ::close(f.fd);
+    throw std::runtime_error("not a non-empty regular file: " + path);
+  }
   f.size = uint64_t(st.st_size);
   void *p = ::mmap(nullptr, f.size, PROT_READ, MAP_SHARED, f.fd, 0);
   if (p == MAP_FAILED) {
@@ -219,7 +223,12 @@ void GgufModel::parse(uint32_t fileIndex) {
     std::string key = r.str();
     const uint32_t t = r.get<uint32_t>();
     MetaValue v = readValue(r, t);
-    if (fileIndex == 0 || !metadata.count(key)) metadata.emplace(std::move(key), std::move(v));
+    if (fileIndex == 0) {
+      if (!metadata.emplace(std::move(key), std::move(v)).second)
+        throw std::runtime_error("gguf: duplicate metadata key");
+    } else if (!metadata.count(key)) {
+      metadata.emplace(std::move(key), std::move(v));
+    }
   }
   uint64_t alignment = 32;
   if (auto it = metadata.find("general.alignment"); it != metadata.end()) {
@@ -245,7 +254,10 @@ void GgufModel::parse(uint32_t fileIndex) {
     pending.push_back(std::move(t));
   }
   const uint64_t headerEnd = uint64_t(r.p - f.base);
-  const uint64_t dataStart = (headerEnd + alignment - 1) / alignment * alignment;
+  uint64_t paddedHeader = 0;
+  if (__builtin_add_overflow(headerEnd, alignment - 1, &paddedHeader))
+    throw std::runtime_error("gguf: header alignment overflow");
+  const uint64_t dataStart = (paddedHeader / alignment) * alignment;
   for (auto &t : pending) {
     const BlockShape s = blockShape(t.type);
     if (t.dims[0] % s.elements) throw std::runtime_error("row not a whole number of blocks: " + t.name);
@@ -255,7 +267,9 @@ void GgufModel::parse(uint32_t fileIndex) {
     if (!fits || t.offset > f.size || t.bytes > f.size - t.offset)
       throw std::runtime_error("tensor past end of file: " + t.name);
     t.data = f.base + t.offset;
-    tensors.emplace(t.name, std::move(t));
+    const std::string tname = t.name;
+    if (!tensors.emplace(tname, std::move(t)).second)
+      throw std::runtime_error("gguf: duplicate tensor: " + tname);
   }
 }
 
@@ -290,7 +304,10 @@ const MetaValue &GgufModel::meta(const std::string &key) const {
 uint64_t GgufModel::metaU(const std::string &key) const {
   const MetaValue &v = meta(key);
   if (auto p = std::get_if<uint64_t>(&v)) return *p;
-  if (auto p = std::get_if<int64_t>(&v)) return uint64_t(*p);
+  if (auto p = std::get_if<int64_t>(&v)) {
+    if (*p < 0) throw std::runtime_error("metadata integer is negative: " + key);
+    return uint64_t(*p);
+  }
   throw std::runtime_error("metadata not an integer: " + key);
 }
 

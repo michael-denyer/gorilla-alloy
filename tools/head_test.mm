@@ -84,7 +84,7 @@ int main(int argc, char **argv) {
     failures += r.failures + (r.rows == 0);
   };
 
-  for (const uint32_t rows : {1u, 8u, 16u}) {
+  for (const uint32_t rows : {1u, 2u, 7u, 8u, 9u, 15u, 16u}) {
     Result r;
     e.reset();
     for (uint32_t at = 0; at < 320 && at + rows <= tokens.size(); at += rows) {
@@ -98,11 +98,12 @@ int main(int argc, char **argv) {
   Result worst;
   std::mt19937 rng(5);
   for (uint32_t step = 0; step < 20; ++step) {
-    for (uint32_t r = 0; r < 16; ++r) {
+    const uint32_t rows = (step % 4 == 0) ? 7u : ((step % 4 == 1) ? 9u : ((step % 4 == 2) ? 15u : 16u));
+    for (uint32_t r = 0; r < rows; ++r) {
       const std::vector<float> x = leftOut(e.output, rng() % Engine::kVocab, r % 2 ? -100.0f : 100.0f);
       std::memcpy(e.s.xBf16.host + r * kWidth * 2, bf16ProbeBuffer(e.gpu(), x).host, kWidth * 2);
     }
-    check(e, 16, worst);
+    check(e, rows, worst);
   }
   report("states along the left-out part", worst);
 

@@ -6,6 +6,8 @@ These [libFuzzer](https://llvm.org/docs/LibFuzzer.html) targets feed generated b
 |---|---|---|
 | `fuzz_gguf` | a GGUF file | a tensor lies outside the file, or its dims do not match its bytes |
 | `fuzz_safetensors` | a `.safetensors` file | a tensor lies outside the file, or a BF16 shape does not match its bytes |
+| `fuzz_draft_config` | a sibling `config.json` for `loadDraftConfig()` | only on the errors below |
+| `fuzz_chat` | a JSON body for `parseChatRequest()` | only on the errors below |
 | `fuzz_tokenizer` | prompt text, with a well-formed vocabulary | the text does not come back the same after encoding and decoding |
 | `fuzz_vocabulary` | a vocabulary and a prompt | only on the errors below |
 | `fuzz_server` | JSON, chunked HTTP bodies, HTTP headers, and UTF-8 bytes | `validUtf8` emits invalid UTF-8 or is not idempotent, `jsonEscape` does not round-trip to `validUtf8`, `completeUtf8Prefix` exceeds length or splits a valid codepoint, or `decodeChunkedBody` accepts a body that a reference decoder refuses, refuses a valid body that arrives in pieces, returns the wrong bytes, or omits an error message |

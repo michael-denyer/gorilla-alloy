@@ -25,11 +25,12 @@ uint32_t ProbeRng::next() {
 int ProbeRng::in(int lo, int hi) { return lo + int(next() % uint32_t(hi - lo + 1)); }
 
 BufView probeBuffer(Gpu &gpu, uint64_t bytes) {
+  const uint64_t len = std::max<uint64_t>(bytes, 16);
   id<MTLDevice> device = gpu.device();
-  id<MTLBuffer> b = [device newBufferWithLength:std::max<uint64_t>(bytes, 16) options:MTLResourceStorageModeShared];
+  id<MTLBuffer> b = [device newBufferWithLength:len options:MTLResourceStorageModeShared];
   if (!b) throw std::runtime_error("buffer allocation failed");
   std::memset(b.contents, 0, b.length);
-  return {b, 0, static_cast<uint8_t *>(b.contents)};
+  return {b, 0, static_cast<uint8_t *>(b.contents), bytes ? bytes : len};
 }
 
 namespace {
@@ -115,24 +116,26 @@ float dot(const float *a, const float *b, uint32_t n) {
 // The weights of one matrix: GGUF blocks for its first 64 rows and 256 inputs, packed
 // by the engine's own repack into planes of the matrix's full K and N, the rest zero.
 struct MoeProbeMatrix {
-  MoeNativePlanes planes;
+  Tensor tensor;
+  Weight weight;
   std::vector<float> w; // [64][256]
 };
 
 constexpr uint32_t kProbeRows = 64, kProbeInputs = 256;
 
 MoeProbeMatrix moeProbeMatrix(Gpu &gpu, GgmlType type, uint32_t K, uint32_t N, ProbeRng &rng) {
-  const MoePlaneSpec sp = moePlaneSpec(type);
-  MoeProbeMatrix m;
-  m.planes.p0 = probeBuffer(gpu, uint64_t(N) * (K / 32) * sp.p0Bytes);
-  m.planes.p1 = sp.p1Bytes ? probeBuffer(gpu, uint64_t(N) * (K / 32) * sp.p1Bytes) : m.planes.p0;
-  m.planes.meta = probeBuffer(gpu, uint64_t(N) * (K / 256) * sp.metaBytes);
-  m.planes.type = uint32_t(type);
-  m.planes.K = K;
-  m.planes.N = N;
   const std::vector<uint8_t> blocks = syntheticRows(type, kProbeRows, kProbeInputs, rng);
-  const Tensor t{"layout probe", {kProbeInputs, kProbeRows}, type, 0, 0, blocks.size(), blocks.data()};
-  repackMoeNativeRange(t, m.planes.p0.host, m.planes.p1.host, m.planes.meta.host, 0, 1);
+  const Tensor full{"layout probe", {K, N}, type, 0, 0, 0, nullptr};
+  const PlaneShape shape = moeM2dShape(full);
+  const MoePlaneSpec sp = moePlaneSpec(type);
+  BufView buf = probeBuffer(gpu, shape.bytes);
+  const Tensor sub{"layout probe", {kProbeInputs, kProbeRows}, type, 0, 0, blocks.size(), blocks.data()};
+  repackMoeNativeRange(sub, buf.host, buf.host + shape.p1Off, buf.host + shape.metaOff, 0, 1);
+  MoeProbeMatrix m;
+  m.tensor = full;
+  m.weight.K = K;
+  m.weight.N = N;
+  m.weight.m2d = {buf, sp.p1Bytes ? shape.p1Off : 0, sp.metaBytes ? shape.metaOff : 0};
   m.w = dequantized(type, blocks, kProbeRows, kProbeInputs);
   return m;
 }
@@ -186,25 +189,25 @@ void probeDenseM2d(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelProb
 // expert 0, gate and up then SwiGLU then down, with the groups table that
 // moe_router_route_group_m2d_r16 would write (kernels/moe_m2d.metal's kM2d* offsets).
 void probeMoeM2d(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelProbe> &probes) {
-  constexpr uint32_t R = 16, H = 2048, I = 512, kTiles = 2, kGuCols = 16, kDownCols = 32;
-  constexpr uint32_t kTilesOff = 16, kSlotsOff = 416, kCountersOff = 576, kSharedExpert = 256;
-  const MoeProbeMatrix g = moeProbeMatrix(gpu, GgmlType::IQ3_S, H, I, rng);
-  const MoeProbeMatrix u = moeProbeMatrix(gpu, GgmlType::IQ3_S, H, I, rng);
-  const MoeProbeMatrix d = moeProbeMatrix(gpu, GgmlType::IQ3_S, I, H, rng);
-  const MoeProbeMatrix sg = moeProbeMatrix(gpu, GgmlType::Q5_K, H, I, rng);
-  const MoeProbeMatrix su = moeProbeMatrix(gpu, GgmlType::Q5_K, H, I, rng);
-  const MoeProbeMatrix sd = moeProbeMatrix(gpu, GgmlType::Q6_K, I, H, rng);
+  constexpr uint32_t R = 16, H = 2048, I = 512, kTiles = 2;
+  MoeProbeMatrix g = moeProbeMatrix(gpu, GgmlType::IQ3_S, H, I, rng);
+  MoeProbeMatrix u = moeProbeMatrix(gpu, GgmlType::IQ3_S, H, I, rng);
+  MoeProbeMatrix d = moeProbeMatrix(gpu, GgmlType::IQ3_S, I, H, rng);
+  MoeProbeMatrix sg = moeProbeMatrix(gpu, GgmlType::Q5_K, H, I, rng);
+  MoeProbeMatrix su = moeProbeMatrix(gpu, GgmlType::Q5_K, H, I, rng);
+  MoeProbeMatrix sd = moeProbeMatrix(gpu, GgmlType::Q6_K, I, H, rng);
+  for (MoeProbeMatrix *m : {&g, &u, &d, &sg, &su, &sd}) m->weight.t = &m->tensor;
   const std::vector<float> x = eighths(rng, R * H);
 
-  std::vector<uint32_t> groups(kCountersOff + kTiles * (1 + kDownCols), 0);
-  groups[0] = kTiles * (kGuCols + kDownCols);
+  std::vector<uint32_t> groups(kM2dCountersOff + kTiles * (1 + kM2dDownCols), 0);
+  groups[0] = kTiles * (kM2dGuCols + kM2dDownCols);
   groups[1] = groups[2] = 1;
-  groups[4] = kTiles;
-  const uint32_t tiles[] = {kSharedExpert, R, 0, 0, R, R}; // expert, rows, first slot
-  std::copy(std::begin(tiles), std::end(tiles), groups.begin() + kTilesOff);
+  groups[kM2dNTilesIdx] = kTiles;
+  const uint32_t tiles[] = {kM2dSharedExpert, R, 0, 0, R, R}; // expert, rows, first slot
+  std::copy(std::begin(tiles), std::end(tiles), groups.begin() + kM2dTilesOff);
   for (uint32_t r = 0; r < R; ++r) {
-    groups[kSlotsOff + r] = r * 9 + 8;
-    groups[kSlotsOff + R + r] = r * 9;
+    groups[kM2dSlotsOff + r] = r * 9 + 8;
+    groups[kM2dSlotsOff + R + r] = r * 9;
   }
 
   KernelProbe p{"moe_m2d_chain_21_21_21_13_13_14", probeBuffer(gpu, uint64_t(R) * 9 * H * 2), true,
@@ -221,7 +224,7 @@ void probeMoeM2d(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelProbe>
         p.expected[uint64_t(r * 9 + slot) * H + c] = roundBf16(dot(act, &down->w[c * kProbeInputs], kProbeRows));
     }
   }
-  enc.moeM2dChained(g.planes, u.planes, d.planes, sg.planes, su.planes, sd.planes, bf16ProbeBuffer(gpu, x),
+  enc.moeM2dChained(g.weight, u.weight, d.weight, sg.weight, su.weight, sd.weight, bf16ProbeBuffer(gpu, x),
                     probeBuffer(gpu, uint64_t(2 * R) * I * 2), p.out, u32ProbeBuffer(gpu, groups));
   probes.push_back(std::move(p));
 }
@@ -238,13 +241,13 @@ void probePrefillMoe(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<KernelPr
   tiles[kPrefillTileHeader + 4] = R0; // tile 1: expert 0, start 32, 25 rows
   tiles[kPrefillTileHeader + 5] = R1;
 
-  KernelProbe p{"prefill_moe_down_21", probeBuffer(gpu, R * H * 2), true, std::vector<float>(R * H), 1e-3};
+  KernelProbe p{"prefill_moe_down_21", probeBuffer(gpu, R * H * 2), true, std::vector<float>(R * H), 0.001};
   for (uint32_t r = 0; r < R; ++r)
     for (uint32_t c = 0; c < kProbeRows; ++c)
       p.expected[r * H + c] = roundBf16(dot(&act[r * I], &d.w[c * kProbeInputs], kProbeInputs));
   enc.dispatch(p.kernel,
-               {d.planes.p0, d.planes.p1, d.planes.meta, bf16ProbeBuffer(gpu, act), u32ProbeBuffer(gpu, slots),
-                u32ProbeBuffer(gpu, tiles), p.out},
+               {d.weight.m2d.p0(), d.weight.m2d.p1(), d.weight.m2d.meta(), bf16ProbeBuffer(gpu, act),
+                u32ProbeBuffer(gpu, slots), u32ProbeBuffer(gpu, tiles), p.out},
                MTLSizeMake(H / 256, 2, 1), MTLSizeMake(64, 1, 1));
   probes.push_back(std::move(p));
 }
@@ -306,8 +309,8 @@ void probePrefillDense(Gpu &gpu, Encoder &enc, ProbeRng &rng, std::vector<Kernel
   KernelProbe p{"prefill_hc_down_ksplit_8", probeBuffer(gpu, R * N * 2), true, std::vector<float>(R * N), 0.03};
   for (uint32_t r = 0; r < R; ++r)
     for (uint32_t n = 0; n < N; ++n) p.expected[r * N + n] = roundBf16(silu(roundBf16(dot(&x[r * K], &m.w[n * K], K)) * 0.25f));
-  const BufView p0{m.m2d.buf.buffer, m.m2d.buf.offset, nullptr};
-  const BufView meta{m.m2d.buf.buffer, m.m2d.buf.offset + m.m2d.metaOff, nullptr};
+  const BufView p0 = m.m2d.buf.slice(0, m.m2d.metaOff);
+  const BufView meta = m.m2d.buf.slice(m.m2d.metaOff);
   const PrefillDenseArgs a{K, N, R, K, N, 0};
   enc.dispatch(p.kernel, {p0, p0, meta, bf16ProbeBuffer(gpu, x), p.out}, MTLSizeMake(N / 32, R / 16, 1),
                MTLSizeMake(256, 1, 1), &a, sizeof a);

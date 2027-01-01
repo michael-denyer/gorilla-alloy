@@ -2,22 +2,26 @@
 // Proposals only change speed, so tools/draft_check.mm allows the GPU's values a few percent.
 #pragma once
 
+#include "draft_config.hpp"
 #include "gguf.hpp"
 #include "safetensors.hpp"
 
+#include <array>
 #include <vector>
 
 namespace q4e::ref {
 
 class Draft {
 public:
-  static constexpr uint32_t kBlock = 8, kLayers = 5, kWindow = 2048, kMask = 248077;
+  static constexpr uint32_t kBlock = 8, kLayers = 5, kWindow = 2048;
   Draft(const Safetensors &weights, const GgufModel &target);
 
   // Context for `rows` positions from pos on, from the target's 5 captures at each ([rows][5][2048]).
   // Positions are added in order.
   void addContext(uint32_t pos, const float *captures, uint32_t rows = 1);
-  uint32_t contextLength() const { return uint32_t(k_[0].size() / 256); }
+  uint32_t contextLength() const { return uint32_t(k_[0].size() / kvDim_); }
+  const DraftConfig &config() const { return cfg_; }
+  const std::array<uint32_t, 5> &captureLayers() const { return cfg_.captureLayers; }
   // The draft's most likely chain of up to 7 tokens after `anchor`, the next
   // token at position contextLength(). Stops before a stop token.
   std::vector<uint32_t> propose(uint32_t anchor);
@@ -41,7 +45,9 @@ private:
   void kv(uint32_t layer, const float *hc, uint32_t pos, uint32_t rows, float *k, float *v) const;
   const Safetensors &w_;
   const GgufModel &target_;
-  std::vector<float> k_[kLayers], v_[kLayers]; // [pos][2][128]
+  DraftConfig cfg_;
+  uint32_t dim_ = 128, qDim_ = 2048, kvDim_ = 256;
+  std::vector<float> k_[kLayers], v_[kLayers]; // [pos][2][headDim]
   std::vector<float> sel_;                      // [7][256]
   std::vector<float> logits_;                   // [7][vocab]
 };

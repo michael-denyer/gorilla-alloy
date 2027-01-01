@@ -118,7 +118,7 @@ FilteredDistribution buildFilteredDistributionCpu(const float *logits, uint32_t 
   params.validate();
   if (vocab == 0) throw std::runtime_error("sampling: empty vocab");
   const auto [argmax, zMax] = findArgmax(logits, vocab);
-  if (params.isGreedy() || params.topK == 1) {
+  if (params.isGreedy()) {
     FilteredDistribution out;
     out.ids.push_back(argmax);
     out.weights.push_back(1.0);

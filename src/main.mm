@@ -1,17 +1,18 @@
 // gorilla-alloy: command-line entry point.
+#include "bench.hpp"
 #include "engine.hpp"
 #include "gguf.hpp"
 #include "gpu.hpp"
-#include "bench.hpp"
-#include "draft_ref.hpp"
+#include "kernel_args.h"
 #include "prefill.hpp"
-#include "reference.hpp"
+#include "ref_commands.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "server.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <climits>
@@ -20,9 +21,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <mach-o/dyld.h>
-#include <map>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
 #include <vector>
@@ -39,13 +40,19 @@ const char *kDefaultGguf =
     "/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/snapshots/"
     "9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b/Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf";
 
-const char *kDefaultDraft = "/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/"
-                            "c5a9152602aa9af9165e518f1df3aa09688217fe/model.safetensors";
+const char *kDefaultDraft = "/models--RedHatAI--Qwen4-35B-A3B-speculator.dflash2/snapshots/"
+                            "49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a/model.safetensors";
 
-// Flags of every command. Empty or 0: not given.
-std::string gModel, gDraft, gCacheDir;
-uint32_t gMaxContext = 0;
-bool gNoCache = false;
+// All of `text` as a finite number.
+template <class T> T number(const std::string &name, const std::string &text) {
+  T value{};
+  const char *end = text.data() + text.size();
+  const auto [stop, error] = std::from_chars(text.data(), end, value);
+  if (error != std::errc{} || stop != end) throw std::runtime_error(name + ": not a valid number: " + text);
+  if constexpr (std::is_floating_point_v<T>)
+    if (!std::isfinite(value)) throw std::runtime_error(name + ": not a valid number: " + text);
+  return value;
+}
 
 // The Hugging Face cache, found as its own tools find it.
 std::string hubCache() {
@@ -59,35 +66,32 @@ std::string hubCache() {
   throw std::runtime_error("HOME is not set, so name the model files with --model and --draft");
 }
 
-std::string modelPath() { return gModel.empty() ? hubCache() + kDefaultGguf : gModel; }
-std::string draftPath() { return gDraft.empty() ? hubCache() + kDefaultDraft : gDraft; }
+// Flags of every command. Empty or 0: not given.
+struct GlobalFlags {
+  std::string model, draft, cacheDir;
+  uint32_t maxContext = 0;
+  bool noCache = false;
+  std::vector<char *> rest;
 
-// All of `text` as a finite number.
-template <class T> T number(const std::string &name, const std::string &text) {
-  T value{};
-  const char *end = text.data() + text.size();
-  const auto [stop, error] = std::from_chars(text.data(), end, value);
-  if (error != std::errc{} || stop != end) throw std::runtime_error(name + ": not a valid number: " + text);
-  if constexpr (std::is_floating_point_v<T>)
-    if (!std::isfinite(value)) throw std::runtime_error(name + ": not a valid number: " + text);
-  return value;
-}
+  std::string modelPath() const { return model.empty() ? hubCache() + kDefaultGguf : model; }
+  std::string draftPath() const { return draft.empty() ? hubCache() + kDefaultDraft : draft; }
 
-// 0 when neither the flag nor a variable sets it. A variable that is empty or 0 counts as not set.
-uint32_t maxContext() {
-  uint32_t length = gMaxContext;
-  for (const char *name : {"GORILLA_ALLOY_MAX_CONTEXT", "Q4E_MAX_CONTEXT"})
-    if (const char *value = std::getenv(name); value && *value && !length) length = number<uint32_t>(name, value);
-  return length;
-}
+  // 0 when neither the flag nor a variable sets it. A variable that is empty or 0 counts as not set.
+  uint32_t resolvedMaxContext() const {
+    uint32_t length = maxContext;
+    for (const char *name : {"GORILLA_ALLOY_MAX_CONTEXT", "Q4E_MAX_CONTEXT"})
+      if (const char *value = std::getenv(name); value && *value && !length) length = number<uint32_t>(name, value);
+    return length;
+  }
 
-EngineOptions engineOptions() {
-  EngineOptions options;
-  options.maxContext = maxContext();
-  options.useCache = !gNoCache;
-  options.cacheDir = gCacheDir;
-  return options;
-}
+  EngineOptions engineOptions() const {
+    EngineOptions options;
+    options.maxContext = resolvedMaxContext();
+    options.useCache = !noCache;
+    options.cacheDir = cacheDir;
+    return options;
+  }
+};
 
 // The value of the flag at argv[i]. Moves i to it.
 std::string flagValue(int argc, char **argv, int &i) {
@@ -97,6 +101,8 @@ std::string flagValue(int argc, char **argv, int &i) {
 
 std::string metallibPath(const char *argv0) {
   if (const char *env = std::getenv("GORILLA_ALLOY_METALLIB"); env && env[0]) return env;
+  if (const char *env = std::getenv("MAC_ALLOY_METALLIB"); env && env[0]) return env;
+  if (const char *env = std::getenv("Q4E_METALLIB"); env && env[0]) return env;
 
   std::string exe = argv0 ? argv0 : "";
   uint32_t size = 0;
@@ -124,7 +130,7 @@ int usage() {
   std::fprintf(stderr,
                "usage:\n"
                "  gorilla-alloy tokenize TEXT          print token ids\n"
-               "  gorilla-alloy bandwidth [GiB]        measure GPU streaming-read bandwidth\n"
+               "  gorilla-alloy bandwidth [GiB]        measure GPU streaming-read bandwidth (up to 16 GiB)\n"
                "  gorilla-alloy greedy TEXT [N] [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
                "                             chat prompt, greedy (or sampled if T > 0) decode of N tokens on the GPU\n"
                "  gorilla-alloy ref-greedy TEXT [N]    the same on the slow CPU reference\n"
@@ -140,9 +146,10 @@ int usage() {
                "                             (default tools/bench_prompts.json); --nonce-seed N repeats the tag\n"
                "                             before each prompt (unlike --seed, which sets sampling only)\n"
                "  gorilla-alloy serve [--host 127.0.0.1] [--port 8123] [--rows R] [--lookup-rows N]\n"
-               "            [--cors-origin ORIGIN]\n"
+               "            [--cors-origin ORIGIN] [--allowed-host NAME]\n"
                "                             OpenAI-compatible HTTP/1.1 server; web pages may use it only from\n"
-               "                             ORIGIN, such as http://localhost:3000, or '*' for any\n"
+               "                             ORIGIN, such as http://localhost:3000, or '*' for any; repeat\n"
+               "                             --allowed-host to accept extra Host names on loopback binds\n"
                "  Flags of every command:\n"
                "    --model PATH             target GGUF, its first shard (default: in the Hugging Face cache)\n"
                "    --draft PATH             draft safetensors file (default: in the Hugging Face cache)\n"
@@ -166,297 +173,8 @@ int usage() {
   return 2;
 }
 
-constexpr uint32_t kStopA = 248044, kStopB = 248046;
-
 using Clock = std::chrono::steady_clock;
 double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
-
-int refGreedy(const std::string &text, int count) {
-  GgufModel model(modelPath());
-  Tokenizer tok(model);
-  ref::Model ref(model);
-  const auto prompt = chatTokens(tok, text);
-  std::fprintf(stderr, "prompt: %zu tokens\n", prompt.size());
-  const auto t0 = Clock::now();
-  ref::Vec logits;
-  for (uint32_t t : prompt) logits = ref.step(t);
-  std::fprintf(stderr, "prefill: %.1f s\n", since(t0));
-  const auto t1 = Clock::now();
-  for (int i = 0; i < count; ++i) {
-    const uint32_t next = uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
-    std::printf("%s", tok.decode(next).c_str());
-    std::fflush(stdout);
-    if (next == kStopA || next == kStopB) break;
-    logits = ref.step(next);
-  }
-  std::fprintf(stderr, "\ndecode: %.1f s for %d tokens\n", since(t1), count);
-  return 0;
-}
-
-// Greedy chain speculation on the CPU. The target runs a row at a time, so a
-// verify is the target stepping through the anchor and the drafts until one
-// differs from its own pick; nothing needs rolling back.
-int refSpec(const std::string &text, int count) {
-  GgufModel model(modelPath());
-  Tokenizer tok(model);
-  ref::Model target(model);
-  Safetensors weights(draftPath());
-  ref::Draft draft(weights, model);
-  const auto prompt = chatTokens(tok, text);
-  const auto argmax = [](const ref::Vec &l) { return uint32_t(std::max_element(l.begin(), l.end()) - l.begin()); };
-  const auto feed = [&](uint32_t t) {
-    const auto logits = target.step(t);
-    draft.addContext(uint32_t(target.tokens.size() - 1), target.captures.data());
-    return argmax(logits);
-  };
-  uint32_t anchor = 0;
-  for (uint32_t t : prompt) anchor = feed(t);
-  int made = 0, cycles = 0, accepted = 0, proposed = 0;
-  const auto emit = [&](uint32_t t) {
-    std::printf("%s", tok.decode(t).c_str());
-    std::fflush(stdout);
-    ++made;
-    return t == kStopA || t == kStopB;
-  };
-  while (made < count) {
-    if (emit(anchor)) break;
-    const auto chain = draft.propose(anchor);
-    uint32_t pick = feed(anchor);
-    int acc = 0;
-    bool stop = false;
-    for (uint32_t d : chain) {
-      if (d != pick || made >= count) break;
-      ++acc;
-      if ((stop = emit(d))) break;
-      pick = feed(d);
-    }
-    ++cycles;
-    accepted += acc;
-    proposed += int(chain.size());
-    std::fprintf(stderr, "[cycle %d: %zu proposed, %d accepted]\n", cycles, chain.size(), acc);
-    if (stop) break;
-    anchor = pick;
-  }
-  std::fprintf(stderr, "\n%d tokens in %d cycles: %.2f tokens per cycle, %d of %d drafts accepted\n", made, cycles,
-               1.0 + double(accepted) / cycles, accepted, proposed);
-  return 0;
-}
-
-// Writes the target's greedy continuation and its draft captures at every
-// position: "Q4TD", prompt length, token count, tokens, then [count - 1][5][2048]
-// floats (position i's captures come from stepping token i), then
-// [count - 1][40][8] expert ids ("Q4TE" files only).
-int refTargetDump(const std::string &text, int count, const char *path) {
-  GgufModel model(modelPath());
-  Tokenizer tok(model);
-  ref::Model target(model);
-  std::vector<uint32_t> seq = chatTokens(tok, text);
-  const uint32_t promptLen = uint32_t(seq.size());
-  std::vector<float> caps;
-  std::vector<uint8_t> routes;
-  for (size_t i = 0; i < seq.size() && int(seq.size() - promptLen) < count; ++i) {
-    const auto logits = target.step(seq[i]);
-    caps.insert(caps.end(), target.captures.begin(), target.captures.end());
-    routes.insert(routes.end(), target.routes.begin(), target.routes.end());
-    if (i + 1 < seq.size()) continue;
-    const uint32_t next = uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
-    seq.push_back(next);
-    std::printf("%s", tok.decode(next).c_str());
-    std::fflush(stdout);
-    if (next == 248044 || next == 248046) break;
-  }
-  std::printf("\n");
-  FILE *f = std::fopen(path, "wb");
-  if (!f) throw std::runtime_error(std::string("cannot write ") + path);
-  const uint32_t header[3] = {0x45543451, promptLen, uint32_t(seq.size())};
-  std::fwrite(header, 4, 3, f);
-  std::fwrite(seq.data(), 4, seq.size(), f);
-  std::fwrite(caps.data(), 4, (seq.size() - 1) * 5 * 2048, f);
-  std::fwrite(routes.data(), 1, (seq.size() - 1) * 40 * 8, f);
-  std::fclose(f);
-  std::fprintf(stderr, "%u prompt tokens, %zu generated\n", promptLen, seq.size() - promptLen);
-  return 0;
-}
-
-// Routes of real verify rows: for each cycle of a "Q4TR" file (tools/spec_replay.py
-// --emit-trees), forks the reference at the anchor, steps every row from its
-// parent's state, and counts the distinct experts the rows route to per layer.
-int refTreeRoutes(const char *targetPath, const char *treesPath) {
-  GgufModel model(modelPath());
-  FILE *tf = std::fopen(targetPath, "rb");
-  if (!tf) throw std::runtime_error(std::string("cannot open ") + targetPath);
-  uint32_t th[3];
-  if (std::fread(th, 4, 3, tf) != 3 || (th[0] != 0x44543451 && th[0] != 0x45543451))
-    throw std::runtime_error("not a target dump");
-  std::vector<uint32_t> tokens(th[2]);
-  if (std::fread(tokens.data(), 4, th[2], tf) != th[2]) throw std::runtime_error("short target dump");
-  std::fclose(tf);
-  FILE *rf = std::fopen(treesPath, "rb");
-  if (!rf) throw std::runtime_error(std::string("cannot open ") + treesPath);
-  uint32_t rh[2];
-  if (std::fread(rh, 4, 2, rf) != 2 || rh[0] != 0x52543451) throw std::runtime_error("not a Q4TR file");
-  double expertBytes[40];
-  for (uint32_t L = 0; L < 40; ++L) {
-    const std::string stem = "blk." + std::to_string(L) + ".ffn_";
-    expertBytes[L] = double(model.tensor(stem + "gate_exps.weight").bytes + model.tensor(stem + "up_exps.weight").bytes +
-                            model.tensor(stem + "down_exps.weight").bytes) / 256;
-  }
-  ref::Model base(model);
-  uint32_t stepped = 0;
-  double unionSum = 0, bytesSum = 0, tokenSum = 0;
-  for (uint32_t c = 0; c < rh[1]; ++c) {
-    uint32_t ch[3];
-    if (std::fread(ch, 4, 3, rf) != 3) throw std::runtime_error("short Q4TR file");
-    const uint32_t anchor = ch[0], accepted = ch[1], rows = ch[2];
-    std::vector<uint32_t> toks(rows);
-    std::vector<int32_t> parents(rows);
-    if (std::fread(toks.data(), 4, rows, rf) != rows || std::fread(parents.data(), 4, rows, rf) != rows)
-      throw std::runtime_error("short Q4TR file");
-    if (anchor > tokens.size()) throw std::runtime_error("a tree of the Q4TR file is past the end of the target dump");
-    while (stepped < anchor) base.step(tokens[stepped++]);
-    std::vector<int> children(rows, 0);
-    for (uint32_t r = 1; r < rows; ++r) {
-      if (parents[r] < 0 || uint32_t(parents[r]) >= r) throw std::runtime_error("a row of the Q4TR file has no parent before it");
-      ++children[parents[r]];
-    }
-    std::vector<std::unique_ptr<ref::Model>> state(rows);
-    std::vector<std::array<bool, 256>> used(40, std::array<bool, 256>{});
-    for (uint32_t r = 0; r < rows; ++r) {
-      state[r] = std::make_unique<ref::Model>(r == 0 ? base : *state[parents[r]]);
-      state[r]->step(toks[r]);
-      for (uint32_t i = 0; i < 40 * 8; ++i) used[i / 8][state[r]->routes[i]] = true;
-      if (r > 0 && --children[parents[r]] == 0) state[parents[r]].reset();
-      if (children[r] == 0) state[r].reset();
-    }
-    double experts = 0, bytes = 0;
-    for (uint32_t L = 0; L < 40; ++L) {
-      const auto n = std::count(used[L].begin(), used[L].end(), true);
-      experts += double(n) / 40;
-      bytes += double(n) * expertBytes[L];
-    }
-    unionSum += experts;
-    bytesSum += bytes;
-    tokenSum += accepted + 1;
-    std::printf("cycle %u: anchor %u, %u rows, %u accepted, %.1f experts a layer, %.0f MB of experts\n", c, anchor,
-                rows, accepted, experts, bytes / 1e6);
-    std::fflush(stdout);
-  }
-  std::printf("%u cycles: %.1f experts a layer, %.0f MB of experts a cycle, %.0f MB a token (%.2f tokens a cycle)\n",
-              rh[1], unionSum / rh[1], bytesSum / rh[1] / 1e6, bytesSum / tokenSum / 1e6, tokenSum / rh[1]);
-  std::fclose(rf);
-  return 0;
-}
-
-// The draft's lattice at every generated anchor of a target dump: "Q4DL",
-// prompt length, token count, then per anchor a: a, ids[7][16], logits[7][16],
-// edges[7][16][16] (position 0's predecessor row 0 is the anchor; the others
-// are zero), the candidates from splash's narrow vocabulary.
-int refDraftDump(const char *targetPath, const char *path) {
-  FILE *in = std::fopen(targetPath, "rb");
-  if (!in) throw std::runtime_error(std::string("cannot read ") + targetPath);
-  uint32_t header[3];
-  if (std::fread(header, 4, 3, in) != 3 || (header[0] != 0x44543451 && header[0] != 0x45543451)) throw std::runtime_error("not a target dump");
-  const uint32_t promptLen = header[1], total = header[2];
-  std::vector<uint32_t> seq(total);
-  std::vector<float> caps(uint64_t(total - 1) * 5 * 2048);
-  if (std::fread(seq.data(), 4, total, in) != total || std::fread(caps.data(), 4, caps.size(), in) != caps.size())
-    throw std::runtime_error("short target dump");
-  std::fclose(in);
-  GgufModel model(modelPath());
-  Safetensors weights(draftPath());
-  ref::Draft draft(weights, model);
-  draft.narrow = true;
-  FILE *f = std::fopen(path, "wb");
-  if (!f) throw std::runtime_error(std::string("cannot write ") + path);
-  const uint32_t out[3] = {0x4C443451, promptLen, total};
-  std::fwrite(out, 4, 3, f);
-  for (uint32_t a = 0; a + 1 < total; ++a) {
-    if (a >= promptLen) {
-      draft.propose(seq[a]);
-      uint32_t ids[7][16];
-      float logits[7][16], edges[7][16][16] = {};
-      for (uint32_t p = 0; p < 7; ++p)
-        for (uint32_t c = 0; c < 16; ++c) {
-          ids[p][c] = draft.top16[p][c];
-          logits[p][c] = draft.top16Logits[p][c];
-        }
-      for (uint32_t p = 0; p < 7; ++p)
-        for (uint32_t i = 0; i < (p ? 16u : 1u); ++i)
-          for (uint32_t c = 0; c < 16; ++c) edges[p][i][c] = float(draft.edge(p, p ? ids[p - 1][i] : seq[a], ids[p][c]));
-      std::fwrite(&a, 4, 1, f);
-      std::fwrite(ids, 4, 7 * 16, f);
-      std::fwrite(logits, 4, 7 * 16, f);
-      std::fwrite(edges, 4, 7 * 16 * 16, f);
-      std::fflush(f);
-      std::fprintf(stderr, "anchor %u of %u\n", a, total - 2);
-    }
-    draft.addContext(a, &caps[uint64_t(a) * 5 * 2048]);
-  }
-  std::fclose(f);
-  return 0;
-}
-
-// Scores the draft against the target's own greedy continuation: at each
-// anchor, the rank of the true next tokens among the draft's top 16, and the
-// selector's pick when given the true predecessor.
-int refDraftEval(const std::string &text, int count) {
-  GgufModel model(modelPath());
-  Tokenizer tok(model);
-  ref::Model target(model);
-  Safetensors weights(draftPath());
-  ref::Draft draft(weights, model);
-  std::vector<uint32_t> seq = chatTokens(tok, text);
-  const size_t promptLen = seq.size();
-  std::vector<std::vector<float>> caps;
-  for (size_t i = 0; i < seq.size() && int(seq.size() - promptLen) < count; ++i) {
-    const auto logits = target.step(seq[i]);
-    caps.push_back(target.captures);
-    if (i + 1 == seq.size()) {
-      const uint32_t next = uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
-      seq.push_back(next);
-      std::printf("%s", tok.decode(next).c_str());
-      std::fflush(stdout);
-    }
-  }
-  std::printf("\n");
-  int hits[7] = {}, inTop[7] = {}, selHits[7] = {}, evals = 0, chainSum = 0;
-  for (size_t a = 0; a + 1 < caps.size() + 1 && a + 8 <= seq.size(); ++a) {
-    if (a < promptLen) {
-      draft.addContext(uint32_t(a), caps[a].data());
-      continue;
-    }
-    const auto chain = draft.propose(seq[a]);
-    ++evals;
-    int run = 0;
-    while (run < int(chain.size()) && chain[run] == seq[a + 1 + run]) ++run;
-    chainSum += run;
-    std::fprintf(stderr, "anchor %zu: chain accepts %d;", a, run);
-    for (uint32_t p = 0; p < 7; ++p) {
-      const uint32_t truth = seq[a + 1 + p], prev = seq[a + p];
-      const auto &t16 = draft.top16[p];
-      const auto it = std::find(t16.begin(), t16.end(), truth);
-      const int rank = it == t16.end() ? -1 : int(it - t16.begin());
-      hits[p] += rank == 0;
-      inTop[p] += rank >= 0;
-      uint32_t best = t16[0];
-      double bestScore = -INFINITY;
-      for (uint32_t c = 0; c < 16; ++c) {
-        const double s = draft.top16Logits[p][c] + draft.edge(p, prev, t16[c]);
-        if (s > bestScore) bestScore = s, best = t16[c];
-      }
-      selHits[p] += best == truth;
-      std::fprintf(stderr, " p%u rank %d%s", p, rank, best == truth ? "*" : "");
-    }
-    std::fprintf(stderr, "\n");
-    if (a < caps.size()) draft.addContext(uint32_t(a), caps[a].data());
-    else break;
-  }
-  std::printf("%d anchors; mean chain acceptance %.2f\n", evals, double(chainSum) / evals);
-  for (int p = 0; p < 7; ++p)
-    std::printf("position %d: draft top-1 %d/%d, in top 16 %d/%d, selector with true predecessor %d/%d\n", p, hits[p],
-                evals, inTop[p], evals, selHits[p], evals);
-  return 0;
-}
 
 // The emitted token ids on stderr, for comparing runs token for token.
 void printIds(const std::vector<uint32_t> &ids) {
@@ -513,10 +231,11 @@ std::vector<std::string> splitSamplingFlags(int argc, char **argv, int at, size_
   return pos;
 }
 
-int greedy(const char *argv0, const std::string &text, uint32_t count, const SamplingParams &sampling) {
+int greedy(const GlobalFlags &g, const char *argv0, const std::string &text, uint32_t count,
+           const SamplingParams &sampling) {
   sampling.validate();
   const bool sampleMode = !sampling.isGreedy();
-  Engine engine(modelPath(), metallibPath(argv0), engineOptions());
+  Engine engine(g.modelPath(), metallibPath(argv0), g.engineOptions());
   std::unique_ptr<Sampler> sampler;
   if (sampleMode) sampler = std::make_unique<Sampler>(engine.gpu());
   SamplingRng rng(sampling.seed);
@@ -546,7 +265,7 @@ int greedy(const char *argv0, const std::string &text, uint32_t count, const Sam
   const auto t1 = Clock::now();
   std::vector<uint32_t> ids; // a stop token ends the output and is not part of it
   std::vector<float> margins{lead(engine, uint32_t(out.size() - 1))}; // the prompt's last row predicts the first token
-  while (ids.size() < size_t(count) && next != kStopA && next != kStopB) {
+  while (ids.size() < size_t(count) && !isStopToken(next)) {
     std::printf("%s", tok.decode(next).c_str());
     std::fflush(stdout);
     ids.push_back(next);
@@ -572,10 +291,11 @@ TreePolicy policyArgs(const std::vector<std::string> &args, size_t at) {
   return p;
 }
 
-int spec(const char *argv0, const std::string &text, int count, const TreePolicy &policy,
+int spec(const GlobalFlags &g, const char *argv0, const std::string &text, int count, const TreePolicy &policy,
          const SamplingParams &sampling) {
-  Engine engine(modelPath(), metallibPath(argv0), engineOptions());
-  Safetensors weights(draftPath());
+  const EngineOptions eo = g.engineOptions();
+  Safetensors weights(g.draftPath());
+  Engine engine(g.modelPath(), metallibPath(argv0), eo);
   DraftModel draft(engine.gpu(), weights, engine.model(), engine.embedding);
   Speculator speculator(engine, draft);
   Tokenizer tok(engine.model());
@@ -605,7 +325,7 @@ int spec(const char *argv0, const std::string &text, int count, const TreePolicy
   return 0;
 }
 
-int bench(const char *argv0, int argc, char **argv) {
+int bench(const GlobalFlags &g, const char *argv0, int argc, char **argv) {
   BenchOptions o;
   for (int i = 0; i < argc; ++i) {
     if (samplingFlag(argc, argv, i, o.sampling)) continue;
@@ -629,18 +349,19 @@ int bench(const char *argv0, int argc, char **argv) {
       throw std::runtime_error("bench: unknown flag " + flag);
   }
   o.sampling.validate();
-  Engine engine(modelPath(), metallibPath(argv0), engineOptions());
-  Safetensors weights(draftPath());
+  const EngineOptions eo = g.engineOptions();
+  Safetensors weights(g.draftPath());
+  Engine engine(g.modelPath(), metallibPath(argv0), eo);
   DraftModel draft(engine.gpu(), weights, engine.model(), engine.embedding);
   return runBench(engine, draft, o);
 }
 
-int serve(const char *argv0, int argc, char **argv) {
+int serve(const GlobalFlags &g, const char *argv0, int argc, char **argv) {
   ServerOptions o;
-  o.modelPath = modelPath();
-  o.draftPath = draftPath();
+  o.modelPath = g.modelPath();
+  o.draftPath = g.draftPath();
   o.metallibPath = metallibPath(argv0);
-  o.engine = engineOptions();
+  o.engine = g.engineOptions();
   for (int i = 0; i < argc; ++i) {
     const std::string flag = argv[i];
     const auto value = [&] { return flagValue(argc, argv, i); };
@@ -655,73 +376,22 @@ int serve(const char *argv0, int argc, char **argv) {
       o.policy.lookupRows = number<uint32_t>(flag, value());
     else if (flag == "--cors-origin") {
       o.corsOrigin = value();
-      if (o.corsOrigin.ends_with('/')) o.corsOrigin.pop_back(); // as copied from an address bar
+      if (o.corsOrigin.ends_with('/')) o.corsOrigin.pop_back();
+    } else if (flag == "--allowed-host") {
+      o.allowedHosts.push_back(value());
     } else
       throw std::runtime_error("serve: unknown flag " + flag);
+  }
+  if (g.draft.empty()) {
+    struct stat st {};
+    if (::stat(o.draftPath.c_str(), &st) != 0 && errno == ENOENT)
+      throw std::runtime_error("cannot open " + o.draftPath);
   }
   return runServer(o);
 }
 
-// The verify policy over a target dump's greedy tokens and a lattice dump, as
-// tools/spec_replay.py replays it, through buildVerify.
-int replay(const char *targetPath, const char *latticePath, const TreePolicy &policy) {
-  FILE *tf = std::fopen(targetPath, "rb");
-  if (!tf) throw std::runtime_error(std::string("cannot open ") + targetPath);
-  uint32_t th[3];
-  if (std::fread(th, 4, 3, tf) != 3) throw std::runtime_error("short target dump");
-  std::vector<uint32_t> tokens(th[2]);
-  if (std::fread(tokens.data(), 4, th[2], tf) != th[2]) throw std::runtime_error("short target dump");
-  std::fclose(tf);
-  FILE *lf = std::fopen(latticePath, "rb");
-  if (!lf) throw std::runtime_error(std::string("cannot open ") + latticePath);
-  uint32_t lh[3];
-  if (std::fread(lh, 4, 3, lf) != 3 || lh[0] != 0x4C443451) throw std::runtime_error("not a lattice dump");
-  std::map<uint32_t, DraftModel::Lattice> lattices;
-  for (uint32_t a; std::fread(&a, 4, 1, lf) == 1;) {
-    DraftModel::Lattice &l = lattices[a];
-    if (std::fread(l.ids, 4, 7 * 16, lf) != 7 * 16 || std::fread(l.logits, 4, 7 * 16, lf) != 7 * 16 ||
-        std::fread(l.edges, 4, 7 * 16 * 16, lf) != 7 * 16 * 16) {
-      lattices.erase(a);
-      break;
-    }
-  }
-  std::fclose(lf);
-  uint32_t anchor = th[1], cycles = 0, accepted = 0, drafted = 0, lookupCycles = 0, lookupAccepted = 0;
-  LookupIndex lookup;
-  LookupAcceptance lookupAcc;
-  lookup.append(tokens.data(), std::min<size_t>(tokens.size(), size_t(anchor) + 1));
-  while (anchor + 1 < tokens.size() && lattices.count(anchor)) {
-    const DraftModel::Lattice &lat = lattices[anchor];
-    const LookupMatch match = (policy.lookupRows > 0 && policy.rows > 0)
-                                  ? lookup.proposals(std::min(policy.lookupRows, policy.rows))
-                                  : LookupMatch{};
-    const VerifyTree t = buildVerify(lat, tokens[anchor], match, lookupAcc, policy);
-    uint32_t row = 0, n = 0;
-    for (bool grew = true; grew && anchor + 1 + n < tokens.size();) {
-      grew = false;
-      for (uint32_t r = row + 1; r < t.tokens.size() && !grew; ++r)
-        if (t.parents[r] == int32_t(row) && t.tokens[r] == tokens[anchor + 1 + n]) row = r, ++n, grew = true;
-      lookupAccepted += grew && row < t.fromLookup.size() && t.fromLookup[row] != 0;
-    }
-    std::vector<uint32_t> truth(tokens.begin() + anchor + 1,
-                                tokens.begin() + std::min<size_t>(tokens.size(), size_t(anchor) + 1 + n + 1));
-    observeLookup(lat, t, match, truth, lookupAcc);
-    lookup.append(truth);
-    lookupCycles += t.lookupRows > 0;
-    ++cycles, accepted += n, drafted += uint32_t(t.tokens.size()) - 1;
-    anchor += n + 1;
-  }
-  std::string name = policy.rows ? "tree of " + std::to_string(policy.rows) + " rows" : "chain of 7";
-  if (policy.lookupRows) name += ", lookup up to " + std::to_string(policy.lookupRows);
-  std::printf("%s: cycles %u  accepted/cycle %.2f  tokens/cycle %.2f  drafted/cycle %.1f  lookup rows in %u cycles, "
-              "%u tokens accepted on them\n",
-              name.c_str(), cycles, double(accepted) / cycles, double(accepted + cycles) / cycles,
-              double(drafted) / cycles, lookupCycles, lookupAccepted);
-  return 0;
-}
-
-int tokenize(const std::string &text) {
-  GgufModel model(modelPath());
+int tokenize(const GlobalFlags &g, const std::string &text) {
+  GgufModel model(g.modelPath());
   Tokenizer tok(model);
   const auto ids = tok.encode(text);
   for (size_t i = 0; i < ids.size(); ++i) std::printf(i ? " %u" : "%u", ids[i]);
@@ -730,14 +400,17 @@ int tokenize(const std::string &text) {
 }
 
 int bandwidth(const char *argv0, double gib) {
+  if (!std::isfinite(gib) || gib <= 0.0 || gib > 16.0)
+    throw std::runtime_error("bandwidth size must be between 0 and 16 GiB");
   Gpu gpu(metallibPath(argv0));
-  const uint64_t bytes = uint64_t(gib * (1ull << 30)) / 16 * 16;
+  const uint64_t bytes = uint64_t(gib * double(1ull << 30)) / 16 * 16;
   BufView src = gpu.alloc(bytes, "probe");
   std::memset(src.host, 1, bytes);
   const uint32_t threads = 1u << 18;
   BufView dst = gpu.alloc(sizeof(float) * threads, "probe-out");
   const uint32_t count = uint32_t(bytes / 16);
   id<MTLComputePipelineState> ps = gpu.pipeline("stream_read");
+  gpu.ensureResident();
   std::vector<double> rates;
   for (int run = 0; run < 12; ++run) {
     id<MTLCommandBuffer> cb = [gpu.queue() commandBuffer];
@@ -760,40 +433,40 @@ int bandwidth(const char *argv0, double gib) {
 }
 
 // Takes the flags of every command out of the arguments. Stops at `--`.
-std::vector<char *> takeGlobalFlags(int argc, char **argv) {
-  std::vector<char *> rest;
-  if (argc > 0) rest.push_back(argv[0]);
+GlobalFlags takeGlobalFlags(int argc, char **argv) {
+  GlobalFlags g;
+  if (argc > 0) g.rest.push_back(argv[0]);
   for (int i = 1; i < argc; ++i) {
     const std::string flag = argv[i];
     if (flag == "--") {
-      for (int j = i + 1; j < argc; ++j) rest.push_back(argv[j]);
+      for (int j = i + 1; j < argc; ++j) g.rest.push_back(argv[j]);
       break;
     }
     const auto value = [&] { return flagValue(argc, argv, i); };
     if (flag == "--model")
-      gModel = value();
+      g.model = value();
     else if (flag == "--draft")
-      gDraft = value();
+      g.draft = value();
     else if (flag == "--max-context") {
-      gMaxContext = number<uint32_t>(flag, value());
-      if (!gMaxContext) throw std::runtime_error("--max-context must be above 0");
+      g.maxContext = number<uint32_t>(flag, value());
+      if (!g.maxContext) throw std::runtime_error("--max-context must be above 0");
     } else if (flag == "--cache-dir")
-      gCacheDir = value();
+      g.cacheDir = value();
     else if (flag == "--no-cache")
-      gNoCache = true;
+      g.noCache = true;
     else
-      rest.push_back(argv[i]);
+      g.rest.push_back(argv[i]);
   }
-  return rest;
+  return g;
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
   try {
-    std::vector<char *> args = takeGlobalFlags(argc, argv);
-    argc = int(args.size());
-    argv = args.data();
+    GlobalFlags g = takeGlobalFlags(argc, argv);
+    argc = int(g.rest.size());
+    argv = g.rest.data();
     if (argc < 2) return usage();
     const std::string cmd = argv[1];
     if (cmd == "--version" || cmd == "-v" || cmd == "version") {
@@ -806,7 +479,7 @@ int main(int argc, char **argv) {
     }
     if (cmd == "tokenize" && argc >= 3) {
       if (argc > 3) throw unexpectedArgument(argv[3]);
-      return tokenize(argv[2]);
+      return tokenize(g, argv[2]);
     }
     if (cmd == "bandwidth") {
       const double gib = argc >= 3 ? number<double>("GiB", argv[2]) : 2.0;
@@ -822,26 +495,30 @@ int main(int argc, char **argv) {
     if (cmd == "greedy" && argc >= 3) {
       SamplingParams sp;
       const auto pos = splitSamplingFlags(argc, argv, 3, 1, sp);
-      return greedy(argv[0], argv[2], pos.empty() ? 64 : number<uint32_t>("N", pos[0]), sp);
+      return greedy(g, argv[0], argv[2], pos.empty() ? 64 : number<uint32_t>("N", pos[0]), sp);
     }
     if (cmd == "spec" && argc >= 3) {
       SamplingParams sp;
       const auto pos = splitSamplingFlags(argc, argv, 3, 3, sp);
       const uint32_t n = pos.empty() ? 128 : number<uint32_t>("N", pos[0]);
       const TreePolicy pol = policyArgs(pos, 1);
-      return spec(argv[0], argv[2], n, pol, sp);
+      return spec(g, argv[0], argv[2], n, pol, sp);
     }
-    if (cmd == "bench") return bench(argv[0], argc - 2, argv + 2);
-    if (cmd == "serve") return serve(argv[0], argc - 2, argv + 2);
+    if (cmd == "bench") return bench(g, argv[0], argc - 2, argv + 2);
+    if (cmd == "serve") return serve(g, argv[0], argc - 2, argv + 2);
     if (cmd == "replay" && argc >= 4) return replay(argv[2], argv[3], policyArgs({argv + 4, argv + argc}, 0));
-    if (cmd == "ref-target-dump" && argc >= 5) return refTargetDump(argv[2], count(3, 0), argv[4]);
-    if (cmd == "ref-draft-dump" && argc >= 4) return refDraftDump(argv[2], argv[3]);
-    if (cmd == "ref-tree-routes" && argc >= 4) return refTreeRoutes(argv[2], argv[3]);
-    if (cmd == "ref-draft-eval" && argc >= 3) return refDraftEval(argv[2], count(3, 24));
-    if (cmd == "ref-spec" && argc >= 3) return refSpec(argv[2], count(3, 32));
-    if (cmd == "ref-greedy" && argc >= 3) return refGreedy(argv[2], count(3, 16));
+    if (cmd == "ref-target-dump" && argc >= 5) return refTargetDump(g.modelPath(), argv[2], count(3, 0), argv[4]);
+    if (cmd == "ref-draft-dump" && argc >= 4) return refDraftDump(g.modelPath(), g.draftPath(), argv[2], argv[3]);
+    if (cmd == "ref-tree-routes" && argc >= 4) return refTreeRoutes(g.modelPath(), argv[2], argv[3]);
+    if (cmd == "ref-draft-eval" && argc >= 3) return refDraftEval(g.modelPath(), g.draftPath(), argv[2], count(3, 24));
+    if (cmd == "ref-spec" && argc >= 3) return refSpec(g.modelPath(), g.draftPath(), argv[2], count(3, 32));
+    if (cmd == "ref-greedy" && argc >= 3) return refGreedy(g.modelPath(), argv[2], count(3, 16));
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "gorilla-alloy: %s\n", e.what());
+    std::string msg = e.what();
+    if (msg.rfind("cannot open ", 0) == 0 && msg.find(kDefaultDraft) != std::string::npos)
+      msg += "\n  download it with: hf download RedHatAI/Qwen4-35B-A3B-speculator.dflash2 model.safetensors "
+             "config.json --revision 49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a";
+    std::fprintf(stderr, "gorilla-alloy: %s\n", msg.c_str());
     return 1;
   }
   return usage();

@@ -462,6 +462,252 @@ def run_spec(program, prompt_text, max_tokens, model_flags):
     return res.stdout, ids
 
 
+def check_models_and_errors(host, port, base, page):
+    st, models = http_req(base, "GET", "/v1/models")
+    assert st == 200, f"/v1/models failed: {st} {models}"
+    assert models["object"] == "list" and len(models["data"]) == 1
+    model_id = models["data"][0]["id"]
+    assert isinstance(model_id, str) and len(model_id) > 0
+
+    st404, err404 = http_req(base, "GET", "/v1/does-not-exist")
+    assert st404 == 404 and "error" in err404, f"expected 404, got {st404} {err404}"
+
+    st400, err400 = http_req(base, "POST", "/v1/chat/completions", body="{bad json")
+    assert st400 == 400 and "error" in err400, f"expected 400 on bad json, got {st400} {err400}"
+
+    st400b, err400b = http_req(base, "POST", "/v1/chat/completions", body={"messages": []})
+    assert st400b == 400 and "error" in err400b, f"expected 400 on empty messages, got {st400b} {err400b}"
+
+    hi = [{"role": "user", "content": "hi"}]
+    st400c, err400c = http_req(base, "POST", "/v1/chat/completions", body={"messages": hi, "temperature": -1.0})
+    assert st400c == 400 and "error" in err400c, f"expected 400 on negative temp, got {st400c} {err400c}"
+
+    long_name = {"messages": hi, "max_tokens": 1, "model": "m" * 1025}
+    st400d, err400d = http_req(base, "POST", "/v1/chat/completions", body=long_name)
+    assert st400d == 400 and "error" in err400d, f"expected 400 on a long model name, got {st400d} {err400d}"
+
+    with socket.create_connection((host, port), timeout=5.0) as sock:
+        sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20000000\r\n\r\n")
+        raw413 = sock.recv(4096).decode("utf-8", errors="replace")
+    assert raw413.startswith("HTTP/1.1 413 "), f"expected 413, got {raw413!r}"
+    check_chunk_size_overflow(host, port)
+    check_web_pages(base, page)
+    return model_id
+
+
+def check_greedy_parity(host, port, base, model_id, prompt_text, max_toks_match, spec_text, spec_ids):
+    print("[4/12] Testing non-streaming T=0 exact match vs gorilla-alloy spec...", flush=True)
+    req_body = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": prompt_text}],
+        "max_tokens": max_toks_match,
+        "temperature": 0,
+    }
+    st, resp = http_req(base, "POST", "/v1/chat/completions", body=req_body)
+    assert st == 200, f"non-stream failed: {st} {resp}"
+    assert resp["object"] == "chat.completion" and resp["id"].startswith("chatcmpl-") and resp["model"] == model_id
+    assert len(resp["choices"]) == 1 and resp["choices"][0]["message"]["role"] == "assistant"
+    srv_text = resp["choices"][0]["message"]["content"]
+    assert resp["usage"]["completion_tokens"] == len(spec_ids), (
+        f"token count mismatch: server={resp['usage']['completion_tokens']} vs spec={len(spec_ids)}"
+    )
+    assert resp["usage"]["total_tokens"] == resp["usage"]["prompt_tokens"] + resp["usage"]["completion_tokens"]
+    for key in (
+        "prompt_ms",
+        "prompt_per_second",
+        "predicted_ms",
+        "predicted_per_second",
+        "ttft_ms",
+        "cycles",
+        "accepted_per_cycle",
+    ):
+        assert key in resp["timings"], f"missing timings.{key}"
+    assert srv_text == spec_text, (
+        f"T=0 text mismatch vs gorilla-alloy spec!\n--- server ({len(srv_text)}) ---\n{srv_text!r}\n"
+        f"--- spec ({len(spec_text)}) ---\n{spec_text!r}"
+    )
+    print(
+        f"      EXACT MATCH ({len(spec_ids)} tokens, decode={resp['timings']['predicted_per_second']:.1f} tok/s)",
+        flush=True,
+    )
+
+    print("[5/12] Testing streaming SSE T=0 exact match...", flush=True)
+    chunks = http_sse(host, port, "/v1/chat/completions", {**req_body, "stream": True})
+    assert len(chunks) >= 3, f"expected >=3 SSE chunks, got {len(chunks)}"
+    assert chunks[0]["object"] == "chat.completion.chunk"
+    assert chunks[0]["choices"][0]["delta"].get("role") == "assistant"
+    streamed = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+    last = chunks[-1]
+    assert last["choices"][0]["finish_reason"] in ("stop", "length")
+    assert "usage" in last and "timings" in last
+    assert streamed == spec_text, f"SSE text mismatch!\nstreamed={streamed!r}\nspec={spec_text!r}"
+    print(f"      EXACT MATCH ({len(chunks)} SSE chunks)", flush=True)
+
+
+def check_seed_determinism(base, model_id):
+    sample_prompt = "Invent three unusual names for a lighthouse on a foggy coast."
+    common = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": sample_prompt}],
+        "max_tokens": 40,
+        "temperature": 0.7,
+        "top_p": 0.95,
+    }
+    st1, r1 = http_req(base, "POST", "/v1/chat/completions", body={**common, "seed": 42})
+    st2, r2 = http_req(base, "POST", "/v1/chat/completions", body={**common, "seed": 42})
+    assert st1 == 200 and st2 == 200
+    c1, c2 = content(r1), content(r2)
+    assert c1 == c2 and len(c1) > 0, f"seed=42 not deterministic:\n{c1!r}\nvs\n{c2!r}"
+    st3, r3 = http_req(base, "POST", "/v1/chat/completions", body={**common, "seed": 99999})
+    assert st3 == 200 and content(r3) != c1, "different seeds unexpectedly produced identical output"
+
+
+def check_stop_sequences(host, port, base, model_id):
+    count_prompt = "Count from 1 to 10 separated by commas, like: 1, 2, 3, ..."
+    common = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": count_prompt}],
+        "max_tokens": 64,
+        "temperature": 0,
+    }
+    st_s, r_s = http_req(base, "POST", "/v1/chat/completions", body={**common, "stop": "5"})
+    assert st_s == 200
+    text_s = content(r_s)
+    assert r_s["choices"][0]["finish_reason"] == "stop", f"expected finish_reason=stop, got {r_s}"
+    assert "5" not in text_s, f"stop sequence '5' leaked into content: {text_s!r}"
+    assert "1" in text_s and "4" in text_s, f"expected count up to 4 before '5', got: {text_s!r}"
+
+    sse_stop_chunks = http_sse(host, port, "/v1/chat/completions", {**common, "stop": ["5", "6"], "stream": True})
+    sse_stop_text = "".join(c["choices"][0]["delta"].get("content", "") for c in sse_stop_chunks)
+    assert sse_stop_chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    assert "5" not in sse_stop_text and sse_stop_text == text_s, f"SSE stop mismatch: {sse_stop_text!r} vs {text_s!r}"
+    for reply in (r_s, sse_stop_chunks[-1]):
+        check_statistics(reply)
+    for stop in ("5", "9"):
+        check_stop_keeps_cache(base, stop)
+    return text_s
+
+
+def check_limits_and_concurrency(host, port, base, model_id):
+    st_m, r_m = http_req(
+        base,
+        "POST",
+        "/v1/chat/completions",
+        body={
+            "model": model_id,
+            "messages": [{"role": "user", "content": "Write a long essay about the ocean."}],
+            "max_tokens": 8,
+            "temperature": 0,
+        },
+    )
+    assert st_m == 200 and r_m["usage"]["completion_tokens"] == 8, f"expected 8 tokens, got {r_m['usage']}"
+    assert r_m["choices"][0]["finish_reason"] == "length", f"expected length, got {r_m['choices'][0]}"
+
+    st_mt, r_mt = http_req(
+        base,
+        "POST",
+        "/v1/chat/completions",
+        body={
+            "model": model_id,
+            "messages": [
+                {"role": "system", "content": "Reply concisely."},
+                {"role": "user", "content": "Remember the word: cobalt."},
+                {"role": "assistant", "content": "Understood."},
+                {"role": "user", "content": "What word did I ask you to remember?"},
+            ],
+            "max_tokens": 16,
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        },
+    )
+    assert st_mt == 200 and "cobalt" in content(r_mt).lower(), f"multi-turn recall failed: {r_mt}"
+
+    def short_req(n):
+        return http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={
+                "model": model_id,
+                "messages": [{"role": "user", "content": f"Say the number {n}."}],
+                "max_tokens": 8,
+                "temperature": 0,
+                "reasoning_effort": "none",
+            },
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1, f2 = pool.submit(short_req, 7), pool.submit(short_req, 9)
+        s1, c_r1 = f1.result(timeout=60.0)
+        s2, c_r2 = f2.result(timeout=60.0)
+    assert s1 == 200 and s2 == 200 and c_r1["id"] != c_r2["id"], f"concurrent requests failed: {s1}, {s2}"
+    cut = check_replies_are_utf8(host, port, base)
+    check_reasoning(host, port, base)
+    check_quoted_turn_markers(base)
+    return cut
+
+
+def check_prefix_reuse(base, model_id):
+    long_ctx = (
+        "Project Alloy tracks thermal budgets across Apple Silicon GPU cores. "
+        "Each scheduler tick measures DRAM bandwidth, shared L2 residency, and command queue latency. "
+        "Module Alpha handles KV cache paging; Module Beta handles GDN recurrent state; "
+        "Module Gamma runs speculative tree verification with DFlash2 proposals. "
+    ) * 14
+    turn1_msgs = [{"role": "user", "content": long_ctx + "\nAnswer in one word: which module handles KV cache paging?"}]
+    r_p1 = chat(base, "", model=model_id, messages=turn1_msgs, max_tokens=32)
+    assert r_p1["timings"]["cache_n"] == 0, f"expected cold turn1: {r_p1['timings']}"
+    turn2_msgs = turn1_msgs + [
+        {"role": "assistant", "content": content(r_p1)},
+        {"role": "user", "content": "And which module handles GDN recurrent state? Answer in one word."},
+    ]
+    r_p2 = chat(base, "", model=model_id, messages=turn2_msgs, max_tokens=32)
+    cache_hit = r_p2["timings"]["cache_n"]
+    assert cache_hit > 300, f"expected cache_n > 300 on multi-turn follow-up, got {cache_hit}"
+
+    turn3_msgs = turn2_msgs + [
+        {"role": "assistant", "content": content(r_p2)},
+        {"role": "user", "content": "And which module runs speculative tree verification? Answer in one word."},
+    ]
+    r_p3 = chat(base, "", model=model_id, messages=turn3_msgs, max_tokens=32)
+    assert r_p3["timings"]["cache_n"] > cache_hit, f"expected turn3 cache_n > {cache_hit}, got {r_p3['timings']}"
+    c_p2_cached, c_p3 = content(r_p2), content(r_p3)
+
+    r_ev = chat(base, "Say hi.", model=model_id, max_tokens=4)
+    assert r_ev["timings"]["cache_n"] == 0
+    r_p2c = chat(base, "", model=model_id, messages=turn2_msgs, max_tokens=32)
+    assert r_p2c["timings"]["cache_n"] == 0
+    c_p2_cold = content(r_p2c)
+    assert "beta" in c_p2_cached.lower() and "beta" in c_p2_cold.lower(), (
+        f"prefix reuse semantic mismatch!\ncached={c_p2_cached!r}\ncold={c_p2_cold!r}"
+    )
+    assert c_p2_cached.strip().rstrip(".") == c_p2_cold.strip().rstrip("."), (
+        f"prefix reuse text mismatch!\ncached={c_p2_cached!r}\ncold={c_p2_cold!r}"
+    )
+    assert "gamma" in c_p3.lower(), f"turn3 recall failed: {c_p3!r}"
+    assert r_p2["timings"]["prompt_n"] < 40, f"expected only new turn prefilled, got {r_p2['timings']}"
+
+    cut_msgs = [{"role": "user", "content": long_ctx + "\nExplain every module in detail."}]
+    r_a = chat(base, "", model=model_id, messages=cut_msgs, max_tokens=16)
+    assert r_a["choices"][0]["finish_reason"] == "length" and r_a["usage"]["completion_tokens"] == 16
+    cut_turn2_msgs = cut_msgs + [
+        {"role": "assistant", "content": content(r_a)},
+        {"role": "user", "content": "Stop explaining and just say which module handles GDN state in one word."},
+    ]
+    r_b = chat(base, "", model=model_id, messages=cut_turn2_msgs, max_tokens=16)
+    min_live_cache = r_a["usage"]["prompt_tokens"] + 15
+    assert r_b["timings"]["cache_n"] >= min_live_cache, (
+        f"expected liveValid hit (>= {min_live_cache}) after max_tokens cutoff, got {r_b['timings']}"
+    )
+    return (
+        f"      turn2 hit cache_n={cache_hit} prompt_n={r_p2['timings']['prompt_n']} "
+        f"(ttft={r_p2['timings']['ttft_ms']:.1f}ms vs cold {r_p2c['timings']['ttft_ms']:.1f}ms), "
+        f"turn3 hit cache_n={r_p3['timings']['cache_n']}, "
+        f"max_tokens cut hit cache_n={r_b['timings']['cache_n']} (prompt={r_a['usage']['prompt_tokens']}+16), "
+        f"answers {c_p2_cached!r}/{c_p3!r}/{content(r_b)!r}"
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description="Test gorilla-alloy serve HTTP/1.1 OpenAI server")
     ap.add_argument("--bin", default="build/gorilla-alloy", help="path to gorilla-alloy binary")
@@ -518,406 +764,83 @@ def main():
             flush=True,
         )
 
-        # 3. /v1/models and HTTP errors
         print("[3/12] Testing /v1/models and HTTP error responses...", flush=True)
-        st, models = http_req(base, "GET", "/v1/models")
-        assert st == 200, f"/v1/models failed: {st} {models}"
-        assert models["object"] == "list" and len(models["data"]) == 1
-        model_id = models["data"][0]["id"]
-        assert isinstance(model_id, str) and len(model_id) > 0
-
-        st404, err404 = http_req(base, "GET", "/v1/does-not-exist")
-        assert st404 == 404 and "error" in err404, f"expected 404, got {st404} {err404}"
-
-        st400, err400 = http_req(base, "POST", "/v1/chat/completions", body="{bad json")
-        assert st400 == 400 and "error" in err400, f"expected 400 on bad json, got {st400} {err400}"
-
-        st400b, err400b = http_req(base, "POST", "/v1/chat/completions", body={"messages": []})
-        assert st400b == 400 and "error" in err400b, f"expected 400 on empty messages, got {st400b} {err400b}"
-
-        st400c, err400c = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={"messages": [{"role": "user", "content": "hi"}], "temperature": -1.0},
-        )
-        assert st400c == 400 and "error" in err400c, f"expected 400 on negative temp, got {st400c} {err400c}"
-
-        hi = [{"role": "user", "content": "hi"}]
-        long_name = {"messages": hi, "max_tokens": 1, "model": "m" * 1025}
-        st400d, err400d = http_req(base, "POST", "/v1/chat/completions", body=long_name)
-        assert st400d == 400 and "error" in err400d, f"expected 400 on a long model name, got {st400d} {err400d}"
-
-        # 413 Payload Too Large (header check, no need to transmit 20 MB)
+        model_id = check_models_and_errors(args.host, port, base, page)
+        # Security regressions: CORS preflight headers, Host DNS rebinding, TE+CL smuggling, duplicate TE, JSON bomb, oversized stop.
         with socket.create_connection((args.host, port), timeout=5.0) as sock:
-            sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20000000\r\n\r\n")
-            raw413 = sock.recv(4096).decode("utf-8", errors="replace")
-        assert raw413.startswith("HTTP/1.1 413 "), f"expected 413, got {raw413!r}"
-        check_chunk_size_overflow(args.host, port)
-        check_web_pages(base, page)
-        print(f"      model_id={model_id!r}, 404/400/413 and web page checks passed", flush=True)
-
-        # 4. Non-streaming T=0 exact match vs gorilla-alloy spec
-        print("[4/12] Testing non-streaming T=0 exact match vs gorilla-alloy spec...", flush=True)
-        st, resp = http_req(
+            sock.sendall(
+                b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Origin: " + page.encode("utf-8") + b"\r\nConnection: close\r\n\r\n"
+            )
+            opt_resp = sock.recv(4096).decode("utf-8", errors="replace")
+        assert "Access-Control-Allow-Headers: *, Authorization\r\n" in opt_resp, f"bad CORS preflight: {opt_resp!r}"
+        raw_checks = [
+            (b"GET /health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n", b"403 "),
+            (
+                (
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Transfer-Encoding: chunked\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                ),
+                b"400 ",
+            ),
+            (
+                (
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\nConnection: close\r\n\r\n0\r\n\r\n"
+                ),
+                b"400 ",
+            ),
+        ]
+        for payload, want in raw_checks:
+            with socket.create_connection((args.host, port), timeout=5.0) as sock:
+                sock.sendall(payload)
+                resp = sock.recv(512)
+            assert want in resp.split(b"\r\n", 1)[0], f"expected {want!r} for {payload!r}, got {resp[:80]!r}"
+        bomb = b"[" + b"0," * 100001 + b"0]"
+        st_b, _ = http_req(base, "POST", "/v1/chat/completions", body=bomb)
+        assert st_b == 400, f"expected 400 for JSON node bomb, got {st_b}"
+        st_s, _ = http_req(
             base,
             "POST",
             "/v1/chat/completions",
-            body={
-                "model": model_id,
-                "messages": [{"role": "user", "content": prompt_text}],
-                "max_tokens": max_toks_match,
-                "temperature": 0,
-            },
+            body={"messages": [{"role": "user", "content": "hi"}], "stop": [str(i) for i in range(9)]},
         )
-        assert st == 200, f"non-stream failed: {st} {resp}"
-        assert resp["object"] == "chat.completion"
-        assert resp["id"].startswith("chatcmpl-")
-        assert resp["model"] == model_id
-        assert len(resp["choices"]) == 1
-        srv_text = resp["choices"][0]["message"]["content"]
-        assert resp["choices"][0]["message"]["role"] == "assistant"
-        assert resp["usage"]["completion_tokens"] == len(spec_ids), (
-            f"token count mismatch: server={resp['usage']['completion_tokens']} vs spec={len(spec_ids)}"
-        )
-        assert resp["usage"]["total_tokens"] == resp["usage"]["prompt_tokens"] + resp["usage"]["completion_tokens"]
-        for key in (
-            "prompt_ms",
-            "prompt_per_second",
-            "predicted_ms",
-            "predicted_per_second",
-            "ttft_ms",
-            "cycles",
-            "accepted_per_cycle",
-        ):
-            assert key in resp["timings"], f"missing timings.{key}"
-        assert srv_text == spec_text, (
-            f"T=0 text mismatch vs gorilla-alloy spec!\n--- server ({len(srv_text)}) ---\n{srv_text!r}\n"
-            f"--- spec ({len(spec_text)}) ---\n{spec_text!r}"
-        )
-        print(
-            f"      EXACT MATCH ({len(spec_ids)} tokens, decode={resp['timings']['predicted_per_second']:.1f} tok/s)",
-            flush=True,
-        )
+        assert st_s == 400, f"expected 400 for >8 stop strings, got {st_s}"
+        print(f"      model_id={model_id!r}, 404/400/413, security and web page checks passed", flush=True)
 
-        # 5. Streaming SSE T=0 exact match
-        print("[5/12] Testing streaming SSE T=0 exact match...", flush=True)
-        chunks = http_sse(
-            args.host,
-            port,
-            "/v1/chat/completions",
-            {
-                "model": model_id,
-                "messages": [{"role": "user", "content": prompt_text}],
-                "max_tokens": max_toks_match,
-                "temperature": 0,
-                "stream": True,
-            },
-        )
-        assert len(chunks) >= 3, f"expected >=3 SSE chunks, got {len(chunks)}"
-        assert chunks[0]["object"] == "chat.completion.chunk"
-        assert chunks[0]["choices"][0]["delta"].get("role") == "assistant"
-        streamed = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
-        last = chunks[-1]
-        assert last["choices"][0]["finish_reason"] in ("stop", "length")
-        assert "usage" in last and "timings" in last
-        assert streamed == spec_text, f"SSE text mismatch!\nstreamed={streamed!r}\nspec={spec_text!r}"
-        print(f"      EXACT MATCH ({len(chunks)} SSE chunks)", flush=True)
+        check_greedy_parity(args.host, port, base, model_id, prompt_text, max_toks_match, spec_text, spec_ids)
 
-        # 6. temperature=0.7 + seed determinism
         print("[6/12] Testing temperature=0.7 + seed determinism...", flush=True)
-        sample_prompt = "Invent three unusual names for a lighthouse on a foggy coast."
-        st1, r1 = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={
-                "model": model_id,
-                "messages": [{"role": "user", "content": sample_prompt}],
-                "max_tokens": 40,
-                "temperature": 0.7,
-                "top_p": 0.95,
-                "seed": 42,
-            },
-        )
-        st2, r2 = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={
-                "model": model_id,
-                "messages": [{"role": "user", "content": sample_prompt}],
-                "max_tokens": 40,
-                "temperature": 0.7,
-                "top_p": 0.95,
-                "seed": 42,
-            },
-        )
-        assert st1 == 200 and st2 == 200
-        c1 = r1["choices"][0]["message"]["content"]
-        c2 = r2["choices"][0]["message"]["content"]
-        assert c1 == c2 and len(c1) > 0, f"seed=42 not deterministic:\n{c1!r}\nvs\n{c2!r}"
-        st3, r3 = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={
-                "model": model_id,
-                "messages": [{"role": "user", "content": sample_prompt}],
-                "max_tokens": 40,
-                "temperature": 0.7,
-                "top_p": 0.95,
-                "seed": 99999,
-            },
-        )
-        assert st3 == 200
-        c3 = r3["choices"][0]["message"]["content"]
-        assert c3 != c1, "different seeds unexpectedly produced identical output"
+        check_seed_determinism(base, model_id)
         print("      seed=42 identical across 2 runs, seed=99999 differs", flush=True)
 
-        # 7. Stop sequences (non-streaming string + streaming array)
         print("[7/12] Testing stop sequences (non-streaming and streaming)...", flush=True)
-        count_prompt = "Count from 1 to 10 separated by commas, like: 1, 2, 3, ..."
-        st_s, r_s = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={
-                "model": model_id,
-                "messages": [{"role": "user", "content": count_prompt}],
-                "max_tokens": 64,
-                "temperature": 0,
-                "stop": "5",
-            },
-        )
-        assert st_s == 200
-        text_s = r_s["choices"][0]["message"]["content"]
-        assert r_s["choices"][0]["finish_reason"] == "stop", f"expected finish_reason=stop, got {r_s}"
-        assert "5" not in text_s, f"stop sequence '5' leaked into content: {text_s!r}"
-        assert "1" in text_s and "4" in text_s, f"expected count up to 4 before '5', got: {text_s!r}"
-
-        sse_stop_chunks = http_sse(
-            args.host,
-            port,
-            "/v1/chat/completions",
-            {
-                "model": model_id,
-                "messages": [{"role": "user", "content": count_prompt}],
-                "max_tokens": 64,
-                "temperature": 0,
-                "stop": ["5", "6"],
-                "stream": True,
-            },
-        )
-        sse_stop_text = "".join(c["choices"][0]["delta"].get("content", "") for c in sse_stop_chunks)
-        assert sse_stop_chunks[-1]["choices"][0]["finish_reason"] == "stop"
-        assert "5" not in sse_stop_text and sse_stop_text == text_s, (
-            f"SSE stop mismatch: {sse_stop_text!r} vs {text_s!r}"
-        )
-        for reply in (r_s, sse_stop_chunks[-1]):
-            check_statistics(reply)
-        for stop in ("5", "9"):  # in the middle of a verify step, and at the end of one
-            check_stop_keeps_cache(base, stop)
+        text_s = check_stop_sequences(args.host, port, base, model_id)
         print(f"      stop='5' truncated cleanly to {text_s!r}, and the next turn reused the cache", flush=True)
 
-        # 8. max_tokens limit, multi-turn + chat_template_kwargs, and serialized concurrency
         print("[8/12] Testing max_tokens, multi-turn, and concurrent request serialization...", flush=True)
-        st_m, r_m = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={
-                "model": model_id,
-                "messages": [{"role": "user", "content": "Write a long essay about the ocean."}],
-                "max_tokens": 8,
-                "temperature": 0,
-            },
-        )
-        assert st_m == 200
-        assert r_m["usage"]["completion_tokens"] == 8, f"expected 8 tokens, got {r_m['usage']}"
-        assert r_m["choices"][0]["finish_reason"] == "length", f"expected length, got {r_m['choices'][0]}"
-
-        st_mt, r_mt = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={
-                "model": model_id,
-                "messages": [
-                    {"role": "system", "content": "Reply concisely."},
-                    {"role": "user", "content": "Remember the word: cobalt."},
-                    {"role": "assistant", "content": "Understood."},
-                    {"role": "user", "content": "What word did I ask you to remember?"},
-                ],
-                "max_tokens": 16,
-                "temperature": 0,
-                "chat_template_kwargs": {"enable_thinking": False},
-            },
-        )
-        assert st_mt == 200 and "cobalt" in r_mt["choices"][0]["message"]["content"].lower(), (
-            f"multi-turn recall failed: {r_mt}"
-        )
-
-        def short_req(n):
-            return http_req(
-                base,
-                "POST",
-                "/v1/chat/completions",
-                body={
-                    "model": model_id,
-                    "messages": [{"role": "user", "content": f"Say the number {n}."}],
-                    "max_tokens": 8,
-                    "temperature": 0,
-                    "reasoning_effort": "none",
-                },
-            )
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(short_req, 7)
-            f2 = pool.submit(short_req, 9)
-            s1, c_r1 = f1.result(timeout=60.0)
-            s2, c_r2 = f2.result(timeout=60.0)
-        assert s1 == 200 and s2 == 200, f"concurrent requests failed: {s1}, {s2}"
-        assert c_r1["id"] != c_r2["id"]
-        cut = check_replies_are_utf8(args.host, port, base)
-        check_reasoning(args.host, port, base)
-        check_quoted_turn_markers(base)
+        cut = check_limits_and_concurrency(args.host, port, base, model_id)
         print(
             f"      max_tokens=8, multi-turn recall, concurrent serialization, UTF-8 at {cut} cut characters,"
             " reasoning_content and quoted turn markers passed",
             flush=True,
         )
 
-        # 9. Multi-turn prefix reuse (cache_n > 0 and exact match vs cold)
         print("[9/12] Testing multi-turn prefix reuse (live + prompt snapshot)...", flush=True)
-        long_ctx = (
-            "Project Alloy tracks thermal budgets across Apple Silicon GPU cores. "
-            "Each scheduler tick measures DRAM bandwidth, shared L2 residency, and command queue latency. "
-            "Module Alpha handles KV cache paging; Module Beta handles GDN recurrent state; "
-            "Module Gamma runs speculative tree verification with DFlash2 proposals. "
-        ) * 14
-        turn1_msgs = [
-            {"role": "user", "content": long_ctx + "\nAnswer in one word: which module handles KV cache paging?"}
-        ]
-        st_p1, r_p1 = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={"model": model_id, "messages": turn1_msgs, "max_tokens": 32, "temperature": 0},
-        )
-        assert st_p1 == 200 and r_p1["timings"]["cache_n"] == 0, f"expected cold turn1: {r_p1['timings']}"
-        a1 = r_p1["choices"][0]["message"]["content"]
-        turn2_msgs = turn1_msgs + [
-            {"role": "assistant", "content": a1},
-            {"role": "user", "content": "And which module handles GDN recurrent state? Answer in one word."},
-        ]
-        st_p2, r_p2 = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={"model": model_id, "messages": turn2_msgs, "max_tokens": 32, "temperature": 0},
-        )
-        assert st_p2 == 200, f"turn2 cached failed: {st_p2} {r_p2}"
-        cache_hit = r_p2["timings"]["cache_n"]
-        assert cache_hit > 300, f"expected cache_n > 300 on multi-turn follow-up, got {cache_hit}"
-        # Test a second consecutive live turn (Turn 3) extending Turn 2.
-        a2 = r_p2["choices"][0]["message"]["content"]
-        turn3_msgs = turn2_msgs + [
-            {"role": "assistant", "content": a2},
-            {"role": "user", "content": "And which module runs speculative tree verification? Answer in one word."},
-        ]
-        st_p3, r_p3 = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={"model": model_id, "messages": turn3_msgs, "max_tokens": 32, "temperature": 0},
-        )
-        assert st_p3 == 200 and r_p3["timings"]["cache_n"] > cache_hit, (
-            f"expected turn3 cache_n > {cache_hit}, got {r_p3['timings']}"
-        )
-        c_p2_cached = r_p2["choices"][0]["message"]["content"]
-        # Evict prefix cache with unrelated prompt, then run exact same turn2 cold.
-        st_ev, r_ev = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={
-                "model": model_id,
-                "messages": [{"role": "user", "content": "Say hi."}],
-                "max_tokens": 4,
-                "temperature": 0,
-            },
-        )
-        assert st_ev == 200 and r_ev["timings"]["cache_n"] == 0
-        st_p2c, r_p2c = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={"model": model_id, "messages": turn2_msgs, "max_tokens": 32, "temperature": 0},
-        )
-        assert st_p2c == 200 and r_p2c["timings"]["cache_n"] == 0
-        c_p2_cold = r_p2c["choices"][0]["message"]["content"]
-        c_p3 = r_p3["choices"][0]["message"]["content"]
-        assert "beta" in c_p2_cached.lower() and "beta" in c_p2_cold.lower(), (
-            f"prefix reuse semantic mismatch!\ncached={c_p2_cached!r}\ncold={c_p2_cold!r}"
-        )
-        assert c_p2_cached.strip().rstrip(".") == c_p2_cold.strip().rstrip("."), (
-            f"prefix reuse text mismatch!\ncached={c_p2_cached!r}\ncold={c_p2_cold!r}"
-        )
-        assert "gamma" in c_p3.lower(), f"turn3 recall failed: {c_p3!r}"
-        assert r_p2["timings"]["prompt_n"] < 40, f"expected only new turn prefilled, got {r_p2['timings']}"
-        # Also verify liveValid hits when Turn A stops on max_tokens (finish_reason == "length").
-        cut_msgs = [{"role": "user", "content": long_ctx + "\nExplain every module in detail."}]
-        st_a, r_a = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={"model": model_id, "messages": cut_msgs, "max_tokens": 16, "temperature": 0},
-        )
-        assert st_a == 200 and r_a["choices"][0]["finish_reason"] == "length", f"expected length cutoff: {r_a}"
-        assert r_a["usage"]["completion_tokens"] == 16, f"expected 16 tokens, got {r_a['usage']}"
-        a_cut = r_a["choices"][0]["message"]["content"]
-        cut_turn2_msgs = cut_msgs + [
-            {"role": "assistant", "content": a_cut},
-            {"role": "user", "content": "Stop explaining and just say which module handles GDN state in one word."},
-        ]
-        st_b, r_b = http_req(
-            base,
-            "POST",
-            "/v1/chat/completions",
-            body={"model": model_id, "messages": cut_turn2_msgs, "max_tokens": 16, "temperature": 0},
-        )
-        assert st_b == 200, f"max_tokens turn2 failed: {st_b} {r_b}"
-        min_live_cache = r_a["usage"]["prompt_tokens"] + 15
-        assert r_b["timings"]["cache_n"] >= min_live_cache, (
-            f"expected liveValid hit (>= {min_live_cache}) after max_tokens cutoff, got {r_b['timings']} "
-            f"(turnA prompt={r_a['usage']['prompt_tokens']} comp={r_a['usage']['completion_tokens']})"
-        )
-        b_ans = r_b["choices"][0]["message"]["content"]
-        print(
-            f"      turn2 hit cache_n={cache_hit} prompt_n={r_p2['timings']['prompt_n']} "
-            f"(ttft={r_p2['timings']['ttft_ms']:.1f}ms vs cold {r_p2c['timings']['ttft_ms']:.1f}ms), "
-            f"turn3 hit cache_n={r_p3['timings']['cache_n']}, "
-            f"max_tokens cut hit cache_n={r_b['timings']['cache_n']} (prompt={r_a['usage']['prompt_tokens']}+16), "
-            f"answers {c_p2_cached!r}/{c_p3!r}/{b_ans!r}",
-            flush=True,
-        )
+        print(check_prefix_reuse(base, model_id), flush=True)
 
-        # 10. One client cannot hold up the others
         print("[10/12] Testing clients that stop reading or leave...", flush=True)
         waited = check_stalled_reader(args.host, port, base)
         print(f"      stalled stream: next client answered in {waited:.2f}s, stream complete afterwards", flush=True)
         waits = check_abandoned_requests(args.host, port, base)
         print(f"      abandoned prompt: next client answered in {waits['prompt']}; reply: {waits['reply']}", flush=True)
 
-        # 11. Clean SIGTERM shutdown
         print("[11/12] Testing clean SIGTERM shutdown...", flush=True)
         proc.send_signal(signal.SIGTERM)
         rc = proc.wait(timeout=15.0)
         assert rc == 0, f"expected clean exit 0 on SIGTERM, got {rc}\nstderr:\n{proc.stderr.read()}"
         print("      Clean exit 0 on SIGTERM", flush=True)
 
-        # 12. Failures inside a request
         print("[12/12] Testing GPU errors, a lack of threads and a second SIGTERM...", flush=True)
         commands = check_failures(cmd, args.host, port, base, args.ready_timeout)
         print(f"      two turns gave an error or the right text without each of {commands} GPU commands", flush=True)

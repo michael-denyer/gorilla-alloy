@@ -17,25 +17,11 @@
 
 #include "dense_m2d_pack.hpp"
 #include "gguf.hpp"
-#ifdef __OBJC__
-#include "gpu.hpp"
-#endif
 
 #include <cstdint>
 #include <cstring>
 
 namespace q4e {
-
-#ifdef __OBJC__
-struct MoeNativePlanes {
-  BufView p0;
-  BufView p1;
-  BufView meta;
-  uint32_t type = 0; // 17,18,21,22 (routed) or 13,14,23 (shared)
-  uint32_t K = 0, N = 0;
-  explicit operator bool() const { return p0.buffer != nil; }
-};
-#endif
 
 using MoePlaneSpec = DenseM2dLayout;
 

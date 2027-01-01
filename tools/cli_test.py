@@ -8,7 +8,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 
 PROGRAM = sys.argv[1] if len(sys.argv) > 1 else "build/gorilla-alloy"
 HOME = {"HOME": "/nowhere"}
@@ -75,32 +74,16 @@ def unlisted() -> list[str]:
     return [name for kind, name in taken if (f"gorilla-alloy {name} " if kind == "cmd" else f"{name} ") not in shown]
 
 
-def preflight() -> str:
-    """What serve answers when a browser asks whether a page of an allowed origin may send a request.
-
-    The model is a pipe that nobody writes to, so the server stays at loading it.
-    """
+def fifo_refused() -> tuple[bool, str]:
+    """A FIFO passed as --model/--draft must be rejected immediately, never blocking or hanging serve."""
     with tempfile.TemporaryDirectory() as folder, socket.create_server(("127.0.0.1", 0)) as free:
-        model, port = os.path.join(folder, "model.gguf"), free.getsockname()[1]
-        os.mkfifo(model)
+        pipe, port = os.path.join(folder, "model.gguf"), free.getsockname()[1]
+        os.mkfifo(pipe)
         free.close()
-        command = [os.path.abspath(PROGRAM), "--model", model, "--draft", model]
-        command += ["serve", "--port", str(port), "--cors-origin", "http://localhost:3000"]
-        server = subprocess.Popen(command, stderr=subprocess.DEVNULL)
-        try:
-            for _ in range(50):
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
-                        client.sendall(
-                            b"OPTIONS /v1/chat/completions HTTP/1.1\r\nOrigin: http://localhost:3000\r\n\r\n"
-                        )
-                        return client.recv(4096).decode()
-                except ConnectionRefusedError:
-                    time.sleep(0.1)
-            return "no server"
-        finally:
-            server.kill()
-            server.wait()
+        command = [os.path.abspath(PROGRAM), "--model", pipe, "--draft", pipe, "serve", "--port", str(port)]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
+        ok = result.returncode == 1 and "not a non-empty regular file" in result.stderr
+        return ok, f"exit {result.returncode}: {result.stderr.strip()}"
 
 
 def main() -> int:
@@ -117,11 +100,9 @@ def main() -> int:
             outcome, ok = "still running after 5 s", False
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'} {' '.join(f'{k}={v}' for k, v in env.items())} {arguments}: {outcome}")
-    # Pages that use OpenAI's library send headers of its own. * lets them in, but does not cover Authorization.
-    headers = re.findall(r"Access-Control-Allow-Headers: (.*)\r", preflight())
-    ok = headers == ["*, Authorization"]
+    ok, detail = fifo_refused()
     failed += not ok
-    print(f"{'PASS' if ok else 'FAIL'} headers a web page may send: {headers}")
+    print(f"{'PASS' if ok else 'FAIL'} FIFO refused cleanly: {detail}")
     missing = unlisted()
     print(f"{'FAIL' if missing else 'PASS'} --help leaves out: {', '.join(missing) or 'nothing'}")
     return 1 if failed or missing else 0

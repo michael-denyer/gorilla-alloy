@@ -1,10 +1,12 @@
 #pragma once
 
+#include "draft_config.hpp"
 #include "encoder.hpp"
 #include "engine.hpp"
 #include "safetensors.hpp"
 #include "verify_tree.hpp"
 
+#include <array>
 #include <vector>
 
 namespace q4e {
@@ -35,6 +37,8 @@ public:
 
   // The positions that the context covers.
   uint32_t contextLength() const { return length_; }
+  const DraftConfig &config() const { return cfg_; }
+  const std::array<uint32_t, 5> &captureLayers() const { return cfg_.captureLayers; }
   // Empties the context, and drops the outcome of work that is still running.
   void reset();
   struct Snapshot {
@@ -61,7 +65,6 @@ public:
 
 private:
   static constexpr uint32_t kRows = 8, kLayers = 5, kWindow = 2048, kMaxContextRows = 16;
-  static constexpr uint64_t kRingBytes = uint64_t(kLayers) * kWindow * 256 * 2;
   // Splash's narrow draft vocabulary: tokens below kNarrowLow and from kNarrowHigh.
   static constexpr uint32_t kNarrowLow = 95744, kNarrowHigh = 248000, kNarrow = 96064;
 
@@ -85,7 +88,9 @@ private:
 
   Gpu &gpu_;
   const Safetensors &weights_;
-  BufView file_, embedding_;
+  DraftConfig cfg_;
+  uint32_t qDim_ = 2048, kvDim_ = 256, qkvDim_ = 2560;
+  BufView embedding_;
   std::vector<Layer> layers_;
   Af4Mat af4Fc_, af4Sel_, af4CtxKvAll_; // af4CtxKvAll_: every layer's K and V projection, stacked
   BufView headM2d_;                     // AF4G32 super-tile: [kNarrow/32][H/32][640 bytes]

@@ -63,8 +63,9 @@ size_t findStopMatch(const std::string &buf, const std::vector<std::string> &sto
 
 } // namespace
 
-ChatReply::ChatReply(const ChatRequest &request, const std::string &id, int64_t created)
-    : stream_(request.stream), stop_(request.stop), thinking_(request.reasoningEffort != "off") {
+ChatReply::ChatReply(const ChatRequest &request, const std::string &id, int64_t created, std::string extraHeaders)
+    : stream_(request.stream), stop_(request.stop), extraHeaders_(std::move(extraHeaders)),
+      thinking_(request.reasoningEffort != "off") {
   for (const std::string &s : stop_) held_ = std::max(held_, s.size() - 1);
   head_ = "{\"id\":" + jsonEscape(id) +
           ",\"object\":" + (stream_ ? "\"chat.completion.chunk\"" : "\"chat.completion\"") +
@@ -82,7 +83,7 @@ std::string ChatReply::start() const {
   return "HTTP/1.1 200 OK\r\n"
          "Content-Type: text/event-stream\r\n"
          "Cache-Control: no-cache\r\n" +
-         gCorsHeader + "Connection: close\r\n\r\n" + chunk("\"role\":\"assistant\",\"content\":\"\"");
+         extraHeaders_ + "Connection: close\r\n\r\n" + chunk("\"role\":\"assistant\",\"content\":\"\"");
 }
 
 // Moves the first n pending bytes into the reply, and returns what a stream sends for them.
@@ -119,13 +120,15 @@ std::string ChatReply::finish(const GenerationStats &stats) {
   if (stream_) return last + "data: " + head_ + "\"delta\":{}," + rest + "\n\ndata: [DONE]\n\n";
 
   const std::string reasoning = reasoning_.empty() ? "" : ",\"reasoning_content\":" + jsonEscape(reasoning_);
-  return jsonResponse(200, head_ + "\"message\":{\"role\":\"assistant\",\"content\":" + jsonEscape(content_) + reasoning +
-                               "}," + rest);
+  return jsonResponse(200,
+                      head_ + "\"message\":{\"role\":\"assistant\",\"content\":" + jsonEscape(content_) + reasoning +
+                          "}," + rest,
+                      extraHeaders_);
 }
 
 std::string ChatReply::fail(const std::string &message) const {
   const std::string body = errorBody("internal_error", message);
-  return stream_ ? "data: " + body + "\n\n" : jsonResponse(500, body);
+  return stream_ ? "data: " + body + "\n\n" : jsonResponse(500, body, extraHeaders_);
 }
 
 } // namespace q4e

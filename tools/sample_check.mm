@@ -286,8 +286,8 @@ int main(int argc, char **argv) {
   sp.validate();
 
   try {
-    Engine engine(argv[1], argv[2]);
     Safetensors weights(argv[3]);
+    Engine engine(argv[1], argv[2]);
     DraftModel draft(engine.gpu(), weights, engine.model(), engine.embedding);
     Tokenizer tok(engine.model());
 

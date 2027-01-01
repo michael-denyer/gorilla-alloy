@@ -135,17 +135,15 @@ void Engine::flushPending() {
         enc.dispatchThreads("attn_commit", {st.kCodes, st.kScales, st.vCodes, st.vScales}, size(512), size(256), &t,
                             sizeof t);
       if (maxContext_ > kQsaThreshold) {
-        const BufView qsaPendIn{st.qsaPending.buffer, st.qsaPending.offset + uint64_t(parity_ ^ 1) * kQsaPendHalfBytes,
-                                nullptr};
-        const BufView qsaPendOut{st.qsaPending.buffer, st.qsaPending.offset + uint64_t(parity_) * kQsaPendHalfBytes,
-                                 nullptr};
+        const BufView qsaPendIn = st.qsaPending.slice(uint64_t(parity_ ^ 1) * kQsaPendHalfBytes, kQsaPendHalfBytes);
+        const BufView qsaPendOut = st.qsaPending.slice(uint64_t(parity_) * kQsaPendHalfBytes, kQsaPendHalfBytes);
         enc.dispatch("qsa_commit_dense",
                      {qsaPendIn, qsaPendOut, st.qsaKeyTape[parity_ ^ 1], st.qsaIndex, w.qsaKNorm, invFreq}, size(1),
                      size(kQsaDim), &t, sizeof t);
       }
     } else {
-      const BufView convIn{st.conv.buffer, st.conv.offset + uint64_t(parity_ ^ 1) * kConvHalfBytes, nullptr};
-      const BufView convOut{st.conv.buffer, st.conv.offset + uint64_t(parity_) * kConvHalfBytes, nullptr};
+      const BufView convIn = st.conv.slice(uint64_t(parity_ ^ 1) * kConvHalfBytes, kConvHalfBytes);
+      const BufView convOut = st.conv.slice(uint64_t(parity_) * kConvHalfBytes, kConvHalfBytes);
       enc.dispatch(t.fold > 8 ? "gdn_fused_r16" : "gdn_fused_r8",
                    {st.S, convIn, convOut, st.tape[parity_ ^ 1], st.tape[parity_], s.P, s.BA, w.ssmConv, w.ssmA,
                     w.ssmDtBias, w.ssmNorm, s.hOutBf16},
@@ -255,10 +253,9 @@ void Engine::blocks(Encoder &enc, uint32_t L, uint32_t rows, bool fusePrevMoe, b
   const LayerWeights &w = layers[L];
   // Mixer mix: combines the previous FFN's branch (layer 0's was combined on its own).
   mix(enc, w.mixerHyper, rows, L >= 2, s.w1, s.w0, fusePrevMoe);
-  if (L >= 20 && L <= 36 && L % 4 == 0) {
-    const uint32_t slot = (L - 20) / 4;
-    enc.dispatchThreads("capture_rows", {s.xBf16, s.captures}, size(2048, rows), size(256), &slot, sizeof slot);
-  }
+  for (uint32_t slot = 0; slot < 5; ++slot)
+    if (captureLayers_[slot] == L)
+      enc.dispatchThreads("capture_rows", {s.xBf16, s.captures}, size(2048, rows), size(256), &slot, sizeof slot);
   if (w.attention)
     attention(enc, L, rows);
   else
@@ -314,16 +311,15 @@ void Engine::gdn(Encoder &enc, uint32_t L, uint32_t rows) {
   const LayerWeights &w = layers[L];
   const LayerState &st = state[L];
   const BufView tape = st.tape[parity_], prev = st.tape[parity_ ^ 1];
-  if (w.betaAlpha.t->type == GgmlType::Q8_0 &&
-      (w.qkvGate.t->type == GgmlType::Q5_K || w.qkvGate.t->type == GgmlType::IQ4_XS)) {
+  if (hasDensePairKernel(uint32_t(w.qkvGate.t->type), uint32_t(w.betaAlpha.t->type))) {
     denseM2dMulti(enc, {{w.qkvGate, s.P}, {w.betaAlpha, s.BA}}, s.xBf16, rows);
   } else {
     denseMatmul(*this, enc, w.qkvGate, s.xBf16, XType::BF16, s.P, rows, 2048, 12288, true);
     denseMatmul(*this, enc, w.betaAlpha, s.xBf16, XType::BF16, s.BA, rows, 2048, 64, true);
   }
   constexpr uint64_t kConvHalfBytes = 3ull * 8192 * 2;
-  const BufView convIn{st.conv.buffer, st.conv.offset + uint64_t(parity_ ^ 1) * kConvHalfBytes, nullptr};
-  const BufView convOut{st.conv.buffer, st.conv.offset + uint64_t(parity_) * kConvHalfBytes, nullptr};
+  const BufView convIn = st.conv.slice(uint64_t(parity_ ^ 1) * kConvHalfBytes, kConvHalfBytes);
+  const BufView convOut = st.conv.slice(uint64_t(parity_) * kConvHalfBytes, kConvHalfBytes);
   const bool wide = rows > 8 || step_.fold > 8;
   enc.dispatch(wide ? "gdn_fused_r16" : "gdn_fused_r8",
                {st.S, convIn, convOut, prev, tape, s.P, s.BA, w.ssmConv, w.ssmA, w.ssmDtBias, w.ssmNorm, s.hOutBf16},
@@ -337,13 +333,7 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
   if (movesRows(step_))
     enc.dispatchThreads("attn_commit", {st.kCodes, st.kScales, st.vCodes, st.vScales}, size(512), size(256), &step_,
                         sizeof step_);
-  const GgmlType qt = w.q.t->type, kt = w.k.t->type, vt = w.v.t->type;
-  const bool qkvCombo =
-      (qt == GgmlType::Q5_K && kt == GgmlType::Q6_K && vt == GgmlType::Q8_0) ||
-      (qt == GgmlType::IQ4_XS && kt == GgmlType::Q6_K && vt == GgmlType::Q8_0) ||
-      (qt == GgmlType::IQ4_XS && kt == GgmlType::Q5_K && vt == GgmlType::Q6_K) ||
-      (qt == GgmlType::IQ4_XS && kt == GgmlType::Q6_K && vt == GgmlType::Q6_K);
-  if (qkvCombo) {
+  if (hasDenseTripleKernel(uint32_t(w.q.t->type), uint32_t(w.k.t->type), uint32_t(w.v.t->type))) {
     denseM2dMulti(enc, {{w.q, s.Q}, {w.k, s.K}, {w.v, s.V}}, s.xBf16, rows);
   } else {
     denseMatmul(*this, enc, w.q, s.xBf16, XType::BF16, s.Q, rows, 2048, 8192, true);
@@ -360,10 +350,8 @@ void Engine::attention(Encoder &enc, uint32_t L, uint32_t rows) {
   const bool sparse = (step_.position + maxDepth) >= kQsaThreshold;
   const bool needQsa = maxContext_ > kQsaThreshold;
   constexpr uint64_t kQsaPendHalfBytes = uint64_t(kQsaPending) * kQsaDim * 2;
-  const BufView qsaPendIn{st.qsaPending.buffer, st.qsaPending.offset + uint64_t(parity_ ^ 1) * kQsaPendHalfBytes,
-                          nullptr};
-  const BufView qsaPendOut{st.qsaPending.buffer, st.qsaPending.offset + uint64_t(parity_) * kQsaPendHalfBytes,
-                           nullptr};
+  const BufView qsaPendIn = st.qsaPending.slice(uint64_t(parity_ ^ 1) * kQsaPendHalfBytes, kQsaPendHalfBytes);
+  const BufView qsaPendOut = st.qsaPending.slice(uint64_t(parity_) * kQsaPendHalfBytes, kQsaPendHalfBytes);
   const BufView qsaPrevTape = st.qsaKeyTape[parity_ ^ 1];
   const BufView qsaCurTape = st.qsaKeyTape[parity_];
 
@@ -427,7 +415,7 @@ void Engine::moe(Encoder &enc, uint32_t L, uint32_t rows, bool skipCombine) {
   enc.dispatch(rows <= 8 ? "moe_router_route_group_m2d_r8" : "moe_router_route_group_m2d_r16",
                {w.routerBf16, w.sharedGate, routerLogits, ids, s.routeWeights, s.xBf16, s.groups, s.routeDone},
                size(32), size(256), &rows, sizeof rows);
-  enc.moeM2dChained(w.gateM2d, w.upM2d, w.downM2d, w.gateSharedM2d, w.upSharedM2d, w.downSharedM2d,
+  enc.moeM2dChained(w.gateExps, w.upExps, w.downExps, w.gateShared, w.upShared, w.downShared,
                     s.xBf16, s.expActBf16, s.expOutBf16, s.groups);
   if (!skipCombine)
     enc.dispatchThreads("moe_combine_bf16", {s.expOutBf16, s.routeWeights, s.branch}, size(512, rows), size(256));
@@ -497,7 +485,7 @@ void Engine::score(Encoder &enc, uint32_t rows, Logits logits) {
                       size(256), &a, sizeof a);
   enc.dispatchIndirect("head_rescore" + r, {output.m2d.buf, s.xBf16, tiles, scores}, s.headGroups, 0, size(256), &a,
                        sizeof a);
-  enc.dispatch("head_argmax", {scores, s.headGroups, s.argmax}, size(rows), size(256));
+  enc.dispatch("head_argmax", {scores, s.headScores, s.headGroups, s.argmax}, size(rows), size(256), &a, sizeof a);
 }
 
 } // namespace q4e

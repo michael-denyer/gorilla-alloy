@@ -63,35 +63,20 @@ void checkBytes(const char *label, const uint8_t *a, const uint8_t *b, uint64_t 
   st.bytes += n;
 }
 
-void checkDenseM2d(const char *label, const Weight &a, const Weight &b, CompareStats &st) {
+void checkM2d(const char *label, const Weight &a, const Weight &b, CompareStats &st) {
   if (bool(a.m2d) != bool(b.m2d)) throw std::runtime_error(std::string("m2d presence mismatch: ") + label);
   if (!a.m2d) return;
-  if (a.m2d.p1Off != b.m2d.p1Off || a.m2d.metaOff != b.m2d.metaOff)
-    throw std::runtime_error(std::string("m2d offsets mismatch: ") + label);
-  checkBytes(label, a.m2d.buf.host, b.m2d.buf.host, denseM2dShape(uint32_t(a.t->type), a.K, a.N).bytes, st);
-}
-
-void checkMoeM2d(const char *label, const Weight &wt, const MoeNativePlanes &a, const MoeNativePlanes &b,
-                 CompareStats &st) {
-  if (bool(a) != bool(b)) throw std::runtime_error(std::string("moe_m2d presence mismatch: ") + label);
-  if (!a) return;
-  if (a.type != b.type || a.K != b.K || a.N != b.N)
-    throw std::runtime_error(std::string("moe_m2d metadata mismatch: ") + label);
-  const uint64_t p1RelA = uint64_t(a.p1.host - a.p0.host);
-  const uint64_t p1RelB = uint64_t(b.p1.host - b.p0.host);
-  const uint64_t metaRelA = uint64_t(a.meta.host - a.p0.host);
-  const uint64_t metaRelB = uint64_t(b.meta.host - b.p0.host);
-  if (p1RelA != p1RelB || metaRelA != metaRelB)
-    throw std::runtime_error(std::string("moe_m2d plane offsets mismatch: ") + label);
-  checkBytes(label, a.p0.host, b.p0.host, moeM2dShape(*wt.t).bytes, st);
+  if (a.m2d.p1Off != b.m2d.p1Off || a.m2d.metaOff != b.m2d.metaOff || a.m2d.buf.bytes != b.m2d.buf.bytes)
+    throw std::runtime_error(std::string("m2d layout mismatch: ") + label);
+  checkBytes(label, a.m2d.buf.host, b.m2d.buf.host, a.m2d.buf.bytes, st);
 }
 
 CompareStats compareAllRepackedBuffers(const Engine &ref, const Engine &cached) {
   CompareStats st{};
-  checkDenseM2d("output.weight", ref.output, cached.output, st);
+  checkM2d("output.weight", ref.output, cached.output, st);
   checkBytes("output.weight:errors", ref.outputErrors.host, cached.outputErrors.host, ref.output.N * 4, st);
-  checkDenseM2d("output_hc_down", ref.finalHyper.down, cached.finalHyper.down, st);
-  checkDenseM2d("output_hc_up", ref.finalHyper.up, cached.finalHyper.up, st);
+  checkM2d("output_hc_down", ref.finalHyper.down, cached.finalHyper.down, st);
+  checkM2d("output_hc_up", ref.finalHyper.up, cached.finalHyper.up, st);
 
   for (uint32_t L = 0; L < Engine::kLayers; ++L) {
     const LayerWeights &a = ref.layers[L];
@@ -117,29 +102,26 @@ CompareStats compareAllRepackedBuffers(const Engine &ref, const Engine &cached) 
       checkBytes((p + "routerBf16").c_str(), a.routerBf16.host, b.routerBf16.host, n, st);
     }
 
-    // DenseM2d
-    checkDenseM2d((p + "hc_attn.down").c_str(), a.mixerHyper.down, b.mixerHyper.down, st);
-    checkDenseM2d((p + "hc_attn.up").c_str(), a.mixerHyper.up, b.mixerHyper.up, st);
-    checkDenseM2d((p + "hc_ffn.down").c_str(), a.ffnHyper.down, b.ffnHyper.down, st);
-    checkDenseM2d((p + "hc_ffn.up").c_str(), a.ffnHyper.up, b.ffnHyper.up, st);
-    checkDenseM2d((p + "qkvGate").c_str(), a.qkvGate, b.qkvGate, st);
-    checkDenseM2d((p + "betaAlpha").c_str(), a.betaAlpha, b.betaAlpha, st);
-    checkDenseM2d((p + "ssmOut").c_str(), a.ssmOut, b.ssmOut, st);
-    checkDenseM2d((p + "q").c_str(), a.q, b.q, st);
-    checkDenseM2d((p + "k").c_str(), a.k, b.k, st);
-    checkDenseM2d((p + "v").c_str(), a.v, b.v, st);
-    checkDenseM2d((p + "o").c_str(), a.o, b.o, st);
-    checkDenseM2d((p + "pleKey").c_str(), a.pleKey, b.pleKey, st);
-    checkDenseM2d((p + "pleValue").c_str(), a.pleValue, b.pleValue, st);
-    checkDenseM2d((p + "downShared").c_str(), a.downShared, b.downShared, st);
-
-    // MoeNativePlanes
-    checkMoeM2d((p + "gateM2d").c_str(), a.gateExps, a.gateM2d, b.gateM2d, st);
-    checkMoeM2d((p + "upM2d").c_str(), a.upExps, a.upM2d, b.upM2d, st);
-    checkMoeM2d((p + "downM2d").c_str(), a.downExps, a.downM2d, b.downM2d, st);
-    checkMoeM2d((p + "gateSharedM2d").c_str(), a.gateShared, a.gateSharedM2d, b.gateSharedM2d, st);
-    checkMoeM2d((p + "upSharedM2d").c_str(), a.upShared, a.upSharedM2d, b.upSharedM2d, st);
-    checkMoeM2d((p + "downSharedM2d").c_str(), a.downShared, a.downSharedM2d, b.downSharedM2d, st);
+    // Repacked plane-of-64 weights (dense, routed experts, and shared experts)
+    checkM2d((p + "hc_attn.down").c_str(), a.mixerHyper.down, b.mixerHyper.down, st);
+    checkM2d((p + "hc_attn.up").c_str(), a.mixerHyper.up, b.mixerHyper.up, st);
+    checkM2d((p + "hc_ffn.down").c_str(), a.ffnHyper.down, b.ffnHyper.down, st);
+    checkM2d((p + "hc_ffn.up").c_str(), a.ffnHyper.up, b.ffnHyper.up, st);
+    checkM2d((p + "qkvGate").c_str(), a.qkvGate, b.qkvGate, st);
+    checkM2d((p + "betaAlpha").c_str(), a.betaAlpha, b.betaAlpha, st);
+    checkM2d((p + "ssmOut").c_str(), a.ssmOut, b.ssmOut, st);
+    checkM2d((p + "q").c_str(), a.q, b.q, st);
+    checkM2d((p + "k").c_str(), a.k, b.k, st);
+    checkM2d((p + "v").c_str(), a.v, b.v, st);
+    checkM2d((p + "o").c_str(), a.o, b.o, st);
+    checkM2d((p + "pleKey").c_str(), a.pleKey, b.pleKey, st);
+    checkM2d((p + "pleValue").c_str(), a.pleValue, b.pleValue, st);
+    checkM2d((p + "gateExps").c_str(), a.gateExps, b.gateExps, st);
+    checkM2d((p + "upExps").c_str(), a.upExps, b.upExps, st);
+    checkM2d((p + "downExps").c_str(), a.downExps, b.downExps, st);
+    checkM2d((p + "gateShared").c_str(), a.gateShared, b.gateShared, st);
+    checkM2d((p + "upShared").c_str(), a.upShared, b.upShared, st);
+    checkM2d((p + "downShared").c_str(), a.downShared, b.downShared, st);
   }
   return st;
 }
@@ -196,6 +178,7 @@ void checkFiles() {
   ::waitpid(gone, nullptr, 0);
   const std::string other = "repack-v1-0123456789abcdef.bin";
   const std::set<std::string> kept{name, "repack-v1-1111111111111111.bin", other + ".tmp." + std::to_string(::getppid()),
+                                   other + ".tmp." + std::to_string(::getppid()) + ".Xy98Zw",
                                    "repack-v1-short.bin", other + ".backup", "notes.txt"};
   for (const std::string &f : kept)
     if (f != name) writeFileBytes("a/b/" + f, "x", 1);
@@ -205,6 +188,7 @@ void checkFiles() {
   writeFileBytes("a/b/" + other, "x", 1);
   setAge("a/b/" + other, 31);
   writeFileBytes("a/b/" + other + ".tmp." + std::to_string(gone), "x", 1);
+  writeFileBytes("a/b/" + other + ".tmp." + std::to_string(gone) + ".Ab12Cd", "x", 1);
   setAge(cache, 31);
   {
     RepackCache rc; // opening a cache makes it recent
@@ -212,6 +196,22 @@ void checkFiles() {
   }
   RepackCache::removeStale("./a/b");
   if (filesIn("a/b") != kept) throw std::runtime_error("removeStale() removed or kept the wrong files");
+
+  // A group-writable or symlinked cache directory still saves.
+  if (::mkdir("grp", 0775) != 0 || ::chmod("grp", 0775) != 0 || ::symlink("grp", "link") != 0)
+    throw std::runtime_error("cannot make group-writable symlink dir");
+  const std::string linkCache = RepackCache::cacheFilePath("./link", fp);
+  if (!RepackCache::saveAtomic(linkCache, fp, {{"key", data.data(), data.size()}}))
+    throw std::runtime_error("a cache in symlinked 0775 dir was not written");
+  // A group-writable cache file is refused by openAndValidate().
+  ::chmod(linkCache.c_str(), 0664);
+  {
+    RepackCache rc;
+    if (rc.openAndValidate(linkCache, fp)) throw std::runtime_error("group-writable cache unexpectedly opened");
+  }
+  ::unlink(linkCache.c_str());
+  ::unlink("link");
+  ::rmdir("grp");
 
   for (const std::string &f : kept) ::unlink(("a/b/" + f).c_str());
   ::rmdir("a/b");
@@ -383,7 +383,7 @@ int main(int argc, char **argv) {
         eo.cacheDir = roDir;
         Engine eng(gguf, metallib, eo);
         if (eng.repackCacheHit()) throw std::runtime_error("corrupt file in roDir unexpectedly hit");
-        if (!eng.output.m2d || !eng.layers[0].gateM2d)
+        if (!eng.output.m2d || !eng.layers[0].gateExps.m2d)
           throw std::runtime_error("fallback in-memory repack missing buffers");
       }
       ::chmod(roDir.c_str(), 0755);

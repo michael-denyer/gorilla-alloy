@@ -66,3 +66,4 @@ jobs:
           name: failed-inputs
           path: build/fuzz/failed-*
           if-no-files-found: ignore
+          retention-days: 14

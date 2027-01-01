@@ -4,6 +4,7 @@
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -12,11 +13,19 @@
 
 namespace q4e {
 
-// A view of GPU-visible memory: a buffer and a byte offset into it.
+// A view of GPU-visible memory: a buffer, a byte offset into it, and its byte length.
 struct BufView {
   id buffer = nullptr; // id<MTLBuffer>
   uint64_t offset = 0;
   uint8_t *host = nullptr; // CPU address of offset (unified memory)
+  uint64_t bytes = 0;
+
+  BufView slice(uint64_t byteOffset, uint64_t byteCount = UINT64_MAX) const {
+    if (byteOffset > bytes) throw std::out_of_range("BufView::slice offset out of range");
+    const uint64_t rem = bytes - byteOffset;
+    if (byteCount != UINT64_MAX && byteCount > rem) throw std::out_of_range("BufView::slice count out of range");
+    return {buffer, offset + byteOffset, host ? host + byteOffset : nullptr, byteCount == UINT64_MAX ? rem : byteCount};
+  }
 };
 
 class Gpu {
@@ -27,13 +36,17 @@ public:
 
   // Wraps an existing page-aligned host range without copying.
   BufView wrap(void *base, uint64_t bytes);
+  // GPU memory with a host range's bytes: a copy if under 1 MiB, else its pages wrapped in place.
+  BufView view(const void *data, uint64_t bytes, const char *label = nullptr);
   // A new shared-storage buffer, zeroed.
   BufView alloc(uint64_t bytes, const char *label = nullptr);
   // A new shared-storage buffer without CPU zero-fill (for scratch overwritten before read).
   BufView allocScratch(uint64_t bytes, const char *label = nullptr);
+  // Commits any newly added allocations to the residency set before GPU work runs.
+  void ensureResident();
 
   // On the GPU, after all the work committed before: copies each `from` to the `to` at its place, or zeroes each `to`,
-  // up to the end of the buffer. Waits.
+  // across each view's `bytes`. Waits.
   void copy(const std::vector<BufView> &from, const std::vector<BufView> &to);
   void zero(const std::vector<BufView> &to);
   // New buffers of the sizes of `views`.
@@ -66,6 +79,7 @@ private:
   std::unordered_map<std::string, id> pipelines_;
   id residency_ = nullptr; // id<MTLResidencySet> of every buffer: without it, the first reply after a few idle seconds
                            // waits half a second and more while the weights become resident again
+  bool residencyDirty_ = false;
   uint64_t allocated_ = 0;
 };
 

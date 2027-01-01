@@ -63,6 +63,7 @@ int main() {
     policy.rows = i % 5 ? policy.rows : 0;
     for (uint32_t deepest = 0; deepest < 9; ++deepest) {
       const VerifyTree t = buildVerify(l, 5, found, acceptance, policy, deepest);
+      checkShape(t, 5, policy.rows ? policy.rows : Lattice::kProposals);
       std::vector<uint32_t> depth(t.tokens.size());
       for (size_t r = 1; r < depth.size(); ++r) depth[r] = depth[t.parents[r]] + 1;
       check(*std::max_element(depth.begin(), depth.end()) <= deepest, "no row is below the depth limit");
@@ -77,6 +78,7 @@ int main() {
     TreePolicy policy;
     policy.rows = rows;
     const VerifyTree t = buildVerify(sure, 5, {}, acceptance, policy);
+    checkShape(t, 5, rows ? rows : Lattice::kProposals);
     check(t.tokens.size() == 8, "a chain of every proposal");
     for (uint32_t p = 0; p < Lattice::kProposals && p + 1 < t.tokens.size(); ++p)
       check(t.tokens[p + 1] == sure.ids[p][3] && t.parents[p + 1] == int32_t(p), "the best token at each position");
@@ -132,6 +134,35 @@ int main() {
     refused = true;
   }
   check(refused, "a tree larger than a step is refused");
+
+  // maxVerifyDepth prevents straddling kVerifyQsaThreshold = 2051.
+  check(maxVerifyDepth(2049) == 1 && maxVerifyDepth(2050) == 0 && maxVerifyDepth(2051) == kMaxVerifyRows - 1,
+        "maxVerifyDepth clamps across the dense-to-sparse boundary");
+
+  // observeLookup calibrates LookupAcceptance upward on accepted lookup chains and downward on rejected ones,
+  // while ignoring matches shorter than kLookupShortest or branches not present in the verify tree.
+  {
+    LookupAcceptance accUp, accDown, accShort;
+    const float baseCand = accUp.rate(64, 0, LookupAgreement::Candidate);
+    const float baseAbs = accDown.rate(64, 0, LookupAgreement::Absent);
+    TreePolicy pol;
+    pol.rows = kMaxVerifyRows - 1;
+    pol.leastEstimate = 0.0;
+    const VerifyTree treeAgreed = buildVerify(sure, 5, agreed, accUp, pol);
+    for (int k = 0; k < 16; ++k) observeLookup(sure, treeAgreed, agreed, agreed.tokens, accUp);
+    check(accUp.rate(64, 0, LookupAgreement::Candidate) > baseCand,
+          "accepted lookup chains raise the Candidate acceptance rate");
+
+    const VerifyTree treeAbsent = buildVerify(sure, 5, match, accDown, pol);
+    const std::vector<uint32_t> wrongFirst{123456u};
+    for (int k = 0; k < 16; ++k) observeLookup(sure, treeAbsent, match, wrongFirst, accDown);
+    check(accDown.rate(64, 0, LookupAgreement::Absent) < baseAbs, "rejected lookup chains lower the Absent rate");
+
+    LookupMatch tooShort{kLookupShortest - 1, agreed.tokens};
+    observeLookup(sure, treeAgreed, tooShort, agreed.tokens, accShort);
+    check(accShort.rate(64, 0, LookupAgreement::Candidate) == baseCand,
+          "short lookup matches do not mutate LookupAcceptance");
+  }
 
   std::printf("verify_tree_test: %d failed\n", gFails);
   return gFails != 0;

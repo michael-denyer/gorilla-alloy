@@ -12,7 +12,7 @@
 namespace q4e {
 
 // Persistent, 16 KB page-aligned on-disk cache for lossless target weight repacks
-// (DenseM2d, MoeNativePlanes, routerBf16 and hc_inject).
+// (DenseM2d dense and expert planes, routerBf16, output error norms, and hc_inject).
 // On a cache hit, the file is mmapped (PROT_READ, MAP_SHARED) and wrapped via
 // Gpu::wrap() / newBufferWithBytesNoCopy with zero copy and zero anonymous RAM.
 class RepackCache {
@@ -74,7 +74,7 @@ public:
   // (empty if byteSize==0) and `outMeta`.
   bool lookup(const std::string &key, BufView &outView, EntryMeta &outMeta) const;
 
-  // Atomically writes all items to `path` via `<path>.tmp.<pid>` + fsync + rename.
+  // Atomically writes all items to `path` via `<path>.tmp.<pid>.XXXXXX` + fsync + rename.
   // Gracefully returns false (and cleans up temp file) on any I/O, permission, or disk-space error.
   static bool saveAtomic(const std::string &path, const std::array<uint8_t, 32> &fingerprint,
                          const std::vector<WriteItem> &items, uint64_t *outBytesWritten = nullptr);

@@ -9,6 +9,13 @@
 namespace q4e {
 
 inline constexpr uint32_t kMaxVerifyRows = 16; // Engine::kMaxRows
+inline constexpr uint32_t kVerifyQsaThreshold = 2051; // kQsaThreshold in kernel_args.h
+
+// All rows of a step run either dense (< 2051) or sparse (>= 2051) attention; cap tree depth so a verify tree never
+// straddles the dense-to-sparse transition.
+inline uint32_t maxVerifyDepth(uint32_t position) {
+  return position < kVerifyQsaThreshold ? kVerifyQsaThreshold - 1 - position : kMaxVerifyRows - 1;
+}
 
 // What the draft proposes after an anchor: each position's best tokens, their logits, and the selector's edges.
 struct Lattice {

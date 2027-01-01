@@ -63,11 +63,11 @@ Sampler::Sampler(Gpu &gpu) : gpu_(gpu) {
 }
 
 bool Sampler::canBatchSample(const SamplingParams &params, uint32_t vocab) {
-  return !params.isGreedy() && params.topK != 1 && vocab % 4 == 0 && isPureTempOrMinP(params, vocab);
+  return !params.isGreedy() && vocab % 4 == 0 && isPureTempOrMinP(params, vocab);
 }
 
 bool Sampler::canBatchExtract(const SamplingParams &params, uint32_t vocab) {
-  return !params.isGreedy() && params.topK != 1 && vocab % 4 == 0 && !isPureTempOrMinP(params, vocab);
+  return !params.isGreedy() && vocab % 4 == 0 && !isPureTempOrMinP(params, vocab);
 }
 
 void Sampler::encodePass(Encoder &enc, BufView logits, BufView outTokens, bool writeArgmax, uint32_t row0,
@@ -229,7 +229,7 @@ TreeSampleResult Sampler::sampleTreePreextracted(BufView logits, uint32_t vocab,
 uint32_t Sampler::sampleRow(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
                             SamplingRng &rng) {
   params.validate();
-  if (params.isGreedy() || params.topK == 1) {
+  if (params.isGreedy()) {
     const float *l = reinterpret_cast<const float *>(logits.host) + size_t(row) * vocab;
     float best = -INFINITY;
     uint32_t idx = 0;

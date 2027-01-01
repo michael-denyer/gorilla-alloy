@@ -150,8 +150,17 @@ int exportData(const std::string &ggufPath, const std::string &metallibPath, con
   const std::vector<std::string> prompts = loadPrompts(promptsPath, maxPrompts);
   if (prompts.empty()) throw std::runtime_error("no prompts in " + promptsPath);
 
+  const DraftConfig draftCfg = loadDraftConfig(draftPath, Engine::kLayers, Engine::kVocab);
+  if (draftCfg.captureLayers != DraftConfig::kDefaultCaptureLayers)
+    throw std::runtime_error("draft_export data only supports capture layers " +
+                             formatCaptureLayers(DraftConfig::kDefaultCaptureLayers) + " (got " +
+                             formatCaptureLayers(draftCfg.captureLayers) +
+                             "); the export format and train_dflash2_mlx.py assume layers 20,24,28,32,36, "
+                             "head_dim=128, and mask_token_id=248077");
+
   EngineOptions eo;
   eo.maxContext = 4096;
+  Safetensors draftSt(draftPath);
   Engine eng(ggufPath, metallibPath, eo);
   Tokenizer tok(eng.model());
 
@@ -165,7 +174,6 @@ int exportData(const std::string &ggufPath, const std::string &metallibPath, con
     tokenized.push_back(std::move(ids));
   }
 
-  Safetensors draftSt(draftPath);
   DraftModel draft(eng.gpu(), draftSt, eng.model(), eng.embedding);
   Prefill prefill(eng);
   TreePolicy policy{};

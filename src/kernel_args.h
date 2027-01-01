@@ -23,9 +23,21 @@ struct MatmulArgs {
   u32 round;       // round outputs to bf16
 };
 
-// The MoE router's groups: expert e's slots are groups[257 + groups[e] .. 257 + groups[e + 1]);
-// groups[kGroupActive] experts have slots, listed in order from groups[kGroupActive + 1].
-#define kGroupActive (257 + 16 * 9)
+// Chained MoE router + indirect tile table layout in s.groups (kernels/moe_m2d.metal).
+// Up to 128 routed slots (16 rows * 8 picks) + 1 shared expert = 129 active tiles.
+#define kM2dTileRows 64u
+#define kM2dGuCols 16u
+#define kM2dDownCols 32u
+#define kM2dChainedGridOff 0u
+#define kM2dNTilesIdx 4u
+#define kM2dTilesOff 16u
+#define kM2dSlotsOff 416u
+#define kM2dCountersOff 576u
+#define kM2dSharedExpert 256u
+#define kM2dGroupsWords (kM2dCountersOff + 129u * (1u + kM2dDownCols))
+
+// Interleaved Q8_0 hyper-connection injection layout: char4[2048][4] (32768 B) | half4[256] scales (2048 B).
+#define kHcInjectQ8OffScales 32768u
 
 // The routed experts' IQ grids in one RGBA16Float texture, four values a texel, kIqGridWidth texels a row.
 #define kIqGridWidth 64

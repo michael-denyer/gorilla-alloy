@@ -18,8 +18,8 @@ public:
   explicit Encoder(Gpu &gpu);
   ~Encoder();
 
-  void moeM2dChained(const MoeNativePlanes &g, const MoeNativePlanes &u, const MoeNativePlanes &d,
-                     const MoeNativePlanes &sg, const MoeNativePlanes &su, const MoeNativePlanes &sd,
+  void moeM2dChained(const Weight &g, const Weight &u, const Weight &d,
+                     const Weight &sg, const Weight &su, const Weight &sd,
                      BufView xBf16, BufView actBf16, BufView expOutBf16, BufView groups);
 
   // Generic dispatch: buffers bound at indices 0.., bytes after them.

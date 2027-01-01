@@ -38,6 +38,10 @@
 namespace q4e {
 namespace {
 
+constexpr int kMaxActiveConns = 64;
+constexpr int kMaxGenConns = 16;
+constexpr size_t kMaxPromptBytes = 4 * 1024 * 1024;
+
 volatile sig_atomic_t gStopRequested = 0;
 
 // The first signal lets the requests in progress finish, the second one does not.
@@ -68,15 +72,16 @@ std::string deriveModelId(const std::string &path) {
 
 struct ServerState {
   ServerOptions opts;
+  std::string corsHeaders;
   std::string modelId;
   int64_t createdAt = 0;
 
   std::atomic<bool> ready{false};
   std::atomic<bool> loadFailed{false};
 
-  std::mutex inferMutex;
-  std::unique_ptr<Engine> engine;
+  std::timed_mutex inferMutex;
   std::unique_ptr<Safetensors> draftWeights;
+  std::unique_ptr<Engine> engine;
   std::unique_ptr<DraftModel> draft;
   std::unique_ptr<Session> session;
   std::unique_ptr<Tokenizer> tokenizer;
@@ -86,6 +91,27 @@ struct ServerState {
   std::mutex connMutex;
   std::condition_variable connCv;
   int activeConns = 0;
+  int activeGenConns = 0;
+};
+
+struct GenSlot {
+  ServerState &st;
+  bool held = false;
+
+  bool tryAcquire() {
+    std::lock_guard<std::mutex> lock(st.connMutex);
+    if (st.activeGenConns >= kMaxGenConns) return false;
+    ++st.activeGenConns;
+    held = true;
+    return true;
+  }
+
+  ~GenSlot() {
+    if (held) {
+      std::lock_guard<std::mutex> lock(st.connMutex);
+      --st.activeGenConns;
+    }
+  }
 };
 
 std::string makeRequestId(uint64_t seq) {
@@ -98,7 +124,7 @@ std::string makeRequestId(uint64_t seq) {
 
 void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) {
   if (!st.ready.load(std::memory_order_acquire)) {
-    sendError(fd, 503, "service_unavailable", "model is still loading");
+    sendError(fd, 503, "service_unavailable", "model is still loading", st.corsHeaders);
     return;
   }
 
@@ -106,15 +132,24 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
   try {
     req = parseChatRequest(httpReq.body, st.modelId);
   } catch (const std::exception &e) {
-    sendError(fd, 400, "invalid_request_error", e.what());
+    sendError(fd, 400, "invalid_request_error", e.what(), st.corsHeaders);
     return;
+  }
+
+  size_t totalMsgBytes = 0;
+  for (const auto &m : req.messages) {
+    totalMsgBytes += m.content.size() + m.reasoningContent.size();
+    if (totalMsgBytes > kMaxPromptBytes) {
+      sendError(fd, 413, "invalid_request_error", "prompt text exceeds maximum size", st.corsHeaders);
+      return;
+    }
   }
 
   std::vector<uint32_t> promptIds;
   try {
     promptIds = chatPrompt(*st.tokenizer, req);
   } catch (const std::exception &e) {
-    sendError(fd, 400, "invalid_request_error", e.what());
+    sendError(fd, 400, "invalid_request_error", e.what(), st.corsHeaders);
     return;
   }
 
@@ -124,28 +159,38 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     req.sampling.seed = (uint64_t(rd()) << 32) ^ uint64_t(rd());
   }
 
-  ChatReply reply(req, makeRequestId(++st.reqCounter), int64_t(std::time(nullptr)));
+  ChatReply reply(req, makeRequestId(++st.reqCounter), int64_t(std::time(nullptr)), st.corsHeaders);
 
   @autoreleasepool {
     if (promptIds.empty()) {
-      sendError(fd, 400, "invalid_request_error", "encoded prompt is empty");
+      sendError(fd, 400, "invalid_request_error", "encoded prompt is empty", st.corsHeaders);
       return;
     }
     if (promptIds.size() + Engine::kMaxRows > st.engine->maxContext()) {
       sendError(fd, 400, "invalid_request_error",
                 "prompt length (" + std::to_string(promptIds.size()) + ") exceeds max_context (" +
-                    std::to_string(st.engine->maxContext()) + ")");
+                    std::to_string(st.engine->maxContext()) + ")",
+                st.corsHeaders);
       return;
     }
     const uint32_t maxAvail = st.engine->maxContext() - uint32_t(promptIds.size()) - Engine::kMaxRows;
     const uint32_t effectiveMax = std::min(req.maxTokens, maxAvail);
 
+    GenSlot genSlot{st};
+    if (!genSlot.tryAcquire()) {
+      sendError(fd, 503, "service_unavailable", "too many concurrent generation requests", st.corsHeaders);
+      return;
+    }
+
     if (!sendAll(fd, reply.start())) return;
 
     // Other requests wait while this one holds the model, so nothing below waits for the
-    // client until the lock is released.
-    std::unique_lock<std::mutex> lock(st.inferMutex);
-    if (clientGone(fd)) return;
+    // client until the lock is released. Poll briefly so dead queued clients drop their slot.
+    std::unique_lock<std::timed_mutex> lock(st.inferMutex, std::defer_lock);
+    while (!lock.try_lock_for(std::chrono::milliseconds(50))) {
+      if (clientGone(fd) || gStopRequested) return;
+    }
+    if (clientGone(fd) || gStopRequested) return;
 
     SendQueue unsent;
     bool clientDisconnected = false;
@@ -170,7 +215,8 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       stats = st.session->generate(promptIds, effectiveMax, st.opts.policy, emitToken, req.sampling, clientStays);
     } catch (const std::exception &e) {
       lock.unlock();
-      unsent.append(reply.fail(e.what()));
+      std::fprintf(stderr, "gorilla-alloy serve: generation error: %s\n", e.what());
+      unsent.append(reply.fail("internal server error"));
       unsent.flush(fd);
       return;
     }
@@ -195,11 +241,18 @@ void handleClient(ServerState &st, int fd) {
   HttpError err{400, "invalid_request_error", "bad request"};
   if (!readHttpRequest(fd, req, err)) {
     if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    sendError(fd, err.status, err.type, err.message);
+    sendError(fd, err.status, err.type, err.message, st.corsHeaders);
     return;
   }
 
   if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK); // for sendReady()
+
+  // Reject unexpected Host headers (mitigates DNS rebinding on same-origin GET endpoints).
+  if (const auto it = req.headers.find("host");
+      it != req.headers.end() && !isAllowedHost(it->second, st.opts.host, st.opts.allowedHosts)) {
+    sendError(fd, 403, "invalid_request_error", "disallowed Host header", st.corsHeaders);
+    return;
+  }
 
   // Browsers name the web page that sends a request. Any page can reach this port, so only the
   // one the user allowed is served.
@@ -207,14 +260,15 @@ void handleClient(ServerState &st, int fd) {
     const std::string &allowed = st.opts.corsOrigin;
     if (allowed != "*" && allowed != it->second) {
       sendError(fd, 403, "invalid_request_error",
-                "web pages from " + it->second + " may not use this server; start it with --cors-origin to allow them");
+                "web pages from " + it->second + " may not use this server; start it with --cors-origin to allow them",
+                st.corsHeaders);
       return;
     }
   }
 
   if (req.method == "OPTIONS") {
     const std::string cors =
-        "HTTP/1.1 204 No Content\r\n" + gCorsHeader +
+        "HTTP/1.1 204 No Content\r\n" + st.corsHeaders +
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         "Access-Control-Allow-Headers: *, Authorization\r\n" // * does not cover Authorization
         "Connection: close\r\n\r\n";
@@ -224,49 +278,49 @@ void handleClient(ServerState &st, int fd) {
 
   if (req.path == "/health") {
     if (req.method != "GET") {
-      sendError(fd, 405, "invalid_request_error", "method not allowed");
+      sendError(fd, 405, "invalid_request_error", "method not allowed", st.corsHeaders);
     } else {
-      sendJson(fd, 200, "{\"status\":\"ok\"}");
+      sendJson(fd, 200, "{\"status\":\"ok\"}", st.corsHeaders);
     }
     return;
   }
 
   if (req.path == "/ready") {
     if (req.method != "GET") {
-      sendError(fd, 405, "invalid_request_error", "method not allowed");
+      sendError(fd, 405, "invalid_request_error", "method not allowed", st.corsHeaders);
     } else if (st.ready.load(std::memory_order_acquire)) {
-      sendJson(fd, 200, "{\"ready\":true}");
+      sendJson(fd, 200, "{\"ready\":true}", st.corsHeaders);
     } else {
-      sendJson(fd, 503, "{\"ready\":false}");
+      sendJson(fd, 503, "{\"ready\":false}", st.corsHeaders);
     }
     return;
   }
 
   if (req.path == "/v1/models") {
     if (req.method != "GET") {
-      sendError(fd, 405, "invalid_request_error", "method not allowed");
+      sendError(fd, 405, "invalid_request_error", "method not allowed", st.corsHeaders);
     } else if (!st.ready.load(std::memory_order_acquire)) {
-      sendError(fd, 503, "service_unavailable", "model is still loading");
+      sendError(fd, 503, "service_unavailable", "model is still loading", st.corsHeaders);
     } else {
       const std::string body =
           "{\"object\":\"list\",\"data\":[{\"id\":" + jsonEscape(st.modelId) +
           ",\"object\":\"model\",\"created\":" + std::to_string(st.createdAt) +
           ",\"owned_by\":\"gorilla-alloy\"}]}";
-      sendJson(fd, 200, body);
+      sendJson(fd, 200, body, st.corsHeaders);
     }
     return;
   }
 
   if (req.path == "/v1/chat/completions") {
     if (req.method != "POST") {
-      sendError(fd, 405, "invalid_request_error", "method not allowed");
+      sendError(fd, 405, "invalid_request_error", "method not allowed", st.corsHeaders);
     } else {
       handleChatCompletions(st, fd, req);
     }
     return;
   }
 
-  sendError(fd, 404, "invalid_request_error", "not found: " + req.path);
+  sendError(fd, 404, "invalid_request_error", "not found: " + req.path, st.corsHeaders);
 }
 
 } // namespace
@@ -283,15 +337,14 @@ int runServer(const ServerOptions &options) {
 
   ServerState st;
   st.opts = options;
-  gCorsHeader.clear();
-  if (!options.corsOrigin.empty()) {
-    gCorsHeader = "Access-Control-Allow-Origin: " + options.corsOrigin + "\r\n";
-    if (options.corsOrigin != "*") gCorsHeader += "Vary: Origin\r\n";
-  }
+  st.corsHeaders = corsHeadersFor(options.corsOrigin);
   st.modelId = deriveModelId(options.modelPath);
   st.createdAt = int64_t(std::time(nullptr));
 
   const int listenFd = bindListenSocket(options.host, options.port);
+  if (!isLoopbackHost(options.host))
+    std::fprintf(stderr, "gorilla-alloy serve: WARNING: bound to non-loopback host %s without authentication or TLS\n",
+                 options.host.c_str());
   std::fprintf(stderr, "gorilla-alloy serve: listening on http://%s:%u (loading model %s ...)\n",
                options.host.c_str(), unsigned(options.port), st.modelId.c_str());
   std::fflush(stderr);
@@ -301,16 +354,16 @@ int runServer(const ServerOptions &options) {
     @autoreleasepool {
       try {
         const auto t0 = std::chrono::steady_clock::now();
-        auto eng = std::make_unique<Engine>(options.modelPath, options.metallibPath, options.engine);
         auto dw = std::make_unique<Safetensors>(options.draftPath);
+        auto eng = std::make_unique<Engine>(options.modelPath, options.metallibPath, options.engine);
         auto dr = std::make_unique<DraftModel>(eng->gpu(), *dw, eng->model(), eng->embedding);
         auto se = std::make_unique<Session>(*eng, *dr);
         auto tok = std::make_unique<Tokenizer>(eng->model());
         se->warmup(options.policy);
         {
-          std::lock_guard<std::mutex> lock(st.inferMutex);
-          st.engine = std::move(eng);
+          std::lock_guard<std::timed_mutex> lock(st.inferMutex);
           st.draftWeights = std::move(dw);
+          st.engine = std::move(eng);
           st.draft = std::move(dr);
           st.session = std::move(se);
           st.tokenizer = std::move(tok);
@@ -341,9 +394,20 @@ int runServer(const ServerOptions &options) {
     const int clientFd = ::accept(listenFd, reinterpret_cast<struct sockaddr *>(&addr), &addrLen);
     if (clientFd < 0) continue;
 
+    bool overLimit = false;
     {
       std::lock_guard<std::mutex> lock(st.connMutex);
-      ++st.activeConns;
+      if (st.activeConns >= kMaxActiveConns) {
+        overLimit = true;
+      } else {
+        ++st.activeConns;
+      }
+    }
+    if (overLimit) {
+      if (const int flags = ::fcntl(clientFd, F_GETFL, 0); flags >= 0) ::fcntl(clientFd, F_SETFL, flags | O_NONBLOCK);
+      sendError(clientFd, 503, "service_unavailable", "too many concurrent connections", st.corsHeaders);
+      ::close(clientFd);
+      continue;
     }
     const auto finish = [&st, clientFd] {
       ::close(clientFd);

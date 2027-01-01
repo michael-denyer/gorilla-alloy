@@ -28,7 +28,7 @@ public:
 
   // Ingests prompt[startPos..count-1] into `eng` (startPos must match eng.position() with fold()==0),
   // runs Engine::head(enc, 1) on the final token, sets eng.position()=count with fold_=0,
-  // and returns the predicted first generated token (also left in eng.s.logits[0]).
+  // and returns the predicted first generated token (also left in eng.s.logits[0] unless logits == Logits::None).
   // If `onCaptures` is set, invokes it on each chunk's F32 captures [rows][5][2048]
   // inside the chunk's Encoder before finishing the chunk (capture writes are skipped for chunks
   // strictly outside DFlash2's 2048-token window).
@@ -36,7 +36,7 @@ public:
   // nothing and `eng` needs reset().
   std::optional<uint32_t> ingest(const uint32_t *tokens, uint32_t count, uint32_t chunkSize = 0,
                                  const CaptureCallback &onCaptures = {}, uint32_t startPos = 0,
-                                 const std::function<bool()> &beforeChunk = {});
+                                 const std::function<bool()> &beforeChunk = {}, Logits logits = Logits::All);
 
   // Runs prefill over tokens[0..count-1] including layer-39 MoE, finalHyper, and the
   // output head on every row (in 64-row BF16 batches), invoking callbacks per chunk/batch.
@@ -48,7 +48,7 @@ public:
 private:
   void ensureTokens(uint32_t count);
   void ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t convInHalf, uint32_t qsaPendHalf, bool isFinal,
-                   bool wantCaptures, bool allRowsHead = false);
+                   bool wantCaptures, bool allRowsHead = false, Logits logits = Logits::All);
   void hcNorm(Encoder &enc, const HyperWeights &h, uint32_t rows, bool combine, BufView wPrev, BufView wNew);
   void moeCombineHcNorm(Encoder &enc, const HyperWeights &h, uint32_t rows, BufView wPrev, BufView wNew);
   void hcDownUp(Encoder &enc, const HyperWeights &h, uint32_t rows);

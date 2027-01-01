@@ -9,11 +9,14 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <locale>
 #include <memory>
+#include <sstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -38,8 +41,16 @@ public:
     return 0;
   }
   int fstat(struct stat *st) const {
+    st->st_mode = S_IFREG | 0644;
     st->st_size = off_t(size_);
     return 0;
+  }
+  ssize_t read(void *buf, size_t n) {
+    if (readOff_ >= size_) return 0;
+    const size_t take = std::min(n, size_ - readOff_);
+    std::memcpy(buf, data_ + readOff_, take);
+    readOff_ += take;
+    return ssize_t(take);
   }
   void *mmap(size_t size) {
     if (size == 0) return MAP_FAILED; // as the real mmap does for an empty file
@@ -53,6 +64,7 @@ public:
 private:
   const uint8_t *data_;
   size_t size_;
+  size_t readOff_ = 0;
   bool opened_ = false;
   std::vector<std::unique_ptr<uint8_t[]>> mappings_;
 };
@@ -78,6 +90,7 @@ inline uint64_t tensorBytes(uint64_t elementBytes, const std::vector<uint64_t> &
 
 #define open(...) fuzz::MemoryFile::current->open()
 #define fstat(fd, st) fuzz::MemoryFile::current->fstat(st)
+#define read(fd, buf, n) fuzz::MemoryFile::current->read(buf, n)
 #define mmap(address, size, ...) fuzz::MemoryFile::current->mmap(size)
 #define munmap(...) fuzz::ignore(__VA_ARGS__)
 #define close(...) fuzz::ignore(__VA_ARGS__)

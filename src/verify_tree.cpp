@@ -34,18 +34,24 @@ LookupAgreement tokenAgreement(uint32_t token, uint32_t depth, const Lattice &l)
 VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &match,
                        const LookupAcceptance &acceptance, const TreePolicy &policy, uint32_t deepest, bool sampled) {
   VerifyTree t{{anchor}, {-1}, {0}, {1.0}, 0};
+  const auto pushRow = [&](uint32_t token, int32_t parent, uint8_t fromLookup, double estimate) {
+    t.tokens.push_back(token);
+    t.parents.push_back(parent);
+    t.fromLookup.push_back(fromLookup);
+    t.estimates.push_back(estimate);
+  };
   const uint32_t draftDepth = std::min(P, deepest);
   double scores[C], q[C];
   if (policy.rows == 0) {
     uint32_t pred = 0;
+    double est = 1.0;
     for (uint32_t p = 0; p < draftDepth; ++p) {
       probabilities(l, p, pred, scores, q);
       uint32_t best = 0;
       for (uint32_t c = 1; c < C; ++c)
         if (scores[c] > scores[best]) best = c;
-      t.tokens.push_back(l.ids[p][best]);
-      t.parents.push_back(int32_t(p));
-      t.fromLookup.push_back(0);
+      est *= q[best];
+      pushRow(l.ids[p][best], int32_t(p), 0, est);
       pred = best;
     }
     return t;
@@ -68,8 +74,6 @@ VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &mat
 
   struct Row {
     uint32_t depth, candIndex;
-    double estimate;
-    bool onChain;
     bool draftExpanded;
   };
   struct Entry {
@@ -78,7 +82,7 @@ VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &mat
     bool fromChain;
   };
 
-  std::vector<Row> rows{{0, 0, 1.0, chainLen > 0, true}};
+  std::vector<Row> rows{{0, 0, true}};
   std::vector<Entry> entries;
 
   const auto chance = [&](double x, uint32_t p) {
@@ -136,12 +140,8 @@ VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &mat
     }
 
     const uint32_t newRow = uint32_t(rows.size());
-    const bool onChain = rows[e.parent].onChain && e.depth < chainLen && e.token == match.tokens[e.depth];
-    rows.push_back({e.depth + 1, e.candIndex, e.estimate, onChain, !e.fromChain});
-    t.tokens.push_back(e.token);
-    t.parents.push_back(int32_t(e.parent));
-    t.fromLookup.push_back(e.fromChain ? 1 : 0);
-    t.estimates.push_back(e.estimate);
+    rows.push_back({e.depth + 1, e.candIndex, !e.fromChain});
+    pushRow(e.token, int32_t(e.parent), e.fromChain ? 1 : 0, e.estimate);
 
     if (e.fromChain) {
       if (e.depth + 1 < chainLen)

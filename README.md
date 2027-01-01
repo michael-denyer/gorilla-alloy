@@ -31,7 +31,7 @@ It is written directly in C++20, Objective-C++, and hand-tuned **Metal 4** GPU s
 Why use it:
 
 - **Fast local generation:** **256.6 tok/s** on an M5 Pro over six short prompts with greedy decoding, against 259.2 tok/s for Splash 1.9.0. [Benchmarks](#benchmarks) says how both were measured.
-- **Near-instant warm startup:** The first run builds a page-aligned disk cache. With it, the server is ready after **~1.25 s**, its first request gets its first token after **48.8 ms**, and the process uses **95% less anonymous RAM**.
+- **Near-instant warm startup:** The first run builds a page-aligned disk cache. With it, the server is ready after **1.15 to 1.25 s**, its first request gets its first token after **48.8 ms**, and the process uses **95% less anonymous RAM**.
 - **Long context without slowing down:** Attention reads every token up to 2,048 tokens and switches to sparse QSA attention beyond that, so a step takes only 1% longer at 32K tokens than at 2K. The context is 32K tokens by default, and `--max-context` is tested up to 128K (`131072`).
 - **Drop-in OpenAI-compatible server:** `gorilla-alloy serve` exposes `/v1/chat/completions` (streaming SSE and non-streaming) with **multi-turn prefix reuse**, which gives the first token of a follow-up message **6.6 to 19.4 times as fast**.
 - **Exact outputs, not approximations:** Target weights are never re-quantized on disk, speculative decoding matches greedy output token-for-token, and stochastic sampling preserves the exact target distribution.
@@ -68,7 +68,7 @@ Qwen4-35B-A3B has 35 billion parameters and, beside them, an n-gram table of 20 
 
 Writing one token at a time forces the GPU to re-read gigabytes of weights for every single word. **Speculative decoding** breaks that bottleneck without changing the model's answer:
 
-1. **Guess ahead (`1.4 ms`):** A tiny 4-bit **DFlash2** draft model guesses the next tokens, and a **prompt lookup** spots phrases or code that the text has used before. The best guesses of both form a small branching tree of up to **15 candidate next tokens**. At temperature 0, the GPU starts the draft's pass right behind the check before it, without waiting for the CPU.
+1. **Guess ahead (`1.4 ms` on the `incoai` draft):** A tiny 4-bit **DFlash2** draft model guesses the next tokens, and a **prompt lookup** spots phrases or code that the text has used before. The best guesses of both form a small branching tree of up to **15 candidate next tokens**. At temperature 0, the GPU starts the draft's pass right behind the check before it, without waiting for the CPU.
 2. **Check all guesses at once (`17.9 ms`):** The 35B target model checks **every tree position**, the last token and all the guesses, **in one Metal 4 step**. The step reads the dense weights once instead of once for each position, and an expert that several positions need only once.
 3. **Keep every right guess:** The engine walks down the tree and keeps every token that the 35B model agrees with, plus one more that the 35B model adds itself. The six benchmark prompts average between **2.7 and 6.1 tokens per cycle**, and 4.6 over all. The output is the same as that of slow one-token-at-a-time decoding.
 
@@ -122,7 +122,7 @@ These numbers are from an **Apple M5 Pro (20 GPU cores, 64 GB of memory, macOS 2
 
 The two engines ran on different schedules, so a few tokens per second between them mean little. The five rounds of gorilla-alloy follow each other without a pause, and it slows down on the way, most likely because the chip warms up. The first round scored 273.7 tok/s and the last one 249.1. Each of Splash's three rounds started a new server, with runs of other models in between.
 
-On average, a decode cycle takes 1.40 ms for the draft and 17.92 ms for the check, **19.3 ms** in all, and writes 4.57 tokens. A cycle of Splash takes 20.60 ms.
+On average, a decode cycle takes 1.40 ms for the `incoai` draft and 17.92 ms for the check, **19.3 ms** in all, and writes 4.57 tokens. A cycle of Splash takes 20.60 ms. (In a later head-to-head run on the same prompts, the default `RedHatAI` draft takes 1.77 ms against 1.56 ms for `incoai`; see [docs/results.md](docs/results.md).)
 
 The code on `main` is faster than this release. It scores **300 tok/s** over 20 rounds (276.0 to 310.6). [docs/results.md](docs/results.md#300-toks) says what limits it.
 
@@ -132,10 +132,10 @@ These are from 21 December 2026, from the versions just before release v0.1.0.
 
 - **Reading a short prompt:** 48 tokens take **55.6 ms**, and 512 tokens take 214.1 ms (2,392 tok/s).
 - **Reading a long prompt:** Prompts of 1K, 2K, 4K and 16K tokens are read at **2,636, 2,753, 2,482 and 2,098 tok/s**. That is 4.2 to 4.7 times as fast as reading 16 tokens at a time. Splash 1.9.0 is faster here, with 3,339 tok/s for 2K tokens and 3,167 tok/s for 8K tokens.
-- **Long context:** A decode cycle takes about **18.87 ms** after 2K tokens and about **19.06 ms** after 32K tokens. That is 17.46 and 17.65 ms for the check, and 1.41 ms for the draft. Splash 1.9.0 takes 18.78 ms and 19.43 ms.
+- **Long context:** A decode cycle takes about **18.87 ms** after 2K tokens and about **19.06 ms** after 32K tokens. That is 17.46 and 17.65 ms for the check, and 1.41 ms for the `incoai` draft. Splash 1.9.0 takes 18.78 ms and 19.43 ms.
 - **Follow-up messages:** The server keeps the state of the last chat, so the first token of a follow-up message comes after **54.1 ms** instead of 356.2 ms, which is 6.6 times as fast. With 2.7K tokens of history, it is 15.5 to 19.4 times as fast.
 - **Sampling:** At temperature 0.7, the same six prompts score **235.1 tok/s** (214.7 to 247.3), with 4.38 tokens a cycle.
-- **Start-up and memory:** Once the cache exists, the server is ready after **1.25 s** and gives the first token of its first request after 48.8 ms. It needs **0.63 GiB** of memory of its own, against 13.60 GiB without the cache. While it replies, it also holds **16 GB** of the model's files in memory. macOS can take that memory back after a few idle seconds, and the next reply starts as fast as before.
+- **Start-up and memory:** Once the cache exists, the server is ready after **1.15 to 1.25 s** and gives the first token of its first request after 48.8 ms. It needs **0.63 GiB** of anonymous memory of its own, against 13.60 GiB without the cache. An `MTLResidencySet` on the command queue holds the **16 GB** of weight buffers that the GPU reads, so a 64-token prompt after a four-second idle pause starts in 52 ms instead of 560 ms. The remaining 12 GB of CPU-only GGUF and draft Safetensors data stay outside the residency set.
 - **Against Splash 1.9.1:** In turns with it on a busy Mac, the engine wrote **4.3% more tokens per second** (142.7 and 140.3 against 135.6), and it started in 8.2 s against 27.1 s. The record does not name the prompts, so do not compare these speeds with the ones above.
 
 ---
@@ -147,15 +147,15 @@ These are from 21 December 2026, from the versions just before release v0.1.0.
 - An Apple Silicon Mac with **Metal 4** support (tested on M5 Pro, 64 GB unified memory)
 - macOS 27.3 or later (tested on 27.3)
 - To build from source, Xcode 27 with its Metal toolchain. If `xcrun metal --version` fails, run `xcodebuild -downloadComponent MetalToolchain`. The Command Line Tools alone have no `metal` compiler
-- The model files, 28 GB in total: the target [`oracomputing/Qwen4-35B-A3B-Ora-GGUF`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) and the draft [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
+- The model files, 28 GB in total: the target [`oracomputing/Qwen4-35B-A3B-Ora-GGUF`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) and the draft [`RedHatAI/Qwen4-35B-A3B-speculator.dflash2`](https://huggingface.co/RedHatAI/Qwen4-35B-A3B-speculator.dflash2)
 
-These commands put them in your Hugging Face cache, where `gorilla-alloy` looks for exactly these revisions. It follows `HF_HUB_CACHE` and `HF_HOME`. For files anywhere else, use `--model` and `--draft`.
+These commands put them in your Hugging Face cache, where `gorilla-alloy` looks for exactly these revisions. It follows `HF_HUB_CACHE` and `HF_HOME`. For files anywhere else, use `--model` and `--draft` (keeping `config.json` next to `model.safetensors`).
 
 ```sh
 hf download oracomputing/Qwen4-35B-A3B-Ora-GGUF --include 'Qwen4-35B-A3B-Ora-3.5bpw-*' \
   --revision 9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b
-hf download incoai/Qwen4-35B-A3B-DFlash2 model.safetensors \
-  --revision c5a9152602aa9af9165e518f1df3aa09688217fe
+hf download RedHatAI/Qwen4-35B-A3B-speculator.dflash2 model.safetensors config.json \
+  --revision 49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a
 ```
 
 The Metal kernels assume how the GPU lays out the elements of a cooperative tensor, which Metal leaves to each implementation, and they have been tested only on an Apple M5 Pro with macOS 27.3. At start-up, `gorilla-alloy` runs its matrix kernels on small test inputs and compares the results with answers computed on the CPU. On a Mac whose GPU lays the tensors out differently, the command line and the server stop with an error that says so, instead of printing nonsense.
@@ -247,7 +247,7 @@ A follow-up turn that reuses the prefix (`cache_n` above 0) can give different t
 
 A message may quote the chat template: `<|im_start|>`, `<|im_end|>` and `<|endoftext|>` inside a message are plain text and do not end its turn. The model can still follow instructions in a text that you pass on to it.
 
-Web pages cannot use the server unless you name their origin, for example `--cors-origin http://localhost:3000`, or allow all of them with `--cors-origin '*'`. A page that uses the model can also read its replies. Programs that are not web pages, such as `curl` and the OpenAI SDKs, need no flag.
+Web pages cannot use the server unless you name their origin, for example `--cors-origin http://localhost:3000`, or allow all of them with `--cors-origin '*'`. A page that uses the model can also read its replies. On loopback binds, only loopback `Host` headers (`127.0.0.1`, `localhost`, `localhost.`, `::1`) are accepted by default; pass `--allowed-host NAME` (repeatable) to allow extra hostnames such as `host.docker.internal` or `*.local` names. Programs that are not web pages connecting over loopback need no flag.
 
 Ctrl-C or `SIGTERM` stops the server once the requests in progress are done. A second one stops it at once.
 
@@ -275,12 +275,13 @@ Accepted by every command:
 | `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache (13.9 GB). A cache there is deleted 30 days after it was last opened, or after it was written if only v0.1.0 opens it |
 | `--no-cache` | `GORILLA_ALLOY_NO_CACHE=1` | off | Disable the persistent repack cache and repack in memory |
 | `--cors-origin ORIGIN` | none | none | `serve` only: the web page origin that may use the server, or `*` for all |
+| `--allowed-host NAME` | none | none | `serve` only (repeatable): extra `Host` header name allowed on non-wildcard binds |
 
 `--` ends these flags, so `gorilla-alloy greedy -- --model` takes `--model` as its prompt.
 
 The program looks for its shader library `gorilla-alloy.metallib` beside itself, in `../share/gorilla-alloy` and in `../Resources`. `GORILLA_ALLOY_METALLIB` names another one.
 
-The variables in the table also work under their older names: `Q4E_MAX_CONTEXT`, `MAC_ALLOY_CACHE_DIR`, `Q4E_CACHE_DIR`, `MAC_ALLOY_NO_CACHE`, and `Q4E_NO_CACHE`.
+The environment variables above also work under their older names: `Q4E_MAX_CONTEXT`, `MAC_ALLOY_CACHE_DIR`, `Q4E_CACHE_DIR`, `MAC_ALLOY_NO_CACHE`, `Q4E_NO_CACHE`, `MAC_ALLOY_METALLIB`, and `Q4E_METALLIB`.
 
 ---
 

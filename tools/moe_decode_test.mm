@@ -145,19 +145,15 @@ int checkType(Gpu &gpu, const GgufModel &model, GgmlType ty, const char *label) 
   const uint64_t expP0 = uint64_t(N) * G * sp.p0Bytes;
   const uint64_t expP1 = sp.p1Bytes ? uint64_t(N) * G * sp.p1Bytes : 16;
   const uint64_t expMeta = uint64_t(N) * U * sp.metaBytes;
-  MoeNativePlanes planes;
-  planes.type = uint32_t(ty);
-  planes.K = K;
-  planes.N = N;
-  planes.p0 = gpu.alloc(expP0 * nSlots, "moe-dec-p0");
-  planes.p1 = gpu.alloc(expP1 * nSlots, "moe-dec-p1");
-  planes.meta = gpu.alloc(expMeta * nSlots, "moe-dec-meta");
+  const BufView p0 = gpu.alloc(expP0 * nSlots, "moe-dec-p0");
+  const BufView p1 = gpu.alloc(expP1 * nSlots, "moe-dec-p1");
+  const BufView meta = gpu.alloc(expMeta * nSlots, "moe-dec-meta");
   for (uint32_t s = 0; s < nSlots; ++s) {
     Tensor single = *found;
     if (single.dims.size() >= 3) single.dims[2] = 1;
     single.data = found->data + uint64_t(testExperts[s]) * found->rowBytes() * N;
-    repackMoeNativeRange(single, planes.p0.host + s * expP0, sp.p1Bytes ? planes.p1.host + s * expP1 : nullptr,
-                         planes.meta.host + s * expMeta, 0, 1);
+    repackMoeNativeRange(single, p0.host + s * expP0, sp.p1Bytes ? p1.host + s * expP1 : nullptr,
+                         meta.host + s * expMeta, 0, 1);
   }
 
   BufView out = gpu.alloc(uint64_t(N) * K * sizeof(_Float16), "moe-dec-out");
@@ -173,9 +169,9 @@ int checkType(Gpu &gpu, const GgufModel &model, GgmlType ty, const char *label) 
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce setComputePipelineState:gpu.pipeline(kernel)];
     [ce setTexture:gpu.grids() atIndex:0];
-    [ce setBuffer:planes.p0.buffer offset:planes.p0.offset atIndex:0];
-    [ce setBuffer:planes.p1.buffer offset:planes.p1.offset atIndex:1];
-    [ce setBuffer:planes.meta.buffer offset:planes.meta.offset atIndex:2];
+    [ce setBuffer:p0.buffer offset:p0.offset atIndex:0];
+    [ce setBuffer:p1.buffer offset:p1.offset atIndex:1];
+    [ce setBuffer:meta.buffer offset:meta.offset atIndex:2];
     [ce setBuffer:out.buffer offset:out.offset atIndex:3];
     [ce setBytes:dims length:sizeof(dims) atIndex:4];
     [ce dispatchThreadgroups:MTLSizeMake(K / 256, N, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
