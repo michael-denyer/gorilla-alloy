@@ -184,10 +184,12 @@ private:
         const std::string key = parseString();
         expect(':');
         JsonValue val = parseValue(depth + 1);
-        auto [it, inserted] = v.obj.emplace(key, std::move(val));
-        if (!inserted) {
+        auto it = v.obj.find(key);
+        if (it != v.obj.end()) {
           if (rejectDuplicateKeys_) throw std::runtime_error("duplicate JSON object key: " + key);
           it->second = std::move(val);
+        } else {
+          v.obj.emplace(key, std::move(val));
         }
         const char next = peek();
         if (next == ',') {
