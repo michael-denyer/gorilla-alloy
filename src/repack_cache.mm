@@ -106,8 +106,11 @@ void shaUpdatePackers(CC_SHA256_CTX &ctx) {
   update();
 }
 
-bool mkdirParents(const std::string &dir) {
-  if (dir.empty()) return false;
+bool mkdirParents(const std::string &dir, std::string &reason) {
+  if (dir.empty()) {
+    reason = "empty path";
+    return false;
+  }
   std::string cur;
   cur.reserve(dir.size());
   size_t i = 0;
@@ -121,14 +124,31 @@ bool mkdirParents(const std::string &dir) {
     if (end > i) {
       if (!cur.empty() && cur.back() != '/') cur.push_back('/');
       cur.append(dir, i, end - i);
-      if (::mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) return false;
+      if (::mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) {
+        reason = std::strerror(errno);
+        return false;
+      }
     }
     if (slash == std::string::npos) break;
     i = slash + 1;
   }
   struct stat st {};
-  if (::lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
-  if (st.st_uid != ::geteuid() || (st.st_mode & 0022) != 0) return false;
+  if (::stat(dir.c_str(), &st) != 0) {
+    reason = std::strerror(errno);
+    return false;
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    reason = "not a directory";
+    return false;
+  }
+  if (st.st_uid != ::geteuid()) {
+    reason = "directory is owned by another user";
+    return false;
+  }
+  if ((st.st_mode & 0002) != 0) {
+    reason = "directory is world-writable";
+    return false;
+  }
   return true;
 }
 
@@ -261,8 +281,8 @@ bool RepackCache::openAndValidate(const std::string &path, const std::array<uint
   if (fd < 0) return false;
 
   struct stat st {};
-  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < off_t(kPageSize) ||
-      (uint64_t(st.st_size) % kPageSize) != 0) {
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || (st.st_mode & 0022) != 0 ||
+      st.st_size < off_t(kPageSize) || (uint64_t(st.st_size) % kPageSize) != 0) {
     ::close(fd);
     return false;
   }
@@ -331,7 +351,7 @@ bool RepackCache::openAndValidate(const std::string &path, const std::array<uint
 }
 
 void RepackCache::removeStale(const std::string &cacheDir) {
-  static const std::regex ours("repack-v[0-9]+-[0-9a-f]{16}\\.bin(\\.tmp\\.([0-9]{1,9}))?");
+  static const std::regex ours("repack-v[0-9]+-[0-9a-f]{16}\\.bin(\\.tmp\\.([0-9]{1,9})(?:\\.[A-Za-z0-9]{6})?)?");
   DIR *dir = ::opendir(cacheDir.c_str());
   if (!dir) return;
   while (const dirent *entry = ::readdir(dir)) {
@@ -423,8 +443,9 @@ bool RepackCache::saveAtomic(const std::string &path, const std::array<uint8_t, 
                              const std::vector<WriteItem> &items, uint64_t *outBytesWritten) {
   if (path.empty() || items.size() > kMaxEntries) return false;
   const std::string dir = parentDir(path);
-  if (!mkdirParents(dir)) {
-    std::fprintf(stderr, "gorilla-alloy: repack cache: cannot create directory %s: %s\n", dir.c_str(), std::strerror(errno));
+  std::string dirErr;
+  if (!mkdirParents(dir, dirErr)) {
+    std::fprintf(stderr, "gorilla-alloy: repack cache: cannot create directory %s: %s\n", dir.c_str(), dirErr.c_str());
     return false;
   }
 
@@ -483,7 +504,7 @@ bool RepackCache::saveAtomic(const std::string &path, const std::array<uint8_t, 
   hdr.payloadOffset = payloadOffset;
   CC_SHA256(entries.empty() ? nullptr : entries.data(), CC_LONG(manifestBytes), hdr.manifestSha256);
 
-  std::string tmpPath = path + ".tmp.XXXXXX";
+  std::string tmpPath = path + ".tmp." + std::to_string(::getpid()) + ".XXXXXX";
   std::vector<char> tmpl(tmpPath.begin(), tmpPath.end());
   tmpl.push_back('\0');
   int fd = ::mkstemp(tmpl.data());

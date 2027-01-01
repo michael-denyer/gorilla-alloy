@@ -178,6 +178,7 @@ void checkFiles() {
   ::waitpid(gone, nullptr, 0);
   const std::string other = "repack-v1-0123456789abcdef.bin";
   const std::set<std::string> kept{name, "repack-v1-1111111111111111.bin", other + ".tmp." + std::to_string(::getppid()),
+                                   other + ".tmp." + std::to_string(::getppid()) + ".Xy98Zw",
                                    "repack-v1-short.bin", other + ".backup", "notes.txt"};
   for (const std::string &f : kept)
     if (f != name) writeFileBytes("a/b/" + f, "x", 1);
@@ -187,6 +188,7 @@ void checkFiles() {
   writeFileBytes("a/b/" + other, "x", 1);
   setAge("a/b/" + other, 31);
   writeFileBytes("a/b/" + other + ".tmp." + std::to_string(gone), "x", 1);
+  writeFileBytes("a/b/" + other + ".tmp." + std::to_string(gone) + ".Ab12Cd", "x", 1);
   setAge(cache, 31);
   {
     RepackCache rc; // opening a cache makes it recent
@@ -194,6 +196,22 @@ void checkFiles() {
   }
   RepackCache::removeStale("./a/b");
   if (filesIn("a/b") != kept) throw std::runtime_error("removeStale() removed or kept the wrong files");
+
+  // A group-writable or symlinked cache directory still saves.
+  if (::mkdir("grp", 0775) != 0 || ::chmod("grp", 0775) != 0 || ::symlink("grp", "link") != 0)
+    throw std::runtime_error("cannot make group-writable symlink dir");
+  const std::string linkCache = RepackCache::cacheFilePath("./link", fp);
+  if (!RepackCache::saveAtomic(linkCache, fp, {{"key", data.data(), data.size()}}))
+    throw std::runtime_error("a cache in symlinked 0775 dir was not written");
+  // A group-writable cache file is refused by openAndValidate().
+  ::chmod(linkCache.c_str(), 0664);
+  {
+    RepackCache rc;
+    if (rc.openAndValidate(linkCache, fp)) throw std::runtime_error("group-writable cache unexpectedly opened");
+  }
+  ::unlink(linkCache.c_str());
+  ::unlink("link");
+  ::rmdir("grp");
 
   for (const std::string &f : kept) ::unlink(("a/b/" + f).c_str());
   ::rmdir("a/b");

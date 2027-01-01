@@ -56,4 +56,4 @@ jobs:
           tar -xzf "$tmp/arbitre.tar.gz" -C "$tmp" arbitre
           install -m 0755 "$tmp/arbitre" /usr/local/bin/arbitre
       - name: Run arbitre
-        run: arbitre --format github
+        run: arbitre --strict-exit --format github

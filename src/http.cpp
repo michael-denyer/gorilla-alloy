@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -15,6 +16,42 @@
 #include <stdexcept>
 
 namespace q4e {
+
+bool isLoopbackHost(const std::string &host) {
+  const std::string h = toLowerAscii(host);
+  return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]";
+}
+
+std::string stripHostPort(const std::string &raw) {
+  if (raw.empty()) return "";
+  if (raw[0] == '[') {
+    const size_t close = raw.find(']');
+    if (close == std::string::npos) return "";
+    if (close + 1 < raw.size() && raw[close + 1] != ':') return "";
+    return toLowerAscii(raw.substr(1, close - 1));
+  }
+  const size_t colon = raw.find(':');
+  if (colon != std::string::npos) {
+    if (raw.find(':', colon + 1) != std::string::npos) return toLowerAscii(raw);
+    return toLowerAscii(raw.substr(0, colon));
+  }
+  return toLowerAscii(raw);
+}
+
+bool isAllowedHost(const std::string &hostHeader, const std::string &bindHost,
+                   const std::vector<std::string> &allowedHosts) {
+  if (bindHost.empty() || bindHost == "0.0.0.0" || bindHost == "::") return true;
+  const std::string h = stripHostPort(hostHeader);
+  if (h.empty()) return false;
+  if (h == stripHostPort(bindHost)) return true;
+  if (isLoopbackHost(bindHost) && (h == "127.0.0.1" || h == "localhost" || h == "localhost." || h == "::1"))
+    return true;
+  for (const std::string &entry : allowedHosts) {
+    const std::string allowed = stripHostPort(entry);
+    if (!allowed.empty() && h == allowed) return true;
+  }
+  return false;
+}
 
 std::string corsHeadersFor(const std::string &origin) {
   if (origin.empty()) return "";
@@ -284,8 +321,10 @@ bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
   if (auto it = req.headers.find("expect"); it != req.headers.end() && toLowerAscii(it->second) == "100-continue") {
     if (!sendAll(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return refuse(err, 400, "client closed before request body");
   }
+  const int64_t bodySec = std::max<int64_t>(kIoTimeoutSec, int64_t(contentLength / (128 * 1024)));
+  const auto bodyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(bodySec);
   while (raw.size() < bodyStart + contentLength) {
-    if (!readSome(fd, raw, deadline)) return refuse(err, 400, "unexpected EOF while reading request body");
+    if (!readSome(fd, raw, bodyDeadline)) return refuse(err, 400, "unexpected EOF while reading request body");
   }
   req.body = raw.substr(bodyStart, contentLength);
   return true;

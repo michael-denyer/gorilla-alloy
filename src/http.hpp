@@ -5,12 +5,19 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace q4e {
 
 inline constexpr size_t kMaxHeaderBytes = 64 * 1024;
 inline constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
-inline constexpr int kIoTimeoutSec = 30; // without progress by the client; not applied while generating
+inline constexpr int kIoTimeoutSec = 30; // base timeout for headers and sends; body scales with Content-Length
+
+// Host header validation helpers for loopback / explicit --allowed-host checks.
+bool isLoopbackHost(const std::string &host);
+std::string stripHostPort(const std::string &raw);
+bool isAllowedHost(const std::string &hostHeader, const std::string &bindHost,
+                   const std::vector<std::string> &allowedHosts = {});
 
 // CORS response header lines (each ending in \r\n) for a configured allowed origin.
 std::string corsHeadersFor(const std::string &origin);

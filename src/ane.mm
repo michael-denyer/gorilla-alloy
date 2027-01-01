@@ -245,6 +245,13 @@ Program::Program(const std::string &mil, const std::vector<uint8_t> &weights) : 
       }
     }
   } catch (...) {
+    if (impl_ && impl_->loaded) {
+      @autoreleasepool {
+        NSError *err = nil;
+        [api().client unloadModel:impl_->model options:@{} qos:kQos error:&err];
+      }
+      impl_->loaded = false;
+    }
     impl_.reset();
     throw;
   }

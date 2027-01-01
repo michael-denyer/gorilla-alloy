@@ -130,7 +130,7 @@ int usage() {
   std::fprintf(stderr,
                "usage:\n"
                "  gorilla-alloy tokenize TEXT          print token ids\n"
-               "  gorilla-alloy bandwidth [GiB]        measure GPU streaming-read bandwidth\n"
+               "  gorilla-alloy bandwidth [GiB]        measure GPU streaming-read bandwidth (up to 16 GiB)\n"
                "  gorilla-alloy greedy TEXT [N] [--temperature T] [--top-k K] [--top-p P] [--min-p M] [--seed S]\n"
                "                             chat prompt, greedy (or sampled if T > 0) decode of N tokens on the GPU\n"
                "  gorilla-alloy ref-greedy TEXT [N]    the same on the slow CPU reference\n"
@@ -146,9 +146,10 @@ int usage() {
                "                             (default tools/bench_prompts.json); --nonce-seed N repeats the tag\n"
                "                             before each prompt (unlike --seed, which sets sampling only)\n"
                "  gorilla-alloy serve [--host 127.0.0.1] [--port 8123] [--rows R] [--lookup-rows N]\n"
-               "            [--cors-origin ORIGIN]\n"
+               "            [--cors-origin ORIGIN] [--allowed-host NAME]\n"
                "                             OpenAI-compatible HTTP/1.1 server; web pages may use it only from\n"
-               "                             ORIGIN, such as http://localhost:3000, or '*' for any\n"
+               "                             ORIGIN, such as http://localhost:3000, or '*' for any; repeat\n"
+               "                             --allowed-host to accept extra Host names on loopback binds\n"
                "  Flags of every command:\n"
                "    --model PATH             target GGUF, its first shard (default: in the Hugging Face cache)\n"
                "    --draft PATH             draft safetensors file (default: in the Hugging Face cache)\n"
@@ -376,6 +377,8 @@ int serve(const GlobalFlags &g, const char *argv0, int argc, char **argv) {
     else if (flag == "--cors-origin") {
       o.corsOrigin = value();
       if (o.corsOrigin.ends_with('/')) o.corsOrigin.pop_back();
+    } else if (flag == "--allowed-host") {
+      o.allowedHosts.push_back(value());
     } else
       throw std::runtime_error("serve: unknown flag " + flag);
   }

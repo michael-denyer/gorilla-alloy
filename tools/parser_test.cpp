@@ -349,7 +349,7 @@ void draftConfigCases() {
   // Unreadable path (directory) and dangling symlink must throw instead of falling back to defaults.
   ::unlink(cfgPath.c_str());
   if (::mkdir(cfgPath.c_str(), 0700) != 0) std::abort();
-  check("draft config: directory config.json", outcome([&] { (void)loadDraftConfig(weights); }), "cannot read");
+  check("draft config: directory config.json", outcome([&] { (void)loadDraftConfig(weights); }), "regular file");
   ::rmdir(cfgPath.c_str());
   if (::symlink((dir + "/missing.json").c_str(), cfgPath.c_str()) != 0) std::abort();
   check("draft config: dangling symlink config.json", outcome([&] { (void)loadDraftConfig(weights); }),

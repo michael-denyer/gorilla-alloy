@@ -137,7 +137,7 @@ FUZZ_SMOKE_RUNS ?= 5000
 FUZZ_DIR := $(BUILD)/fuzz
 FUZZ_TARGETS := fuzz_gguf fuzz_safetensors fuzz_draft_config fuzz_chat fuzz_tokenizer fuzz_vocabulary fuzz_server
 FUZZ_SRC := src/gguf.cpp src/safetensors.cpp src/draft_config.cpp src/tokenizer.cpp src/json.cpp src/http.cpp src/sampling_cpu.cpp
-FUZZ_FLAGS := $(CXXFLAGS) -O1 -fno-omit-frame-pointer -include fuzz/memory_file.hpp \
+FUZZ_FLAGS := $(CXXFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O1 -fno-omit-frame-pointer -include fuzz/memory_file.hpp \
               -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all
 .PHONY: fuzz fuzz-seeds fuzz-smoke $(FUZZ_TARGETS)
 

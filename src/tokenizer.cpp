@@ -198,7 +198,7 @@ void Tokenizer::encodeWord(const std::string &word, std::vector<uint32_t> &out) 
   }
   // A part is named by its offset in `mapped`. A merge moves the left part's end and
   // removes the right part by setting its end to 0.
-  if (mapped.size() > UINT32_MAX) throw std::runtime_error("tokenizer word exceeds maximum length");
+  if (mapped.size() >= UINT32_MAX) throw std::runtime_error("tokenizer word exceeds maximum length");
   const uint32_t size = uint32_t(mapped.size());
   std::vector<uint32_t> end(size), previous(size + 1);
   uint32_t at = 0;

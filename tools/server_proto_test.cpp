@@ -775,6 +775,48 @@ void testSecurityHardening() {
   check("sec:http-extra-reqline-token",
         hdrErr("GET /health HTTP/1.1 EXTRA\r\nHost: localhost"),
         "expected extra request-line token to fail with 400");
+
+  // Host header parsing and allowlist checks.
+  check("sec:strip-host-port", q4e::stripHostPort("127.0.0.1:8123") == "127.0.0.1", "IPv4 with port");
+  check("sec:strip-host-port", q4e::stripHostPort("LOCALHOST:8123") == "localhost", "uppercase hostname with port");
+  check("sec:strip-host-port", q4e::stripHostPort("[::1]:8123") == "::1", "bracketed IPv6 with port");
+  check("sec:strip-host-port", q4e::stripHostPort("[::1]") == "::1", "bracketed IPv6 without port");
+  check("sec:strip-host-port", q4e::stripHostPort("::1") == "::1", "bare IPv6");
+  check("sec:strip-host-port", q4e::stripHostPort("[::1").empty(), "unclosed IPv6 bracket");
+  check("sec:strip-host-port", q4e::stripHostPort("[::1]evil").empty(), "trailing garbage after IPv6 bracket");
+  check("sec:strip-host-port", q4e::stripHostPort("").empty(), "empty host");
+
+  // Default loopback bind allows loopback variants and rejects others.
+  for (const char *h : {"127.0.0.1", "127.0.0.1:8123", "localhost", "LOCALHOST:8123", "localhost.", "[::1]", "[::1]:8123", "::1"})
+    check("sec:allowed-host-loopback", q4e::isAllowedHost(h, "127.0.0.1"), std::string("loopback should allow ") + h);
+  for (const char *h : {"evil.example", "127.0.0.2", "host.docker.internal", "macbook.local", "", "[::1", "[::1]evil"})
+    check("sec:allowed-host-loopback-reject", !q4e::isAllowedHost(h, "127.0.0.1"), std::string("loopback should reject ") + h);
+
+  // Bracketed IPv6 loopback bind behaves the same.
+  check("sec:allowed-host-ipv6-bind", q4e::isAllowedHost("[::1]:8123", "[::1]"), "bracketed IPv6 bind");
+  check("sec:allowed-host-ipv6-bind", q4e::isAllowedHost("localhost:8123", "::1"), "IPv6 loopback accepts localhost");
+
+  // Explicit --allowed-host allowlist.
+  const std::vector<std::string> extra = {"host.docker.internal", "MyMac.local:8123"};
+  check("sec:allowed-host-extra", q4e::isAllowedHost("host.docker.internal:8123", "127.0.0.1", extra),
+        "allowed-host with port");
+  check("sec:allowed-host-extra", q4e::isAllowedHost("HOST.DOCKER.INTERNAL", "127.0.0.1", extra),
+        "allowed-host case-insensitive");
+  check("sec:allowed-host-extra", q4e::isAllowedHost("mymac.local", "127.0.0.1", extra),
+        "allowed-host entry with port");
+  check("sec:allowed-host-extra", !q4e::isAllowedHost("other.local", "127.0.0.1", extra),
+        "unlisted host still rejected");
+
+  // Wildcard binds disable Host restriction.
+  for (const char *bind : {"0.0.0.0", "::", ""})
+    check("sec:allowed-host-wildcard", q4e::isAllowedHost("evil.example", bind), std::string("wildcard bind ") + bind);
+
+  // Non-loopback specific bind accepts only itself and explicit allowedHosts.
+  check("sec:allowed-host-specific", q4e::isAllowedHost("192.168.1.5:8123", "192.168.1.5"), "specific bind self");
+  check("sec:allowed-host-specific", !q4e::isAllowedHost("localhost:8123", "192.168.1.5"),
+        "specific bind rejects localhost");
+  check("sec:allowed-host-specific", q4e::isAllowedHost("host.docker.internal", "192.168.1.5", extra),
+        "specific bind accepts allowed-host");
 }
 
 } // namespace

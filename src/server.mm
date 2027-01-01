@@ -38,36 +38,9 @@
 namespace q4e {
 namespace {
 
-constexpr int kMaxActiveConns = 16;
+constexpr int kMaxActiveConns = 64;
+constexpr int kMaxGenConns = 16;
 constexpr size_t kMaxPromptBytes = 4 * 1024 * 1024;
-
-bool isLoopbackHost(const std::string &host) {
-  const std::string h = toLowerAscii(host);
-  return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]";
-}
-
-std::string stripHostPort(const std::string &raw) {
-  if (raw.empty()) return "";
-  if (raw[0] == '[') {
-    const size_t close = raw.find(']');
-    if (close == std::string::npos) return "";
-    return toLowerAscii(raw.substr(1, close - 1));
-  }
-  const size_t colon = raw.find(':');
-  if (colon != std::string::npos) {
-    if (raw.find(':', colon + 1) != std::string::npos) return toLowerAscii(raw);
-    return toLowerAscii(raw.substr(0, colon));
-  }
-  return toLowerAscii(raw);
-}
-
-bool isAllowedHost(const std::string &hostHeader, const std::string &bindHost) {
-  if (bindHost.empty() || bindHost == "0.0.0.0" || bindHost == "::") return true;
-  const std::string h = stripHostPort(hostHeader);
-  if (h.empty()) return false;
-  if (h == toLowerAscii(bindHost)) return true;
-  return isLoopbackHost(bindHost) && (h == "127.0.0.1" || h == "localhost" || h == "::1");
-}
 
 volatile sig_atomic_t gStopRequested = 0;
 
@@ -106,7 +79,7 @@ struct ServerState {
   std::atomic<bool> ready{false};
   std::atomic<bool> loadFailed{false};
 
-  std::mutex inferMutex;
+  std::timed_mutex inferMutex;
   std::unique_ptr<Safetensors> draftWeights;
   std::unique_ptr<Engine> engine;
   std::unique_ptr<DraftModel> draft;
@@ -118,6 +91,27 @@ struct ServerState {
   std::mutex connMutex;
   std::condition_variable connCv;
   int activeConns = 0;
+  int activeGenConns = 0;
+};
+
+struct GenSlot {
+  ServerState &st;
+  bool held = false;
+
+  bool tryAcquire() {
+    std::lock_guard<std::mutex> lock(st.connMutex);
+    if (st.activeGenConns >= kMaxGenConns) return false;
+    ++st.activeGenConns;
+    held = true;
+    return true;
+  }
+
+  ~GenSlot() {
+    if (held) {
+      std::lock_guard<std::mutex> lock(st.connMutex);
+      --st.activeGenConns;
+    }
+  }
 };
 
 std::string makeRequestId(uint64_t seq) {
@@ -182,12 +176,21 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     const uint32_t maxAvail = st.engine->maxContext() - uint32_t(promptIds.size()) - Engine::kMaxRows;
     const uint32_t effectiveMax = std::min(req.maxTokens, maxAvail);
 
+    GenSlot genSlot{st};
+    if (!genSlot.tryAcquire()) {
+      sendError(fd, 503, "service_unavailable", "too many concurrent generation requests", st.corsHeaders);
+      return;
+    }
+
     if (!sendAll(fd, reply.start())) return;
 
     // Other requests wait while this one holds the model, so nothing below waits for the
-    // client until the lock is released.
-    std::unique_lock<std::mutex> lock(st.inferMutex);
-    if (clientGone(fd)) return;
+    // client until the lock is released. Poll briefly so dead queued clients drop their slot.
+    std::unique_lock<std::timed_mutex> lock(st.inferMutex, std::defer_lock);
+    while (!lock.try_lock_for(std::chrono::milliseconds(50))) {
+      if (clientGone(fd) || gStopRequested) return;
+    }
+    if (clientGone(fd) || gStopRequested) return;
 
     SendQueue unsent;
     bool clientDisconnected = false;
@@ -245,7 +248,8 @@ void handleClient(ServerState &st, int fd) {
   if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK); // for sendReady()
 
   // Reject unexpected Host headers (mitigates DNS rebinding on same-origin GET endpoints).
-  if (const auto it = req.headers.find("host"); it != req.headers.end() && !isAllowedHost(it->second, st.opts.host)) {
+  if (const auto it = req.headers.find("host");
+      it != req.headers.end() && !isAllowedHost(it->second, st.opts.host, st.opts.allowedHosts)) {
     sendError(fd, 403, "invalid_request_error", "disallowed Host header", st.corsHeaders);
     return;
   }
@@ -357,7 +361,7 @@ int runServer(const ServerOptions &options) {
         auto tok = std::make_unique<Tokenizer>(eng->model());
         se->warmup(options.policy);
         {
-          std::lock_guard<std::mutex> lock(st.inferMutex);
+          std::lock_guard<std::timed_mutex> lock(st.inferMutex);
           st.draftWeights = std::move(dw);
           st.engine = std::move(eng);
           st.draft = std::move(dr);
