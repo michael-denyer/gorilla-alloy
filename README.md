@@ -147,15 +147,15 @@ These are from 21 December 2026, from the versions just before release v0.1.0.
 - An Apple Silicon Mac with **Metal 4** support (tested on M5 Pro, 64 GB unified memory)
 - macOS 27.3 or later (tested on 27.3)
 - To build from source, Xcode 27 with its Metal toolchain. If `xcrun metal --version` fails, run `xcodebuild -downloadComponent MetalToolchain`. The Command Line Tools alone have no `metal` compiler
-- The model files, 28 GB in total: the target [`oracomputing/Qwen4-35B-A3B-Ora-GGUF`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) and the draft [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
+- The model files, 28 GB in total: the target [`oracomputing/Qwen4-35B-A3B-Ora-GGUF`](https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF) and the draft [`RedHatAI/Qwen4-35B-A3B-speculator.dflash2`](https://huggingface.co/RedHatAI/Qwen4-35B-A3B-speculator.dflash2)
 
-These commands put them in your Hugging Face cache, where `gorilla-alloy` looks for exactly these revisions. It follows `HF_HUB_CACHE` and `HF_HOME`. For files anywhere else, use `--model` and `--draft`.
+These commands put them in your Hugging Face cache, where `gorilla-alloy` looks for exactly these revisions. It follows `HF_HUB_CACHE` and `HF_HOME`. For files anywhere else, use `--model` and `--draft` (keeping `config.json` next to `model.safetensors`).
 
 ```sh
 hf download oracomputing/Qwen4-35B-A3B-Ora-GGUF --include 'Qwen4-35B-A3B-Ora-3.5bpw-*' \
   --revision 9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b
-hf download incoai/Qwen4-35B-A3B-DFlash2 model.safetensors \
-  --revision c5a9152602aa9af9165e518f1df3aa09688217fe
+hf download RedHatAI/Qwen4-35B-A3B-speculator.dflash2 model.safetensors config.json \
+  --revision 49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a
 ```
 
 The Metal kernels assume how the GPU lays out the elements of a cooperative tensor, which Metal leaves to each implementation, and they have been tested only on an Apple M5 Pro with macOS 27.3. At start-up, `gorilla-alloy` runs its matrix kernels on small test inputs and compares the results with answers computed on the CPU. On a Mac whose GPU lays the tensors out differently, the command line and the server stop with an error that says so, instead of printing nonsense.

@@ -38,8 +38,8 @@ const char *kDefaultGguf =
     "/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/snapshots/"
     "9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b/Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf";
 
-const char *kDefaultDraft = "/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/"
-                            "c5a9152602aa9af9165e518f1df3aa09688217fe/model.safetensors";
+const char *kDefaultDraft = "/models--RedHatAI--Qwen4-35B-A3B-speculator.dflash2/snapshots/"
+                            "49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a/model.safetensors";
 
 // All of `text` as a finite number.
 template <class T> T number(const std::string &name, const std::string &text) {

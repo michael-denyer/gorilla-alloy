@@ -11,7 +11,7 @@ Decode Qwen4-35B-A3B from `oracomputing/Qwen4-35B-A3B-Ora-GGUF:3.5bpw` at 300 to
 - Every FFN is a 256-expert MoE (8 routed, intermediate 512) plus a shared expert.
 - Layer 1 adds a hashed 2/3-gram embedding (PLE): 16 heads gather rows of a 160M-row IQ4_NL table (11.5 GB). The CPU copies the rows a step needs (`Engine::pleLookUp`), because Metal keeps every buffer a step uses in memory as a whole.
 - Full-attention layers carry a QSA sparse-attention indexer. It only selects blocks once the context passes 512 blocks of 4 tokens.
-- `blk.40` is an MTP (next-n) head. The DFlash2 draft (`incoai/Qwen4-35B-A3B-DFlash2`, BF16, 790 MB) is the speculative drafter splash uses.
+- `blk.40` is an MTP (next-n) head. The default speculative drafter is `RedHatAI/Qwen4-35B-A3B-speculator.dflash2` (BF16, 885 MB, `head_dim = 256`, non-causal block); `incoai/Qwen4-35B-A3B-DFlash2` (BF16, 790 MB, `head_dim = 128`, causal block) is also supported via sibling `config.json`.
 - Weight types: IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S for experts; IQ4_XS, Q4_K, Q5_K, Q6_K and Q8_0 for dense matrices; BF16 and F32 for small tensors.
 
 ## Bytes read per step

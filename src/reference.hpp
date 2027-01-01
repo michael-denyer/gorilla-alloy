@@ -53,7 +53,8 @@ public:
   std::vector<KvState> kv;
   Vec pleHist; // [9][8192], [8] the latest
   std::vector<uint32_t> tokens;
-  // The last step's draft features: the mixer-mix inputs of layers 20, 24, 28, 32, 36.
+  // The last step's draft features: mixer-mix inputs of captureLayers.
+  std::array<uint32_t, 5> captureLayers = {20, 24, 28, 32, 36};
   Vec captures; // [5][2048]
   mutable std::vector<uint8_t> routes = std::vector<uint8_t>(40 * 8); // last step's experts, [layer][8]
   // When set, layer L routes to pinnedRoutes[L * 8 .. L * 8 + 8) in that rank

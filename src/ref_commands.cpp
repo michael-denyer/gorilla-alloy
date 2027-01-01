@@ -92,6 +92,7 @@ int refSpec(const std::string &modelPath, const std::string &draftPath, const st
   ref::Model target(model);
   Safetensors weights(draftPath);
   ref::Draft draft(weights, model);
+  target.captureLayers = draft.captureLayers();
   const auto prompt = chatTokens(tok, text);
   const auto argmax = [](const ref::Vec &l) { return uint32_t(std::max_element(l.begin(), l.end()) - l.begin()); };
   const auto feed = [&](uint32_t t) {
@@ -266,6 +267,7 @@ int refDraftEval(const std::string &modelPath, const std::string &draftPath, con
   ref::Model target(model);
   Safetensors weights(draftPath);
   ref::Draft draft(weights, model);
+  target.captureLayers = draft.captureLayers();
   std::vector<uint32_t> seq = chatTokens(tok, text);
   const size_t promptLen = seq.size();
   std::vector<std::vector<float>> caps;

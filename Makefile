@@ -20,7 +20,7 @@ KERNELS := $(wildcard kernels/*.metal)
 KERNEL_HEADERS := $(wildcard kernels/*.h) src/quant_tables.h src/types.h src/kernel_args.h
 AIR := $(patsubst kernels/%.metal,$(BUILD)/%.air,$(KERNELS))
 GGUF := $(HOME)/.cache/huggingface/hub/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/snapshots/9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b/Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf
-DRAFT := $(HOME)/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe/model.safetensors
+DRAFT := $(HOME)/.cache/huggingface/hub/models--RedHatAI--Qwen4-35B-A3B-speculator.dflash2/snapshots/49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a/model.safetensors
 
 .PHONY: all test test-full install dmg release-tarball clean
 all: $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib
