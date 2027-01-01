@@ -5,6 +5,8 @@
 #include "../kernels/prefill_args.h"
 #include "types.h"
 
+static_assert(q4e::Prefill::kMaxChunk == kPrefillMaxChunk, "Prefill::kMaxChunk must match kPrefillMaxChunk");
+
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -627,7 +629,7 @@ void Prefill::ingestChunk(Encoder &enc, uint32_t pos0, uint32_t rows, uint32_t c
     moe(enc, L, rows, fuseCombHc);
     prevCombFused = fuseCombHc;
     if (L == 0) enc.dispatchThreads("prefill_hc_combine", {streams_, branchBf_, w1_}, sz(2048, rows), sz(256, 1));
-    if (L == 1 || L == 20) enc.flush();
+    if (L == 1 || (L == 20 && rows > 256u)) enc.flush();
   }
   if (allRowsHead) {
     hcNorm(enc, eng_.finalHyper, rows, true, w1_, w0_);
@@ -717,10 +719,12 @@ std::optional<uint32_t> Prefill::ingest(const uint32_t *tokens, uint32_t count, 
     const uint32_t rows = isFinal ? (count - pos0) : (baseChunk + (c < extra ? extraStep : 0u));
     const bool needCaptures = bool(onCaptures) && (pos0 + rows + 2048u > count);
     if (beforeChunk && !beforeChunk()) return std::nullopt;
-    Encoder enc(eng_);
-    ingestChunk(enc, pos0, rows, convInHalf, initHalf, isFinal, needCaptures, false, logits);
-    if (onCaptures) onCaptures(enc, captures_, rows);
-    enc.finish();
+    @autoreleasepool {
+      Encoder enc(eng_);
+      ingestChunk(enc, pos0, rows, convInHalf, initHalf, isFinal, needCaptures, false, logits);
+      if (onCaptures) onCaptures(enc, captures_, rows);
+      enc.finish();
+    }
     pos0 += rows;
     convInHalf ^= 1u;
   }

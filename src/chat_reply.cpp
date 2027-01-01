@@ -66,7 +66,8 @@ size_t findStopMatch(const std::string &buf, const std::vector<std::string> &sto
 ChatReply::ChatReply(const ChatRequest &request, const std::string &id, int64_t created, std::string extraHeaders)
     : stream_(request.stream), stop_(request.stop), extraHeaders_(std::move(extraHeaders)),
       thinking_(request.reasoningEffort != "off") {
-  for (const std::string &s : stop_) held_ = std::max(held_, s.size() - 1);
+  for (const std::string &s : stop_)
+    if (!s.empty()) held_ = std::max(held_, s.size() - 1);
   head_ = "{\"id\":" + jsonEscape(id) +
           ",\"object\":" + (stream_ ? "\"chat.completion.chunk\"" : "\"chat.completion\"") +
           ",\"created\":" + std::to_string(created) +
@@ -110,7 +111,7 @@ std::string ChatReply::add(const std::string &token) {
     return bytes;
   }
   if (pending_.size() <= held_) return "";
-  return take(completeUtf8Prefix(pending_.substr(0, pending_.size() - held_)));
+  return take(completeUtf8Prefix(std::string_view(pending_.data(), pending_.size() - held_)));
 }
 
 std::string ChatReply::finish(const GenerationStats &stats) {

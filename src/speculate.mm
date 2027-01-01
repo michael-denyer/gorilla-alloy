@@ -69,7 +69,8 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   }
   uint32_t next = 0;
   LookupIndex lookup;
-  lookup.append(prompt);
+  const bool useLookup = policy.lookupRows > 0 && policy.rows > 0;
+  if (useLookup) lookup.append(prompt);
   if (usePrefill) {
     const uint32_t promptLen = uint32_t(prompt.size());
     const auto first = prefill_->ingest(
@@ -116,8 +117,9 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     st.cancelled = !emit(token);
     done = ++st.generated >= maxTokens || st.cancelled;
   };
+  if (next >= Engine::kVocab) next = 0;
   put(next);
-  lookup.append(next);
+  if (useLookup) lookup.append(next);
   st.firstEmission = st.generated;
 
   // Each cycle verifies a tree of the draft's proposal in one step of the target and commits the
@@ -127,13 +129,11 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
   // single-token RNG skips are preserved.
   const bool batchSample = sampleMode && Sampler::canBatchSample(sampling, Engine::kVocab);
   const bool batchExtract = sampleMode && Sampler::canBatchExtract(sampling, Engine::kVocab);
-  while (!done && target_.position() + Engine::kMaxRows <= target_.maxContext()) {
+  while (!done && target_.position() + Engine::kMaxRows <= target_.maxContext()) @autoreleasepool {
     const auto c0 = Clock::now();
     const DraftModel::Lattice lat = draft_.propose(next);
     const auto c1 = Clock::now();
-    const LookupMatch match = (policy.lookupRows > 0 && policy.rows > 0)
-                                  ? lookup.proposals(std::min(policy.lookupRows, policy.rows))
-                                  : LookupMatch{};
+    const LookupMatch match = useLookup ? lookup.proposals(std::min(policy.lookupRows, policy.rows)) : LookupMatch{};
     // All rows of a step use the same kind of attention. A tree with rows on both sides of the position where plain
     // decoding changes from dense to sparse attention would round its first rows in another way than plain decoding.
     static_assert(kVerifyQsaThreshold == kQsaThreshold);
@@ -194,10 +194,12 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     std::vector<uint32_t> emitted;
     emitted.reserve(path.size());
     for (size_t d = 1; d < path.size(); ++d) emitted.push_back(tree.tokens[path[d]]);
-    emitted.push_back(next = following);
+    emitted.push_back(next = (following < Engine::kVocab ? following : 0u));
     for (const uint32_t token : emitted) put(token);
-    observeLookup(lat, tree, match, emitted, lookupAcceptance_);
-    lookup.append(emitted);
+    if (useLookup) {
+      observeLookup(lat, tree, match, emitted, lookupAcceptance_);
+      lookup.append(emitted);
+    }
   }
   st.decode = seconds(t1, Clock::now());
   draft_.finish(); // the last rows' context, or a proposal that no cycle uses

@@ -116,7 +116,7 @@ VerifyTree buildVerify(const Lattice &l, uint32_t anchor, const LookupMatch &mat
     for (auto it = entries.begin(); it != entries.end(); ++it)
       if (it->estimate > best->estimate) best = it;
     const Entry e = *best;
-    if (e.estimate < policy.leastEstimate) break;
+    if (!(e.estimate >= policy.leastEstimate)) break;
     entries.erase(best);
 
     // Deduplicate: a lookup token and a draft candidate can propose the same (parent, token).

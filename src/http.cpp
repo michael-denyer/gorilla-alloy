@@ -24,15 +24,28 @@ bool isLoopbackHost(const std::string &host) {
 
 std::string stripHostPort(const std::string &raw) {
   if (raw.empty()) return "";
+  auto validPort = [](std::string_view p) {
+    if (p.empty()) return true;
+    if (p.size() > 5) return false;
+    uint32_t v = 0;
+    for (char c : p) {
+      if (c < '0' || c > '9') return false;
+      v = v * 10 + uint32_t(c - '0');
+    }
+    return v >= 1 && v <= 65535;
+  };
   if (raw[0] == '[') {
     const size_t close = raw.find(']');
     if (close == std::string::npos) return "";
-    if (close + 1 < raw.size() && raw[close + 1] != ':') return "";
+    if (close + 1 < raw.size()) {
+      if (raw[close + 1] != ':' || !validPort(std::string_view(raw).substr(close + 2))) return "";
+    }
     return toLowerAscii(raw.substr(1, close - 1));
   }
   const size_t colon = raw.find(':');
   if (colon != std::string::npos) {
     if (raw.find(':', colon + 1) != std::string::npos) return toLowerAscii(raw);
+    if (!validPort(std::string_view(raw).substr(colon + 1))) return "";
     return toLowerAscii(raw.substr(0, colon));
   }
   return toLowerAscii(raw);
@@ -40,11 +53,13 @@ std::string stripHostPort(const std::string &raw) {
 
 bool isAllowedHost(const std::string &hostHeader, const std::string &bindHost,
                    const std::vector<std::string> &allowedHosts) {
-  if (bindHost.empty() || bindHost == "0.0.0.0" || bindHost == "::") return true;
+  const bool wildcard = bindHost.empty() || bindHost == "0.0.0.0" || bindHost == "::";
+  if (wildcard && allowedHosts.empty()) return true;
   const std::string h = stripHostPort(hostHeader);
   if (h.empty()) return false;
   if (h == stripHostPort(bindHost)) return true;
-  if (isLoopbackHost(bindHost) && (h == "127.0.0.1" || h == "localhost" || h == "localhost." || h == "::1"))
+  if ((wildcard || isLoopbackHost(bindHost)) &&
+      (h == "127.0.0.1" || h == "localhost" || h == "localhost." || h == "::1"))
     return true;
   for (const std::string &entry : allowedHosts) {
     const std::string allowed = stripHostPort(entry);
@@ -141,6 +156,8 @@ bool readSome(int fd, std::string &buf, std::chrono::steady_clock::time_point de
 }
 
 bool sendAll(int fd, const char *data, size_t len) {
+  const int64_t deadlineSec = int64_t(kIoTimeoutSec) * 4 + int64_t(len / (16 * 1024));
+  const auto hardDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(deadlineSec);
   size_t sent = 0;
   while (sent < len) {
     const ssize_t n = ::send(fd, data + sent, len - sent, 0);
@@ -150,8 +167,12 @@ bool sendAll(int fd, const char *data, size_t len) {
     }
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && errno == EAGAIN) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= hardDeadline) return false;
+      const auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(hardDeadline - now).count();
+      const int waitMs = int(std::min<int64_t>(kIoTimeoutSec * 1000, std::max<int64_t>(1, remMs)));
       struct pollfd pfd {fd, POLLOUT, 0};
-      const int ready = ::poll(&pfd, 1, kIoTimeoutSec * 1000);
+      const int ready = ::poll(&pfd, 1, waitMs);
       if (ready > 0 || (ready < 0 && errno == EINTR)) continue;
     }
     return false;
@@ -197,6 +218,8 @@ bool parseHttpRequestHeader(const std::string &headerBlock, HttpRequest &req, Ht
       const std::string rawName = line.substr(0, colon);
       if (!isValidToken(rawName)) return refuse(err, 400, "invalid HTTP header name");
       const std::string name = toLowerAscii(rawName), value = trimAscii(line.substr(colon + 1));
+      if (name == "host" && req.headers.contains(name))
+        return refuse(err, 400, "duplicate Host header");
       if (name == "content-length" && req.headers.contains(name) && req.headers[name] != value)
         return refuse(err, 400, "conflicting Content-Length headers");
       if (name == "transfer-encoding" && req.headers.contains(name))
@@ -229,7 +252,31 @@ bool decodeChunkedBody(std::string &raw, size_t pos, std::string &out, HttpError
     uint64_t chunkSize = 0;
     if (!parseSize(sizeLine, 16, chunkSize)) return refuse(err, 400, "invalid chunk size");
     pos = crlf + 2;
-    if (chunkSize == 0) return true;
+    if (chunkSize == 0) {
+      size_t trailerBytes = 0;
+      for (;;) {
+        size_t lineEnd;
+        while ((lineEnd = raw.find("\r\n", pos)) == std::string::npos) {
+          const size_t avail = raw.size() - pos;
+          const bool couldBeFinalCrlf = avail == 0 || (avail == 1 && raw[pos] == '\r');
+          if (!couldBeFinalCrlf && avail > kMaxHeaderBytes - trailerBytes)
+            return refuse(err, 400, "chunked trailer exceeds maximum size");
+          if (!readMore || !readMore(raw)) return refuse(err, 400, "unexpected EOF after final chunk");
+        }
+        const size_t lineLen = lineEnd - pos;
+        if (lineLen > kMaxHeaderBytes - trailerBytes)
+          return refuse(err, 400, "chunked trailer exceeds maximum size");
+        pos = lineEnd + 2;
+        if (lineLen == 0) return true;
+        if (lineLen + 2 > kMaxHeaderBytes - trailerBytes)
+          return refuse(err, 400, "chunked trailer exceeds maximum size");
+        trailerBytes += lineLen + 2;
+        if (pos >= kMaxHeaderBytes) {
+          raw.erase(0, pos);
+          pos = 0;
+        }
+      }
+    }
     if (chunkSize > kMaxBodyBytes - out.size()) return refuse(err, 413, "request body exceeds maximum size");
     while (raw.size() - pos < size_t(chunkSize) + 2) {
       if (!readMore || !readMore(raw)) return refuse(err, 400, "unexpected EOF in chunk payload");
@@ -293,6 +340,7 @@ bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
     if (raw.size() > kMaxHeaderBytes) return refuse(err, 400, "HTTP headers too large");
     if (!readSome(fd, raw, deadline)) return refuse(err, 400, "empty or truncated HTTP request");
   }
+  if (headerEnd > kMaxHeaderBytes) return refuse(err, 400, "HTTP headers too large");
   const std::string headerBlock = raw.substr(0, headerEnd);
   if (!parseHttpRequestHeader(headerBlock, req, err)) return false;
 
@@ -323,10 +371,13 @@ bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
   }
   const int64_t bodySec = std::max<int64_t>(kIoTimeoutSec, int64_t(contentLength / (128 * 1024)));
   const auto bodyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(bodySec);
+  if (raw.capacity() < bodyStart + contentLength) raw.reserve(bodyStart + contentLength);
   while (raw.size() < bodyStart + contentLength) {
     if (!readSome(fd, raw, bodyDeadline)) return refuse(err, 400, "unexpected EOF while reading request body");
   }
-  req.body = raw.substr(bodyStart, contentLength);
+  raw.resize(bodyStart + contentLength);
+  raw.erase(0, bodyStart);
+  req.body = std::move(raw);
   return true;
 }
 

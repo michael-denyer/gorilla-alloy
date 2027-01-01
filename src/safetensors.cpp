@@ -1,7 +1,8 @@
 #include "safetensors.hpp"
 
+#include "json.hpp"
+
 #include <algorithm>
-#include <charconv>
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
@@ -12,69 +13,17 @@
 namespace q4e {
 namespace {
 
-// Just enough JSON for a safetensors header: objects, arrays, strings and integers.
-struct Json {
-  const char *p, *end;
-  void ws() {
-    while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) ++p;
-  }
-  void expect(char c) {
-    ws();
-    if (p >= end || *p != c) throw std::runtime_error(std::string("safetensors header: expected ") + c);
-    ++p;
-  }
-  bool peek(char c) {
-    ws();
-    return p < end && *p == c;
-  }
-  std::string str() {
-    expect('"');
-    std::string s;
-    while (p < end && *p != '"') {
-      if (*p == '\\') {
-        ++p;
-        if (p == end) break;
-      }
-      s += *p++;
-    }
-    expect('"');
-    return s;
-  }
-  uint64_t num() {
-    ws();
-    uint64_t v = 0;
-    const auto [next, error] = std::from_chars(p, end, v);
-    if (error != std::errc{}) throw std::runtime_error("safetensors header: expected a number");
-    p = next;
-    return v;
-  }
-  void skip(int depth = 0) {
-    if (depth > 64) throw std::runtime_error("safetensors header: nested too deeply");
-    ws();
-    if (peek('"')) { str(); return; }
-    if (peek('{')) {
-      expect('{');
-      while (!peek('}')) { str(); expect(':'); skip(depth + 1); if (peek(',')) expect(','); }
-      expect('}');
-      return;
-    }
-    if (peek('[')) {
-      expect('[');
-      while (!peek(']')) { skip(depth + 1); if (peek(',')) expect(','); }
-      expect(']');
-      return;
-    }
-    const char *start = p;
-    while (p < end && *p != ',' && *p != '}' && *p != ']') ++p;
-    if (p == start) throw std::runtime_error("safetensors header: expected a value");
-  }
-};
-
 bool isBf16Size(const std::vector<uint64_t> &shape, uint64_t bytes) {
   uint64_t want = 2;
   for (uint64_t d : shape)
     if (__builtin_mul_overflow(want, d, &want)) return false;
   return want == bytes;
+}
+
+uint64_t jsonUint64(const JsonValue &v, const std::string &ctx) {
+  if (!v.isNumber() || !v.isInt || v.i64 < 0)
+    throw std::runtime_error("safetensors header: expected non-negative integer for " + ctx);
+  return uint64_t(v.i64);
 }
 
 } // namespace
@@ -94,50 +43,33 @@ Safetensors::Safetensors(const std::string &path) : path_(path) {
     if (size_ >= 8) std::memcpy(&headerBytes, base_, 8);
     if (size_ < 8 || headerBytes > size_ - 8) throw std::runtime_error("safetensors header past end: " + path);
     const uint64_t dataStart = 8 + headerBytes;
-    Json j{reinterpret_cast<const char *>(base_ + 8), reinterpret_cast<const char *>(base_ + dataStart)};
-    j.expect('{');
-    while (!j.peek('}')) {
-      const std::string name = j.str();
-      j.expect(':');
-      if (name == "__metadata__") {
-        j.skip();
-      } else {
-        Entry e;
-        uint64_t begin = 0, end = 0;
-        bool hasOffsets = false;
-        j.expect('{');
-        while (!j.peek('}')) {
-          const std::string key = j.str();
-          j.expect(':');
-          if (key == "dtype") e.dtype = j.str();
-          else if (key == "shape" || key == "data_offsets") {
-            std::vector<uint64_t> v;
-            j.expect('[');
-            while (!j.peek(']')) { v.push_back(j.num()); if (j.peek(',')) j.expect(','); }
-            j.expect(']');
-            if (key == "shape") {
-              e.shape = v;
-            } else {
-              if (v.size() != 2) throw std::runtime_error("safetensors tensor needs two data_offsets: " + name);
-              begin = v[0], end = v[1], hasOffsets = true;
-            }
-          } else j.skip();
-          if (j.peek(',')) j.expect(',');
-        }
-        j.expect('}');
-        if (!hasOffsets) throw std::runtime_error("safetensors tensor missing data_offsets: " + name);
-        for (uint64_t d : e.shape)
-          if (d == 0) throw std::runtime_error("safetensors tensor has zero dimension: " + name);
-        e.offset = dataStart + begin;
-        e.bytes = end - begin;
-        if (begin > end || end > size_ - dataStart) throw std::runtime_error("safetensors tensor past end: " + name);
-        if (e.dtype == "BF16" && !isBf16Size(e.shape, e.bytes))
-          throw std::runtime_error("safetensors tensor does not match its shape: " + name);
-        e.data = base_ + e.offset;
-        if (!tensors_.emplace(name, std::move(e)).second)
-          throw std::runtime_error("duplicate safetensors tensor: " + name);
+    const std::string headerStr(reinterpret_cast<const char *>(base_ + 8), size_t(headerBytes));
+    const JsonValue root = parseJson(headerStr, true);
+    if (!root.isObject()) throw std::runtime_error("safetensors header must be an object: " + path);
+    for (const auto &[name, val] : root.obj) {
+      if (name == "__metadata__") continue;
+      if (!val.isObject()) throw std::runtime_error("safetensors entry must be an object: " + name);
+      Entry e;
+      if (const JsonValue *dt = val.get("dtype"); dt && dt->isString()) e.dtype = dt->str;
+      if (const JsonValue *sh = val.get("shape")) {
+        if (!sh->isArray()) throw std::runtime_error("safetensors shape must be an array: " + name);
+        for (const JsonValue &d : sh->arr) e.shape.push_back(jsonUint64(d, name + ".shape"));
       }
-      if (j.peek(',')) j.expect(',');
+      const JsonValue *offs = val.get("data_offsets");
+      if (!offs || !offs->isArray() || offs->arr.size() != 2)
+        throw std::runtime_error("safetensors tensor needs two data_offsets: " + name);
+      const uint64_t begin = jsonUint64(offs->arr[0], name + ".data_offsets");
+      const uint64_t end = jsonUint64(offs->arr[1], name + ".data_offsets");
+      for (uint64_t d : e.shape)
+        if (d == 0) throw std::runtime_error("safetensors tensor has zero dimension: " + name);
+      if (begin > end || end > size_ - dataStart) throw std::runtime_error("safetensors tensor past end: " + name);
+      e.offset = dataStart + begin;
+      e.bytes = end - begin;
+      if (e.dtype == "BF16" && !isBf16Size(e.shape, e.bytes))
+        throw std::runtime_error("safetensors tensor does not match its shape: " + name);
+      e.data = base_ + e.offset;
+      if (!tensors_.emplace(name, std::move(e)).second)
+        throw std::runtime_error("duplicate safetensors tensor: " + name);
     }
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     ranges.reserve(tensors_.size());

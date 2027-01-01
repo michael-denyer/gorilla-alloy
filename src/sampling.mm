@@ -21,12 +21,14 @@ inline float minLogitOffsetFor(const SamplingParams &p) {
 
 inline float extractOffsetFor(const SamplingParams &p) {
   const float minOff = minLogitOffsetFor(p);
-  return (p.minP > 0.0f && p.topK == 0) ? (minOff - 1e-4f) : (-12.0f * p.temperature);
+  const float margin = 1e-4f * std::max(1.0f, std::fabs(minOff));
+  return (p.minP > 0.0f && p.topK == 0) ? (minOff - margin) : (-12.0f * p.temperature);
 }
 
 template <class DrawRow>
 TreeSampleResult walkTree(const uint32_t *tokens, const int32_t *parents, uint32_t rows, DrawRow &&drawRow) {
   TreeSampleResult res;
+  if (rows == 0) return res;
   res.path.push_back(0);
   while (true) {
     const uint32_t cur = res.path.back();
@@ -63,11 +65,13 @@ Sampler::Sampler(Gpu &gpu) : gpu_(gpu) {
 }
 
 bool Sampler::canBatchSample(const SamplingParams &params, uint32_t vocab) {
-  return !params.isGreedy() && vocab % 4 == 0 && isPureTempOrMinP(params, vocab);
+  return !params.isGreedy() && std::isfinite(1.0f / params.temperature) && vocab % 4 == 0 &&
+         isPureTempOrMinP(params, vocab);
 }
 
 bool Sampler::canBatchExtract(const SamplingParams &params, uint32_t vocab) {
-  return !params.isGreedy() && vocab % 4 == 0 && !isPureTempOrMinP(params, vocab);
+  return !params.isGreedy() && std::isfinite(1.0f / params.temperature) && vocab % 4 == 0 &&
+         !isPureTempOrMinP(params, vocab);
 }
 
 void Sampler::encodePass(Encoder &enc, BufView logits, BufView outTokens, bool writeArgmax, uint32_t row0,
@@ -114,8 +118,8 @@ void Sampler::dispatchExtract(BufView logits, uint32_t row, uint32_t vocab, cons
   enc.finish();
 }
 
-bool Sampler::tryBuildExactFromGpu(const RowStats &stats, const Cand *raw, const SamplingParams &params,
-                                   FilteredDistribution &out) const {
+bool Sampler::tryBuildExactFromGpu(const RowStats &stats, const Cand *raw, uint32_t vocab, float extractOffset,
+                                   const SamplingParams &params, FilteredDistribution &out) const {
   if (stats.overflow != 0) return false;
 
   std::vector<CandPair> cands;
@@ -126,6 +130,13 @@ bool Sampler::tryBuildExactFromGpu(const RowStats &stats, const Cand *raw, const
   // use the exact sandwich bound W_ext <= W_K <= W_all: if the nucleus cutoff
   // index is invariant over [W_ext, W_all], the result is 100% exact.
   if (params.topK > 0 && stats.count < params.topK) {
+    // When min_p is active and extractOffset already lies below minLogitOffset with FP32 safety
+    // margin for zMax, every surviving token was extracted even if count < topK.
+    const float ulpMargin = 4.0f * std::ldexp(std::max(1.0f, std::fabs(stats.zMax)), -23);
+    if (params.minP > 0.0f && minLogitOffsetFor(params) >= extractOffset + std::max(1e-3f, ulpMargin)) {
+      out = finalizeFromCandidates(cands, stats.argmax, stats.zMax, params, vocab);
+      return true;
+    }
     if (params.topP >= 1.0f || params.minP > 0.0f || cands.empty()) return false;
     std::sort(cands.begin(), cands.end(), candBetter);
     const double invT = 1.0 / double(params.temperature);
@@ -193,9 +204,13 @@ bool Sampler::tryBuildExactFromGpu(const RowStats &stats, const Cand *raw, const
     return true;
   }
 
-  // Note: when minP > 0 and extractOffset == minLogitOffset, or when topK > 0 and count >= topK,
+  // Note: when minP > 0 and extractOffset covers minLogitOffset with margin, or when topK > 0 and count >= topK,
   // finalizeFromCandidates produces the exact filtered distribution.
-  out = finalizeFromCandidates(cands, stats.argmax, stats.zMax, params, Engine::kVocab);
+  if (params.minP > 0.0f && params.topK == 0) {
+    const float ulpMargin = 4.0f * std::ldexp(std::max(1.0f, std::fabs(stats.zMax)), -23);
+    if (minLogitOffsetFor(params) < extractOffset + ulpMargin) return false;
+  }
+  out = finalizeFromCandidates(cands, stats.argmax, stats.zMax, params, vocab);
   return true;
 }
 
@@ -205,15 +220,18 @@ uint32_t Sampler::samplePreextractedRow(BufView logits, uint32_t row, uint32_t v
   const auto *candsAll = reinterpret_cast<const Cand *>(candsBuf_.host);
   const RowStats st = statsAll[row];
   FilteredDistribution dist;
-  if (tryBuildExactFromGpu(st, candsAll + size_t(row) * kMaxExtract, params, dist))
+  const float extOff = extractOffsetFor(params);
+  if (tryBuildExactFromGpu(st, candsAll + size_t(row) * kMaxExtract, vocab, extOff, params, dist))
     return sampleFromDistribution(dist, rng);
 
   // Rare fallback: widen the logit window on GPU for this single row, or fall back to CPU.
   if (params.topK > 0 && st.overflow == 0 && st.count < params.topK) {
     // Note: dispatchExtract overwrites slot 0 of statsBuf_/candsBuf_, which is safe because
     // row 0 was already visited before any later row in the tree walk.
-    dispatchExtract(logits, row, vocab, params, -18.0f * params.temperature, kMaxExtract, 0.0f, false);
-    if (tryBuildExactFromGpu(statsAll[0], candsAll, params, dist)) return sampleFromDistribution(dist, rng);
+    const float wideOff = -18.0f * params.temperature;
+    dispatchExtract(logits, row, vocab, params, wideOff, kMaxExtract, 0.0f, false);
+    if (tryBuildExactFromGpu(statsAll[0], candsAll, vocab, wideOff, params, dist))
+      return sampleFromDistribution(dist, rng);
   }
   const float *l = reinterpret_cast<const float *>(logits.host) + size_t(row) * vocab;
   return sampleFromLogitsCpu(l, vocab, params, rng);
@@ -239,7 +257,7 @@ uint32_t Sampler::sampleRow(BufView logits, uint32_t row, uint32_t vocab, const 
     return idx;
   }
 
-  if (isPureTempOrMinP(params, vocab) && vocab % 4 == 0) {
+  if (isPureTempOrMinP(params, vocab) && std::isfinite(1.0f / params.temperature) && vocab % 4 == 0) {
     const float u = std::min(float(rng.nextDouble()), 0.99999994f);
     dispatchExtract(logits, row, vocab, params, -INFINITY, 0, u, true);
     const auto *st = reinterpret_cast<const RowStats *>(statsBuf_.host);
@@ -247,16 +265,18 @@ uint32_t Sampler::sampleRow(BufView logits, uint32_t row, uint32_t vocab, const 
     return st->argmax;
   }
 
-  if (vocab % 4 == 0) {
-    dispatchExtract(logits, row, vocab, params, extractOffsetFor(params), kMaxExtract, 0.0f, false);
+  if (vocab % 4 == 0 && std::isfinite(1.0f / params.temperature)) {
+    const float extOff = extractOffsetFor(params);
+    dispatchExtract(logits, row, vocab, params, extOff, kMaxExtract, 0.0f, false);
     const auto *st = reinterpret_cast<const RowStats *>(statsBuf_.host);
     const auto *raw = reinterpret_cast<const Cand *>(candsBuf_.host);
     FilteredDistribution dist;
-    if (tryBuildExactFromGpu(*st, raw, params, dist)) return sampleFromDistribution(dist, rng);
+    if (tryBuildExactFromGpu(*st, raw, vocab, extOff, params, dist)) return sampleFromDistribution(dist, rng);
     // If top-k simply needed a wider logit window (no overflow), retry once on GPU.
     if (params.topK > 0 && st->overflow == 0 && st->count < params.topK) {
-      dispatchExtract(logits, row, vocab, params, -18.0f * params.temperature, kMaxExtract, 0.0f, false);
-      if (tryBuildExactFromGpu(*st, raw, params, dist)) return sampleFromDistribution(dist, rng);
+      const float wideOff = -18.0f * params.temperature;
+      dispatchExtract(logits, row, vocab, params, wideOff, kMaxExtract, 0.0f, false);
+      if (tryBuildExactFromGpu(*st, raw, vocab, wideOff, params, dist)) return sampleFromDistribution(dist, rng);
     }
   }
 

@@ -67,7 +67,10 @@ ChatRequest parseChatRequest(const std::string &body, const std::string &default
     ChatMessage msg;
     msg.role = role->str;
     if (const JsonValue *c = item.get("content")) msg.content = extractContent(*c);
-    if (const JsonValue *rc = item.get("reasoning_content"); rc && rc->isString()) msg.reasoningContent = rc->str;
+    if (const JsonValue *rc = item.get("reasoning_content"); rc && !rc->isNull()) {
+      if (!rc->isString()) throw std::runtime_error("message reasoning_content must be a string");
+      msg.reasoningContent = rc->str;
+    }
     req.messages.push_back(std::move(msg));
   }
 
@@ -158,7 +161,8 @@ std::vector<uint32_t> chatPrompt(const Tokenizer &tok, const ChatRequest &req) {
     } else if (m.role == "user") {
       appendTurn(tok, "user", m.content, out);
     } else if (m.role == "assistant") {
-      const bool hasThoughts = m.reasoningContent.empty() && m.content.rfind("<think>", 0) == 0;
+      const bool hasThoughts = m.reasoningContent.empty() && m.content.rfind("<think>", 0) == 0 &&
+                               m.content.find("</think>") != std::string::npos;
       appendTurn(tok, "assistant", (hasThoughts ? "" : "<think>" + m.reasoningContent + "</think>") + m.content, out);
     } else {
       throw std::runtime_error("unsupported message role: " + m.role);

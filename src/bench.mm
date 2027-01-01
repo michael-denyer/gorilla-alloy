@@ -80,7 +80,8 @@ int runBench(Engine &target, DraftModel &draft, const BenchOptions &options) {
   const uint64_t nonceSeed = options.nonceSeed ? *options.nonceSeed : uint64_t(std::random_device{}());
   std::mt19937_64 rng(nonceSeed);
   std::printf("nonce seed %llu\n", static_cast<unsigned long long>(nonceSeed));
-  FILE *out = options.out.empty() ? nullptr : std::fopen(options.out.c_str(), "w");
+  std::unique_ptr<FILE, decltype(&std::fclose)> out(options.out.empty() ? nullptr : std::fopen(options.out.c_str(), "w"),
+                                                    &std::fclose);
   if (!options.out.empty() && !out) throw std::runtime_error("cannot write " + options.out);
   const auto none = [](uint32_t) { return true; };
 
@@ -110,19 +111,27 @@ int runBench(Engine &target, DraftModel &draft, const BenchOptions &options) {
                   st.accepted, st.drafted, st.draftTime * perCycle, st.buildTime * perCycle,
                   st.verifyTime * perCycle, st.verifyGpuTime * perCycle);
       std::fflush(stdout);
-      if (out)
-        std::fprintf(out,
-                     "{\"round\": %u, \"nonce_seed\": %llu, \"category\": %s, \"prompt_tokens\": %u, \"completion_tokens\": %u, "
-                     "\"finish_reason\": \"%s\", \"ttft_s\": %.6f, \"prefill_tps\": %.3f, \"decode_tps\": %.3f, "
-                     "\"decode_s\": %.6f, \"cycles\": %u, \"draft_n\": %u, \"draft_accepted\": %u, "
-                     "\"draft_s\": %.6f, \"tree_s\": %.6f, \"verify_s\": %.6f, \"verify_gpu_s\": %.6f}\n",
-                     round, static_cast<unsigned long long>(nonceSeed), jsonEscape(p.category).c_str(), st.promptTokens,
-                     st.generated, st.stopped ? "stop" : "length", st.ttft,
-                     prefillTps, decodeTps, st.decode, st.cycles, st.drafted, st.accepted, st.draftTime, st.buildTime,
-                     st.verifyTime, st.verifyGpuTime);
+      if (out) {
+        const double safePf = std::isfinite(prefillTps) ? prefillTps : 0.0;
+        const double safeDec = std::isfinite(decodeTps) ? decodeTps : 0.0;
+        if (std::fprintf(
+                out.get(),
+                "{\"round\": %u, \"nonce_seed\": %llu, \"category\": %s, \"prompt_tokens\": %u, \"completion_tokens\": %u, "
+                "\"finish_reason\": \"%s\", \"ttft_s\": %.6f, \"prefill_tps\": %.3f, \"decode_tps\": %.3f, "
+                "\"decode_s\": %.6f, \"cycles\": %u, \"draft_n\": %u, \"draft_accepted\": %u, "
+                "\"draft_s\": %.6f, \"tree_s\": %.6f, \"verify_s\": %.6f, \"verify_gpu_s\": %.6f}\n",
+                round, static_cast<unsigned long long>(nonceSeed), jsonEscape(p.category).c_str(), st.promptTokens,
+                st.generated, st.stopped ? "stop" : "length", st.ttft, safePf, safeDec, st.decode, st.cycles,
+                st.drafted, st.accepted, st.draftTime, st.buildTime, st.verifyTime, st.verifyGpuTime) < 0)
+          throw std::runtime_error("failed writing " + options.out);
+      }
     }
   }
-  if (out) std::fclose(out);
+  if (out) {
+    if (std::fflush(out.get()) != 0 || std::ferror(out.get()) != 0)
+      throw std::runtime_error("failed flushing " + options.out);
+    if (std::fclose(out.release()) != 0) throw std::runtime_error("failed closing " + options.out);
+  }
 
   const uint32_t R = options.rounds;
   std::printf("\n%u rounds of %zu short prompts, max_tokens %u, %s, lookup up to %u rows\n", R,

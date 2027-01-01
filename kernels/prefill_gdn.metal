@@ -27,12 +27,13 @@ inline float pg_exp_clamped(float x) { return x <= -88.f ? 0.f : fast::exp(x); }
 
 struct GdnHalfParts {
   half4 high, low;
-  GdnHalfParts(float4 value) : high(half4(value)), low(half4(value - float4(high))) {}
+  GdnHalfParts(float4 value) : high(half4(value)), low(half4(select(float4(0.f), value - float4(high), isfinite(float4(high))))) {}
 };
 
 inline float2 pg_half_scale(float2 most, thread float2 &inverse) {
   constexpr uint Top = 14u;
-  const uint2 exponent = clamp(as_type<uint2>(most) >> 23, uint2(Top + 1u), uint2(254u));
+  const float2 safeMost = select(float2(0.f), most, isfinite(most));
+  const uint2 exponent = clamp(as_type<uint2>(safeMost) >> 23, uint2(Top + 1u), uint2(254u));
   inverse = as_type<float2>((exponent - Top) << 23);
   return as_type<float2>(min(uint2(254u + Top) - exponent, uint2(254u)) << 23);
 }
@@ -446,16 +447,24 @@ kernel void prefill_gdn_norm_gate_i8(device const bfloat *oIn [[buffer(0)]], dev
                                      uint2 tg [[threadgroup_position_in_grid]],
                                      uint sg [[simdgroup_index_in_threadgroup]],
                                      uint lane [[thread_index_in_simdgroup]]) {
-  const uint tv = tg.y;
   const uint y = sg;
   const uint row0 = tg.x * 32u + y;
-  if (row0 >= rows) return;
-  const float4 nw = reinterpret_cast<device const float4 *>(ssmNorm)[lane];
+  const uint tv = tg.y;
   const uint subGrp = lane >> 3;        // 0..3 within head's 128 dims
   const uint group = tv * 4u + subGrp;  // 0..127 across K=4096
   const uint subLane = lane & 7u;       // 0..7 -> k = subGrp*32 + subLane*4
   const uint x = subLane & 3u;          // 0..3
   const uint t = subLane >> 2;          // 0..1
+  if (row0 >= rows) {
+    const ulong sAt = (ulong(tg.x) * 128u + group) * 8u + y;
+    i8Codes[sAt * 8u + x * 2u + t] = uint4(0u);
+    if (subLane == 0u) {
+      i8Scales[sAt] = float4(0.f);
+      i8Terms[sAt] = bfloat4(0.0bf);
+    }
+    return;
+  }
+  const float4 nw = reinterpret_cast<device const float4 *>(ssmNorm)[lane];
   uint4 words = uint4(0u);
   float4 sc4 = float4(0.f), tm4 = float4(0.f);
 #pragma unroll

@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <vector>
 
 namespace q4e {
@@ -44,18 +45,28 @@ struct TargetDump {
 
 TargetDump readTargetDump(const char *path, bool withCaptures) {
   FilePtr in = openFile(path, "rb", "open");
+  struct stat st {};
+  if (::fstat(::fileno(in.get()), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 12)
+    throw std::runtime_error("not a target dump");
+  const uint64_t fileBytes = uint64_t(st.st_size);
   uint32_t header[3] = {};
   if (std::fread(header, 4, 3, in.get()) != 3 || (header[0] != kTargetMagicA && header[0] != kTargetMagicB) ||
-      header[2] == 0) {
+      header[2] == 0 || header[1] > header[2]) {
     throw std::runtime_error("not a target dump");
   }
+  const uint64_t tokBytes = uint64_t(header[2]) * 4ull;
+  if (tokBytes > fileBytes - 12ull) throw std::runtime_error("short target dump");
   TargetDump out;
   out.promptLen = header[1];
   out.tokens.resize(header[2]);
   if (std::fread(out.tokens.data(), 4, header[2], in.get()) != header[2])
     throw std::runtime_error("short target dump");
   if (withCaptures) {
-    out.captures.resize(uint64_t(header[2] - 1) * 5 * 2048);
+    const uint64_t capElems = uint64_t(header[2] - 1) * 5ull * 2048ull;
+    uint64_t capBytes = 0;
+    if (__builtin_mul_overflow(capElems, 4ull, &capBytes) || capBytes > fileBytes - 12ull - tokBytes)
+      throw std::runtime_error("short target dump");
+    out.captures.resize(capElems);
     if (std::fread(out.captures.data(), 4, out.captures.size(), in.get()) != out.captures.size())
       throw std::runtime_error("short target dump");
   }
@@ -157,10 +168,10 @@ int refTargetDump(const std::string &modelPath, const std::string &text, int cou
   std::printf("\n");
   FilePtr f = openFile(path, "wb", "write");
   const uint32_t header[3] = {kTargetMagicB, promptLen, uint32_t(seq.size())};
-  std::fwrite(header, 4, 3, f.get());
-  std::fwrite(seq.data(), 4, seq.size(), f.get());
-  std::fwrite(caps.data(), 4, caps.size(), f.get());
-  std::fwrite(routes.data(), 1, routes.size(), f.get());
+  if (std::fwrite(header, 4, 3, f.get()) != 3 || std::fwrite(seq.data(), 4, seq.size(), f.get()) != seq.size() ||
+      std::fwrite(caps.data(), 4, caps.size(), f.get()) != caps.size() ||
+      std::fwrite(routes.data(), 1, routes.size(), f.get()) != routes.size() || std::fflush(f.get()) != 0)
+    throw std::runtime_error(std::string("failed to write ") + path);
   std::fprintf(stderr, "%u prompt tokens, %zu generated\n", promptLen, seq.size() - promptLen);
   return 0;
 }
@@ -169,6 +180,11 @@ int refTreeRoutes(const std::string &modelPath, const char *targetPath, const ch
   GgufModel model(modelPath);
   const TargetDump td = readTargetDump(targetPath, false);
   FilePtr rf = openFile(treesPath, "rb", "open");
+  struct stat rst {};
+  if (::fstat(::fileno(rf.get()), &rst) != 0 || !S_ISREG(rst.st_mode) || rst.st_size < 8)
+    throw std::runtime_error("not a Q4TR file");
+  const uint64_t rFileBytes = uint64_t(rst.st_size);
+  uint64_t rPos = 8;
   uint32_t rh[2] = {};
   if (std::fread(rh, 4, 2, rf.get()) != 2 || rh[0] != kRoutesMagic) throw std::runtime_error("not a Q4TR file");
   double expertBytes[40];
@@ -184,6 +200,11 @@ int refTreeRoutes(const std::string &modelPath, const char *targetPath, const ch
     uint32_t ch[3] = {};
     if (std::fread(ch, 4, 3, rf.get()) != 3) throw std::runtime_error("short Q4TR file");
     const uint32_t anchor = ch[0], accepted = ch[1], rows = ch[2];
+    uint64_t entryBytes = 0;
+    if (rows == 0 || rPos + 12ull > rFileBytes || __builtin_mul_overflow(uint64_t(rows), 8ull, &entryBytes) ||
+        entryBytes > rFileBytes - rPos - 12ull)
+      throw std::runtime_error("short Q4TR file");
+    rPos += 12ull + entryBytes;
     std::vector<uint32_t> toks(rows);
     std::vector<int32_t> parents(rows);
     if (std::fread(toks.data(), 4, rows, rf.get()) != rows || std::fread(parents.data(), 4, rows, rf.get()) != rows)
@@ -214,7 +235,7 @@ int refTreeRoutes(const std::string &modelPath, const char *targetPath, const ch
     }
     unionSum += experts;
     bytesSum += bytes;
-    tokenSum += accepted + 1;
+    tokenSum += double(accepted) + 1.0;
     std::printf("cycle %u: anchor %u, %u rows, %u accepted, %.1f experts a layer, %.0f MB of experts\n", c, anchor,
                 rows, accepted, experts, bytes / 1e6);
     std::fflush(stdout);

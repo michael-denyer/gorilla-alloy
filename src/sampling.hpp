@@ -75,8 +75,8 @@ private:
                   const float *rowU, bool needSample);
   void dispatchExtract(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
                        float extractOffset, uint32_t maxExtract, float u, bool needSample);
-  bool tryBuildExactFromGpu(const RowStats &stats, const Cand *raw, const SamplingParams &params,
-                            FilteredDistribution &out) const;
+  bool tryBuildExactFromGpu(const RowStats &stats, const Cand *raw, uint32_t vocab, float extractOffset,
+                            const SamplingParams &params, FilteredDistribution &out) const;
   uint32_t samplePreextractedRow(BufView logits, uint32_t row, uint32_t vocab, const SamplingParams &params,
                                  SamplingRng &rng);
 

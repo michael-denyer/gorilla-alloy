@@ -413,9 +413,10 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
         float ev[8], sum = 0.f;
         for (uint k = 0; k < 8u; ++k) ev[k] = fast::exp2((chosenV[k] - lmax) * kLog2e), sum += ev[k];
         for (uint k = 0; k < 8u; ++k) {
-          ids[r * 9u + k] = chosenI[k];
+          const uint id = min(chosenI[k], 255u);
+          ids[r * 9u + k] = id;
           weights[r * 9u + k] = ev[k] / sum;
-          tgIds[r * 8u + k] = chosenI[k];
+          tgIds[r * 8u + k] = id;
         }
       }
     }
@@ -464,9 +465,10 @@ kernel void moe_router_route_group_m2d(device const bfloat *routerBf16 [[buffer(
       float ev[8], sum = 0.f;
       for (uint k = 0; k < 8u; ++k) ev[k] = fast::exp2((chosenV[k] - lmax) * kLog2e), sum += ev[k];
       for (uint k = 0; k < 8u; ++k) {
-        ids[r * 9u + k] = chosenI[k];
+        const uint id = min(chosenI[k], 255u);
+        ids[r * 9u + k] = id;
         weights[r * 9u + k] = ev[k] / sum;
-        tgIds[r * 8u + k] = chosenI[k];
+        tgIds[r * 8u + k] = id;
       }
     }
   }

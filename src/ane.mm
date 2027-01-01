@@ -89,16 +89,27 @@ const Api &api() {
                            (msg ? std::string(": ") + msg : std::string()));
 }
 
-std::string sha256Hex16(const std::string &mil, const std::vector<uint8_t> &weights) {
+std::string sha256Hex32(const std::string &mil, const std::vector<uint8_t> &weights) {
   CC_SHA256_CTX ctx;
   CC_SHA256_Init(&ctx);
-  CC_SHA256_Update(&ctx, mil.data(), CC_LONG(mil.size()));
-  if (!weights.empty()) CC_SHA256_Update(&ctx, weights.data(), CC_LONG(weights.size()));
+  auto feed = [&](const void *data, size_t n) {
+    const uint64_t len = uint64_t(n);
+    CC_SHA256_Update(&ctx, &len, sizeof len);
+    const auto *p = static_cast<const uint8_t *>(data);
+    size_t off = 0;
+    while (off < n) {
+      const size_t chunk = std::min<size_t>(n - off, 1u << 30);
+      CC_SHA256_Update(&ctx, p + off, CC_LONG(chunk));
+      off += chunk;
+    }
+  };
+  feed(mil.data(), mil.size());
+  feed(weights.data(), weights.size());
   uint8_t digest[CC_SHA256_DIGEST_LENGTH];
   CC_SHA256_Final(digest, &ctx);
-  char hex[17];
-  for (int i = 0; i < 8; ++i) std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
-  hex[16] = '\0';
+  char hex[33];
+  for (int i = 0; i < 16; ++i) std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
+  hex[32] = '\0';
   return hex;
 }
 
@@ -150,8 +161,10 @@ Surface makeSurface(uint32_t rows, uint32_t width) {
   Surface s;
   s.rows = rows;
   s.width = width;
-  s.strideBytes = (width * 2 + 63) / 64 * 64;
-  const uint64_t size = (uint64_t(s.strideBytes) * rows + 16383) / 16384 * 16384;
+  const uint64_t stride = (uint64_t(width) * 2 + 63) / 64 * 64;
+  if (stride > UINT32_MAX) throw std::runtime_error("IOSurface stride overflow");
+  s.strideBytes = uint32_t(stride);
+  const uint64_t size = (stride * rows + 16383) / 16384 * 16384;
   NSDictionary *props = @{
     (id)kIOSurfaceWidth : @(width),
     (id)kIOSurfaceHeight : @(rows),
@@ -162,7 +175,11 @@ Surface makeSurface(uint32_t rows, uint32_t width) {
   };
   s.surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
   if (!s.surface) throw std::runtime_error("IOSurface creation failed");
-  if (IOSurfaceGetBytesPerRow(s.surface) != s.strideBytes) throw std::runtime_error("IOSurface took another stride");
+  if (IOSurfaceGetBytesPerRow(s.surface) != s.strideBytes) {
+    CFRelease(s.surface);
+    s.surface = nullptr;
+    throw std::runtime_error("IOSurface took another stride");
+  }
   return s;
 }
 
@@ -207,12 +224,16 @@ Program::Program(const std::string &mil, const std::vector<uint8_t> &weights) : 
     const Api &a = api();
     const char *home = ::getenv("HOME");
     if (!home || !*home) throw std::runtime_error("HOME environment variable is unset");
-    const std::string key = sha256Hex16(mil, weights);
+    const std::string key = sha256Hex32(mil, weights);
     const std::filesystem::path dir = std::filesystem::path(home) / "Library/Caches/q4e-ane" / key;
     std::filesystem::create_directories(dir);
     ::chmod(dir.c_str(), 0700);
-    writeFile(dir / "model.mil", mil.data(), mil.size());
-    writeFile(dir / "weights.bin", weights.data(), weights.size());
+    auto needsWrite = [](const std::filesystem::path &p, size_t expected) {
+      std::error_code ec;
+      return !std::filesystem::exists(p, ec) || ec || std::filesystem::file_size(p, ec) != expected || ec;
+    };
+    if (needsWrite(dir / "model.mil", mil.size())) writeFile(dir / "model.mil", mil.data(), mil.size());
+    if (needsWrite(dir / "weights.bin", weights.size())) writeFile(dir / "weights.bin", weights.data(), weights.size());
     @autoreleasepool {
       impl_->model = [a.model modelAtURL:[NSURL fileURLWithPath:@(dir.c_str()) isDirectory:YES] key:@(key.c_str())];
       if (!impl_->model) fail("model creation", nil);
@@ -229,19 +250,33 @@ Program::Program(const std::string &mil, const std::vector<uint8_t> &weights) : 
       if (![names isKindOfClass:NSDictionary.class] || ![entries isKindOfClass:NSArray.class])
         throw std::runtime_error("ANE program does not describe its procedures");
       std::map<uint32_t, Impl::Proc> byIndex;
-      for (NSDictionary *e in entries) {
+      for (id entry in entries) {
+        if (![entry isKindOfClass:NSDictionary.class]) throw std::runtime_error("ANE procedure entry is not a dict");
+        NSDictionary *e = entry;
         NSArray *outs = e[@"ANEFModelOutputSymbolIndexArray"];
-        if (![outs isKindOfClass:NSArray.class] || outs.count == 0)
-          throw std::runtime_error("ANE procedure missing output symbol");
+        NSArray *ins = e[@"ANEFModelInputSymbolIndexArray"];
+        NSNumber *procId = e[@"ANEFModelProcedureID"];
+        if (![outs isKindOfClass:NSArray.class] || outs.count == 0 || ![outs[0] isKindOfClass:NSNumber.class] ||
+            ![procId isKindOfClass:NSNumber.class] || (ins && ![ins isKindOfClass:NSArray.class]))
+          throw std::runtime_error("ANE procedure missing valid metadata");
         Impl::Proc p;
-        p.index = [e[@"ANEFModelProcedureID"] unsignedIntValue];
-        for (NSNumber *n in e[@"ANEFModelInputSymbolIndexArray"]) p.inputs.push_back(n.unsignedIntValue);
+        p.index = procId.unsignedIntValue;
+        for (id n in ins) {
+          if (![n isKindOfClass:NSNumber.class]) throw std::runtime_error("ANE input symbol index is not a number");
+          p.inputs.push_back([n unsignedIntValue]);
+        }
         p.output = [outs[0] unsignedIntValue];
         byIndex[p.index] = p;
       }
-      for (NSString *name in names) {
+      for (id rawName in names) {
+        if (![rawName isKindOfClass:NSString.class]) throw std::runtime_error("ANE procedure name is not a string");
+        NSString *name = rawName;
+        id rawId = names[name];
+        if (![rawId isKindOfClass:NSNumber.class]) throw std::runtime_error("ANE procedure ID is not a number");
         if (!name.UTF8String) throw std::runtime_error("ANE procedure name is invalid UTF-8");
-        impl_->procs[name.UTF8String] = byIndex.at([names[name] unsignedIntValue]);
+        const auto it = byIndex.find([rawId unsignedIntValue]);
+        if (it == byIndex.end()) throw std::runtime_error("ANE procedure ID missing from metadata");
+        impl_->procs[name.UTF8String] = it->second;
       }
     }
   } catch (...) {

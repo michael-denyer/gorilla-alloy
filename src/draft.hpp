@@ -34,6 +34,7 @@ public:
   // Packs the matrices to 4 bits as they load: a propose then reads about a quarter of their BF16 bytes, and only
   // the acceptance can change. `embedding` is the GPU's view of the target's token embedding.
   DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &target, BufView embedding);
+  ~DraftModel();
 
   // The positions that the context covers.
   uint32_t contextLength() const { return length_; }
@@ -100,6 +101,7 @@ private:
   BufView bCap_, bCtxF_, bCtxH_, bCtxKvAll_;
   BufView bHIn_, bH_, bH1_, bX_, bDyn_, bC_, bQkv_, bA_, bO_, bAct_, bM_, bNormed_;
   BufView topkTmpI256_, topkTmpV256_;
+  BufView attnPart_;
   BufView logits_, ids_, vals_, sel_, edges_;
   BufView start_; // a DraftStart, where the GPU finds it
   uint32_t length_ = 0;

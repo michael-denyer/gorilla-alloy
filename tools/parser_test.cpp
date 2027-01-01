@@ -165,19 +165,33 @@ void safetensorsCases() {
   refuses<Safetensors>("safetensors: header longer than the file",
                        std::string(reinterpret_cast<const char *>(&tooLong), 8) + "{" + std::string(100000, ' '),
                        "header past end");
-  refuses<Safetensors>("safetensors: string ends in a backslash", safetensors("{\"a\\", 0), "expected \"");
-  refuses<Safetensors>("safetensors: word instead of a number", entry("[a]", "[0,8]"), "expected a number");
-  refuses<Safetensors>("safetensors: number above 64 bits", entry("[2,2]", "[0,18446744073709551624]"), "expected a number");
-  refuses<Safetensors>("safetensors: mismatched brackets", safetensors(R"({"__metadata__":[}})"), "expected a value");
+  refuses<Safetensors>("safetensors: string ends in a backslash", safetensors("{\"a\\", 0), "unterminated escape");
+  refuses<Safetensors>("safetensors: word instead of a number", entry("[a]", "[0,8]"), "unexpected token in JSON");
+  refuses<Safetensors>("safetensors: number above 64 bits", entry("[2,2]", "[0,18446744073709551624]"),
+                       "expected non-negative integer");
+  refuses<Safetensors>("safetensors: mismatched brackets", safetensors(R"({"__metadata__":[}})"),
+                       "unexpected token in JSON");
   refuses<Safetensors>("safetensors: a million brackets", safetensors(R"({"__metadata__":)" + std::string(1000000, '[')),
-                       "nested too deeply");
+                       "nesting too deep");
   refuses<Safetensors>("safetensors: tensor ends before it begins", entry("[2,2]", "[8,0]"), "past end");
   refuses<Safetensors>("safetensors: tensor offset wraps to 0", entry("[2,2]", "[18446744073709551600,18446744073709551608]"),
-                       "past end");
+                       "expected non-negative integer");
   refuses<Safetensors>("safetensors: shape larger than the data", entry("[2,200000]", "[0,8]"), "does not match its shape");
   refuses<Safetensors>("safetensors: missing data_offsets", safetensors(R"({"t":{"dtype":"BF16","shape":[2,2]}})", 8),
-                       "missing data_offsets");
+                       "needs two data_offsets");
   refuses<Safetensors>("safetensors: zero tensor dimension", entry("[0,2]", "[0,0]"), "zero dimension");
+  refuses<Safetensors>("safetensors: duplicate tensor",
+                       safetensors(R"({"t":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"t":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}})", 8),
+                       "duplicate JSON object key");
+  refuses<Safetensors>("safetensors: duplicate nested key",
+                       safetensors(R"({"t":{"dtype":"BF16","dtype":"F32","shape":[2,2],"data_offsets":[0,8]}})", 8),
+                       "duplicate JSON object key");
+  refuses<Safetensors>("safetensors: duplicate __metadata__ key",
+                       safetensors(R"({"__metadata__":{"a":"1","a":"2"},"t":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}})", 8),
+                       "duplicate JSON object key");
+  refuses<Safetensors>("safetensors: duplicate escaped key",
+                       safetensors(R"({"t":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"\u0074":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}})", 8),
+                       "duplicate JSON object key");
 }
 
 std::string vocabulary(const std::vector<std::string> &tokens, const std::vector<int32_t> &types) {
@@ -323,10 +337,17 @@ void draftConfigCases() {
   check("draft config: non-bool dflash_config.causal", outcome([&] { (void)loadDraftConfig(weights); }),
         "invalid dflash_config.causal");
 
-  // Root mask_token_id is used when dflash_config exists without mask_token_id.
+  // Root mask_token_id is used when dflash_config exists without mask_token_id or sets it to null.
   writeCfg(R"({"mask_token_id":248044,"dflash_config":{"target_layer_ids":[19,23,27,31,35]}})");
   check("draft config: root mask fallback with dflash_config", outcome([&] {
           if (loadDraftConfig(weights).maskTokenId != 248044) throw std::runtime_error("lost root mask_token_id");
+        }),
+        "loaded");
+  writeCfg(R"({"mask_token_id":248044,"head_dim":256,"dflash_config":{"mask_token_id":null,"head_dim":null}})");
+  check("draft config: null nested fields fall back to root", outcome([&] {
+          const DraftConfig c = loadDraftConfig(weights);
+          if (c.maskTokenId != 248044 || c.headDim != 256u)
+            throw std::runtime_error("lost root fallback on null nested field");
         }),
         "loaded");
 
