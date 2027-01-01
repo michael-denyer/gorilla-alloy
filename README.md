@@ -20,18 +20,18 @@
 <p>
 <picture>
   <source media="(max-width: 767px)" srcset="assets/overview-phone.svg">
-  <img src="assets/overview.svg" alt="What gorilla-alloy does. You ask in the terminal, or an app asks over OpenAI's API. gorilla-alloy, one program with its own Metal 4 shaders, runs the model on the Mac's GPU and needs no llama.cpp, MLX or Python. The answer streams as it is written. Four figures: 257 tokens per second on six short prompts on an M5 Pro, 1.25 seconds until the server is ready once the cache exists, 32K tokens of context by default, and 28 GB of model files.">
+  <img src="assets/overview.svg" alt="What gorilla-alloy does. You ask in the terminal, or an app asks over OpenAI's API. gorilla-alloy, one program with its own Metal 4 shaders, runs the model on the Mac's GPU and needs no llama.cpp, MLX or Python. The answer streams as it is written. Four figures: 290 tokens per second on six short prompts on an M5 Pro, 1.78 seconds until the server is ready once the cache exists, 32K tokens of context by default, and 28 GB of model files.">
 </picture>
 </p>
 
-**gorilla-alloy** runs the 35-billion-parameter **Qwen4-35B-A3B** language model (`oracomputing/Qwen4-35B-A3B-Ora-GGUF`, 3.5-bit GGUF) locally on your Apple Silicon Mac. On an M5 Pro it writes about **257 tokens per second**.
+**gorilla-alloy** runs the 35-billion-parameter **Qwen4-35B-A3B** language model (`oracomputing/Qwen4-35B-A3B-Ora-GGUF`, 3.5-bit GGUF) locally on your Apple Silicon Mac. On an M5 Pro it writes about **290 tokens per second**.
 
 It is written directly in C++20, Objective-C++, and hand-tuned **Metal 4** GPU shaders. At run time it needs no llama.cpp, MLX, PyTorch, or Python, only one native binary and its compiled Metal shader library.
 
 Why use it:
 
-- **Fast local generation:** **256.6 tok/s** on an M5 Pro over six short prompts with greedy decoding, against 259.2 tok/s for Splash 1.9.0. [Benchmarks](#benchmarks) says how both were measured.
-- **Near-instant warm startup:** The first run builds a page-aligned disk cache. With it, the server is ready after **1.15 to 1.25 s**, its first request gets its first token after **48.8 ms**, and the process uses **95% less anonymous RAM**.
+- **Fast local generation:** **289.7 tok/s** on an M5 Pro over six short prompts with greedy decoding (`RedHatAI` draft), against **284.9 tok/s** with `incoai` and **255.7 tok/s** for Splash 1.9.3 (`auto`). On 4K and 22K prompts it scores **167.2 tok/s** against 148.5 for Splash. [Benchmarks](#benchmarks) says how both were measured.
+- **Near-instant warm startup:** The first run builds a page-aligned disk cache. With it, the server is ready after **1.78 s** with the default `RedHatAI` draft (**1.27 s** with `incoai`, against 2.86 s for Splash 1.9.3), its first request gets its first token after **48.8 ms**, and the process uses **95% less anonymous RAM**.
 - **Long context without slowing down:** Attention reads every token up to 2,048 tokens and switches to sparse QSA attention beyond that, so a step takes only 1% longer at 32K tokens than at 2K. The context is 32K tokens by default, and `--max-context` is tested up to 128K (`131072`).
 - **Drop-in OpenAI-compatible server:** `gorilla-alloy serve` exposes `/v1/chat/completions` (streaming SSE and non-streaming) with **multi-turn prefix reuse**, which gives the first token of a follow-up message **6.6 to 19.4 times as fast**.
 - **Exact outputs, not approximations:** Target weights are never re-quantized on disk, speculative decoding matches greedy output token-for-token, and stochastic sampling preserves the exact target distribution.
@@ -100,31 +100,49 @@ Every layer of the engine is shaped around how Apple Silicon works:
 <p>
 <picture>
   <source media="(max-width: 767px)" srcset="assets/benchmarks-phone.svg">
-  <img src="assets/benchmarks.svg" alt="Bar chart of the decode speed on six short prompts, in tokens per second on an M5 Pro, for gorilla-alloy v0.2.0 and Splash 1.9.0. Prose: 148 and 145. Code: 274 and 257. JSON: 280 and 259. Edit: 343 and 354. Math: 306 and 306. SQL: 240 and 240. Score, the mean of all six in the median round: 256.6 and 259.2.">
+  <img src="assets/benchmarks.svg" alt="Bar chart of the decode speed on six short prompts, in tokens per second on an M5 Pro, for gorilla-alloy v0.4.0 (RedHatAI) and Splash 1.9.3 (auto). Prose: 165.7 and 148.8. Code: 297.0 and 258.8. JSON: 306.0 and 264.2. Edit: 364.1 and 331.0. Math: 343.5 and 295.1. SQL: 265.9 and 238.2. Score, the mean of all six in the median round: 289.7 and 255.7.">
 </picture>
 </p>
 
-These numbers are from an **Apple M5 Pro (20 GPU cores, 64 GB of memory, macOS 27.3)** with nothing else running on the GPU, except where the text says otherwise. Both engines ran the same 3.5 bpw GGUF and the same `incoai/Qwen4-35B-A3B-DFlash2` draft. The replies were greedy (temperature 0), without thinking, and at most 512 tokens long. [docs/results.md](docs/results.md) records every run.
+These numbers are from an **Apple M5 Pro (20 GPU cores, 64 GB of memory, macOS 27.3)** with nothing else running on the GPU, except where the text says otherwise. Both engines ran the same `oracomputing/Qwen4-35B-A3B-Ora-GGUF` 3.5 bpw model over 5 rotated rounds of fresh servers (`load` 1.21 to 3.69, `cache_n = 0`, 0 errors). Replies were greedy (temperature 0), without thinking, and up to 512 tokens on short prompts or 256 tokens on long prompts. `gorilla-alloy` outputs matched bit-for-bit on 40/40 prompt pairs between `RedHatAI` and `incoai`. [docs/results.md](docs/results.md) records every run.
 
 ### Decode speed on six short prompts
 
-`gorilla-alloy bench --rounds 5` sends the six prompts of `tools/bench_prompts.json` in each round. They ask for an explanation in 300 words (prose), a Python function (code), 12 orders as JSON (json), a function rewritten (edit), a word problem solved step by step (math) and a PostgreSQL query (sql). The score is the median over the rounds of each round's mean over the six prompts. Splash's own benchmark calculates its score in the same way, here from 3 rounds.
+Each round sends the six prompts of `tools/bench_prompts.json` (`prose`, `code`, `json`, `edit`, `math`, `sql`). The score is the median over the 5 rounds of each round's mean over the six prompts.
 
-| Prompt | `gorilla-alloy` v0.2.0 (tok/s) | Splash 1.9.0 (tok/s) |
-| --- | ---: | ---: |
-| prose | 148 | 145 |
-| code | 274 | 257 |
-| json | 280 | 259 |
-| edit | 343 | 354 |
-| math | 306 | 306 |
-| sql | 240 | 240 |
-| **Score** | **256.6** (249.1 to 273.7) | **259.2** (255.3 to 265.0) |
+| Prompt | `gorilla-alloy` v0.4.0 (`RedHatAI`) | `gorilla-alloy` v0.4.0 (`incoai`) | Splash 1.9.3 (`auto`) |
+| --- | ---: | ---: | ---: |
+| prose | **165.7** | 162.3 | 148.8 |
+| code | **297.0** | 291.9 | 258.8 |
+| json | **306.0** | 294.6 | 264.2 |
+| edit | 364.1 | **367.0** | 331.0 |
+| math | **343.5** | 330.6 | 295.1 |
+| sql | **265.9** | 259.8 | 238.2 |
+| **Score** | **289.7** (264.5 to 295.1) | 284.9 (266.2 to 290.5) | 255.7 (253.6 to 257.7) |
+| Pooled tok/s | **264.8** | 259.5 | 233.0 |
+| Tokens / cycle | **4.72** | 4.59 | **4.72** |
+| Cycle time | 17.82 ms | **17.69 ms** | 20.24 ms |
+| Server ready | 1.78 s | **1.27 s** | 2.86 s |
 
-The two engines ran on different schedules, so a few tokens per second between them mean little. The five rounds of gorilla-alloy follow each other without a pause, and it slows down on the way, most likely because the chip warms up. The first round scored 273.7 tok/s and the last one 249.1. Each of Splash's three rounds started a new server, with runs of other models in between.
+Paired across the 5 rotated rounds, `gorilla-alloy` v0.4.0 (`RedHatAI`) beats Splash 1.9.3 (`auto`) in **5/5 rounds** with a median decode gain of **+13.32%** (+2.67% to +16.28%), and `incoai` beats Splash in **5/5 rounds** at **+12.24%**. Short-prompt prefill (61 to 164 tokens) favors Splash by 6.1% to 8.2% (median prefill 1,613 tok/s for `RedHatAI` and 1,664 for `incoai`, against 1,774 for Splash, which uses int8 KV/states and int8 activations above 64 tokens).
 
-On average, a decode cycle takes 1.40 ms for the `incoai` draft and 17.92 ms for the check, **19.3 ms** in all, and writes 4.57 tokens. A cycle of Splash takes 20.60 ms. (In a later head-to-head run on the same prompts, the default `RedHatAI` draft takes 1.77 ms against 1.56 ms for `incoai`; see [docs/results.md](docs/results.md).)
+### Long-context decode and prefill (4K and 22K)
 
-The code on `main` is faster than this release. It scores **300 tok/s** over 20 rounds (276.0 to 310.6). [docs/results.md](docs/results.md#300-toks) says what limits it.
+On the same 5 rotated rounds (`max_tokens = 256`, `4,107` and `22,659` prompt tokens):
+
+| Prompt | `gorilla-alloy` v0.4.0 (`RedHatAI`) | `gorilla-alloy` v0.4.0 (`incoai`) | Splash 1.9.3 (`auto`) |
+| --- | ---: | ---: | ---: |
+| 4K decode (tok/s) | **160.9** | 156.1 | 144.1 |
+| 22K decode (tok/s) | **166.6** | 157.1 | 146.6 |
+| **Long score** | **167.2** (150.5 to 179.5) | 160.7 (155.8 to 171.7) | 148.5 (144.4 to 151.1) |
+| 4K prefill (tok/s / ms) | **3,629** / 1,131.5 ms | 3,526 / 1,164.9 ms | 3,494 / 1,175.3 ms |
+| 22K prefill (tok/s / ms) | **3,592** / 6,307.4 ms | 3,429 / 6,606.7 ms | 3,541 / 6,400.3 ms |
+| Tokens / cycle | 3.03 | 2.87 | **3.10** |
+| Cycle time | 18.32 ms | **17.85 ms** | 20.94 ms |
+
+Paired across the 5 rotated rounds, `gorilla-alloy` v0.4.0 (`RedHatAI`) beats Splash 1.9.3 (`auto`) in **5/5 rounds** by **+15.79%** decode (+1.34% to +21.14%) and **+1.48%** prefill (4/5 rounds). Splash verifies a wider tree (7.40 vs 4.68 draft rows/cycle) for slightly more tokens/cycle (3.10 vs 3.03, and 3.22 vs 3.08 at 22K), while `gorilla-alloy` finishes each cycle 2.62 ms faster (18.32 vs 20.94 ms).
+
+For reference, the earlier `v0.2.0` release scored 256.6 tok/s against 259.2 tok/s for Splash 1.9.0; [docs/results.md](docs/results.md) keeps the full history.
 
 ### Other measurements
 
