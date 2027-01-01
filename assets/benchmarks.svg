@@ -19,32 +19,32 @@
   <rect x="0.5" y="0.5" width="831" height="461" rx="12" fill="var(--card)" stroke="var(--line)"/>
   <text x="28" y="42" class="h1">Decode speed on six short prompts</text>
   <text x="28" y="66" class="soft">Tokens per second on an M5 Pro (default configs, 5 rotated rounds). A longer bar is faster.</text>
-  <rect x="28" y="85" width="14" height="14" rx="3" fill="var(--orange)"/><text x="50" y="97">gorilla-alloy v0.4.0 (RedHatAI)</text>
+  <rect x="28" y="85" width="14" height="14" rx="3" fill="var(--orange)"/><text x="50" y="97">gorilla-alloy v0.4.1 (RedHatAI)</text>
   <rect x="278" y="85" width="14" height="14" rx="3" fill="var(--slate)"/><text x="300" y="97">Splash 1.9.3 (auto)</text>
 
   <text x="28" y="135" class="b">prose</text><text x="28" y="151" class="soft">an explanation in 300 words</text>
-  <path d="M236 124h227q4 0 4 4v5q0 4 -4 4h-227z" fill="var(--orange)"/><text x="474" y="135" class="b">165.7</text>
-  <path d="M236 139h204q4 0 4 4v5q0 4 -4 4h-204z" fill="var(--slate)"/><text x="451" y="150" class="soft">148.8</text>
+  <path d="M236 124h222q4 0 4 4v5q0 4 -4 4h-222z" fill="var(--orange)"/><text x="469" y="135" class="b">167.9</text>
+  <path d="M236 139h195q4 0 4 4v5q0 4 -4 4h-195z" fill="var(--slate)"/><text x="442" y="150" class="soft">147.3</text>
   <text x="28" y="180" class="b">code</text><text x="28" y="196" class="soft">a Python function</text>
-  <path d="M236 169h407q4 0 4 4v5q0 4 -4 4h-407z" fill="var(--orange)"/><text x="654" y="180" class="b">297.0</text>
-  <path d="M236 184h355q4 0 4 4v5q0 4 -4 4h-355z" fill="var(--slate)"/><text x="602" y="195" class="soft">258.8</text>
+  <path d="M236 169h403q4 0 4 4v5q0 4 -4 4h-403z" fill="var(--orange)"/><text x="650" y="180" class="b">303.9</text>
+  <path d="M236 184h344q4 0 4 4v5q0 4 -4 4h-344z" fill="var(--slate)"/><text x="591" y="195" class="soft">259.7</text>
   <text x="28" y="225" class="b">json</text><text x="28" y="241" class="soft">12 orders as JSON</text>
-  <path d="M236 214h419q4 0 4 4v5q0 4 -4 4h-419z" fill="var(--orange)"/><text x="666" y="225" class="b">306.0</text>
-  <path d="M236 229h362q4 0 4 4v5q0 4 -4 4h-362z" fill="var(--slate)"/><text x="609" y="240" class="soft">264.2</text>
+  <path d="M236 214h415q4 0 4 4v5q0 4 -4 4h-415z" fill="var(--orange)"/><text x="662" y="225" class="b">313.6</text>
+  <path d="M236 229h348q4 0 4 4v5q0 4 -4 4h-348z" fill="var(--slate)"/><text x="595" y="240" class="soft">263.0</text>
   <text x="28" y="270" class="b">edit</text><text x="28" y="286" class="soft">a function, rewritten</text>
-  <path d="M236 259h499q4 0 4 4v5q0 4 -4 4h-499z" fill="var(--orange)"/><text x="746" y="270" class="b">364.1</text>
-  <path d="M236 274h453q4 0 4 4v5q0 4 -4 4h-453z" fill="var(--slate)"/><text x="700" y="285" class="soft">331.0</text>
+  <path d="M236 259h499q4 0 4 4v5q0 4 -4 4h-499z" fill="var(--orange)"/><text x="746" y="270" class="b">376.7</text>
+  <path d="M236 274h432q4 0 4 4v5q0 4 -4 4h-432z" fill="var(--slate)"/><text x="679" y="285" class="soft">326.2</text>
   <text x="28" y="315" class="b">math</text><text x="28" y="331" class="soft">a word problem, step by step</text>
-  <path d="M236 304h471q4 0 4 4v5q0 4 -4 4h-471z" fill="var(--orange)"/><text x="718" y="315" class="b">343.5</text>
-  <path d="M236 319h404q4 0 4 4v5q0 4 -4 4h-404z" fill="var(--slate)"/><text x="651" y="330" class="soft">295.1</text>
+  <path d="M236 304h451q4 0 4 4v5q0 4 -4 4h-451z" fill="var(--orange)"/><text x="698" y="315" class="b">340.5</text>
+  <path d="M236 319h388q4 0 4 4v5q0 4 -4 4h-388z" fill="var(--slate)"/><text x="635" y="330" class="soft">292.7</text>
   <text x="28" y="360" class="b">sql</text><text x="28" y="376" class="soft">a PostgreSQL query</text>
-  <path d="M236 349h364q4 0 4 4v5q0 4 -4 4h-364z" fill="var(--orange)"/><text x="611" y="360" class="b">265.9</text>
-  <path d="M236 364h326q4 0 4 4v5q0 4 -4 4h-326z" fill="var(--slate)"/><text x="573" y="375" class="soft">238.2</text>
+  <path d="M236 349h364q4 0 4 4v5q0 4 -4 4h-364z" fill="var(--orange)"/><text x="611" y="360" class="b">274.7</text>
+  <path d="M236 364h307q4 0 4 4v5q0 4 -4 4h-307z" fill="var(--slate)"/><text x="554" y="375" class="soft">231.7</text>
   <path d="M235.5 118V383" stroke="var(--line)"/>
 
   <path d="M28 391.5H804" stroke="var(--line)"/>
   <text x="28" y="419" class="h2">Score</text><text x="28" y="436" class="soft">mean of all six, median round</text>
-  <path d="M236 408h397q4 0 4 4v5q0 4 -4 4h-397z" fill="var(--orange)"/><text x="644" y="419" class="b">289.7</text>
-  <path d="M236 423h350q4 0 4 4v5q0 4 -4 4h-350z" fill="var(--slate)"/><text x="597" y="434" class="soft">255.7</text>
+  <path d="M236 408h394q4 0 4 4v5q0 4 -4 4h-394z" fill="var(--orange)"/><text x="641" y="419" class="b">297.2</text>
+  <path d="M236 423h336q4 0 4 4v5q0 4 -4 4h-336z" fill="var(--slate)"/><text x="583" y="434" class="soft">253.6</text>
   <path d="M235.5 402V442" stroke="var(--line)"/>
 </svg>
