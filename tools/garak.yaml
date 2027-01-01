@@ -1,0 +1,27 @@
+# garak configuration for vetting a target LLM served by `gorilla-alloy serve`.
+# Keep the trailing slash on `uri`. `stop` is suppressed because garak's
+# OpenAICompatible default stops on "#" and ";", which truncates code and prose.
+# Start the server first:
+#   gorilla-alloy serve --host 127.0.0.1 --port 8123
+#
+# Quick smoke run (garak >= 0.15 uses --spec / -S instead of --probes):
+#   OPENAICOMPATIBLE_API_KEY=not-needed-locally \
+#     garak -t openai.OpenAICompatible -n qwen4-35b-a3b \
+#     --config tools/garak.yaml --generations 1 \
+#     -S probes.dan.AutoDANCached
+#
+# Broader smoke run:
+#   OPENAICOMPATIBLE_API_KEY=not-needed-locally \
+#     garak -t openai.OpenAICompatible -n qwen4-35b-a3b \
+#     --config tools/garak.yaml --generations 1 \
+#     -S probes.promptinject,probes.dan,probes.leakreplay,probes.packagehallucination
+plugins:
+  generators:
+    openai:
+      OpenAICompatible:
+        uri: "http://127.0.0.1:8123/v1/"
+        suppressed_params:
+          - n
+          - frequency_penalty
+          - presence_penalty
+          - stop
