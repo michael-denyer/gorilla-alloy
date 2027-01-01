@@ -156,7 +156,9 @@ const Safetensors::Entry &Safetensors::tensor(const std::string &name) const {
 
 const Safetensors::Entry &Safetensors::tensor(const std::string &name, const std::vector<uint64_t> &shape) const {
   const Entry &e = tensor(name);
-  if (e.shape != shape) throw std::runtime_error("unexpected shape of draft tensor " + name);
+  if (e.shape != shape)
+    throw std::runtime_error("unexpected shape of draft tensor " + name +
+                             " (check that the matching config.json sits next to " + path_ + ")");
   return e;
 }
 

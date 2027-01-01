@@ -2,8 +2,12 @@
 
 #include "json.hpp"
 
-#include <fstream>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
 #include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace q4e {
 
@@ -26,44 +30,137 @@ bool readLayerArray(const JsonValue &v, uint32_t offset, uint32_t maxLayers, std
   return true;
 }
 
+std::string readConfigFile(const std::string &path, bool &notFound) {
+  notFound = false;
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    const int err = errno;
+    if (err == ENOENT) {
+      struct stat lst {};
+      if (::lstat(path.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode))
+        throw std::runtime_error("cannot open draft config " + path + ": dangling symlink");
+      notFound = true;
+      return {};
+    }
+    throw std::runtime_error("cannot open draft config " + path + ": " + std::strerror(err));
+  }
+  std::string data;
+  char buf[4096];
+  for (;;) {
+    const ssize_t n = ::read(fd, buf, sizeof buf);
+    if (n > 0) {
+      data.append(buf, size_t(n));
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR) {
+      const int err = errno;
+      ::close(fd);
+      throw std::runtime_error("cannot read draft config " + path + ": " + std::strerror(err));
+    }
+  }
+  ::close(fd);
+  return data;
+}
+
+void checkUintConst(const JsonValue *obj, const char *key, uint32_t expected, const std::string &cfgPath) {
+  if (!obj) return;
+  const JsonValue *v = obj->get(key);
+  if (!v || v->isNull()) return;
+  uint32_t got = 0;
+  if (!readUint32Field(*v, got) || got != expected)
+    throw std::runtime_error("unsupported draft " + std::string(key) + " (expected " + std::to_string(expected) +
+                             ") in " + cfgPath);
+}
+
+void checkRopeTheta(const JsonValue *obj, const std::string &cfgPath) {
+  if (!obj) return;
+  const JsonValue *v = obj->get("rope_theta");
+  if (!v || v->isNull()) return;
+  const double got = v->isNumber() ? (v->isInt ? double(v->i64) : v->num) : -1.0;
+  if (!v->isNumber() || got != 10000000.0)
+    throw std::runtime_error("unsupported draft rope_theta (expected 10000000) in " + cfgPath);
+}
+
 } // namespace
+
+std::string formatCaptureLayers(const std::array<uint32_t, 5> &layers) {
+  std::string out;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    if (i) out.push_back(',');
+    out += std::to_string(layers[i]);
+  }
+  return out;
+}
 
 DraftConfig loadDraftConfig(const std::string &safetensorsPath, uint32_t maxLayers, uint32_t vocabSize) {
   DraftConfig cfg;
   const size_t slash = safetensorsPath.find_last_of('/');
   const std::string cfgPath = (slash == std::string::npos ? "" : safetensorsPath.substr(0, slash + 1)) + "config.json";
-  std::ifstream in(cfgPath);
-  if (!in) return cfg;
-  const JsonValue root = parseJson({std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()});
+  bool notFound = false;
+  const std::string body = readConfigFile(cfgPath, notFound);
+  if (notFound) return cfg;
+  const JsonValue root = parseJson(body);
   if (!root.isObject()) throw std::runtime_error("draft config.json must be an object: " + cfgPath);
 
-  if (const JsonValue *tlc = root.get("transformer_layer_config")) {
-    if (const JsonValue *hd = tlc->get("head_dim"))
-      if (!readUint32Field(*hd, cfg.headDim)) throw std::runtime_error("invalid draft head_dim in " + cfgPath);
-  } else if (const JsonValue *hd = root.get("head_dim")) {
-    if (!readUint32Field(*hd, cfg.headDim)) throw std::runtime_error("invalid draft head_dim in " + cfgPath);
-  }
+  const JsonValue *tlc = root.get("transformer_layer_config");
+  const JsonValue *dc = root.get("dflash_config");
+
+  const JsonValue *hd = tlc ? tlc->get("head_dim") : nullptr;
+  if (!hd) hd = root.get("head_dim");
+  if (hd && !readUint32Field(*hd, cfg.headDim)) throw std::runtime_error("invalid draft head_dim in " + cfgPath);
   if (cfg.headDim != 128u && cfg.headDim != 256u)
     throw std::runtime_error("unsupported draft head_dim (expected 128 or 256): " + std::to_string(cfg.headDim));
 
-  if (const JsonValue *dc = root.get("dflash_config")) {
-    if (const JsonValue *m = dc->get("mask_token_id"))
-      if (!readUint32Field(*m, cfg.maskTokenId)) throw std::runtime_error("invalid mask_token_id in " + cfgPath);
-  } else if (const JsonValue *m = root.get("mask_token_id")) {
-    if (!readUint32Field(*m, cfg.maskTokenId)) throw std::runtime_error("invalid mask_token_id in " + cfgPath);
-  }
+  const JsonValue *maskVal = dc ? dc->get("mask_token_id") : nullptr;
+  if (!maskVal) maskVal = root.get("mask_token_id");
+  if (maskVal && !readUint32Field(*maskVal, cfg.maskTokenId))
+    throw std::runtime_error("invalid mask_token_id in " + cfgPath);
   if (cfg.maskTokenId >= vocabSize)
     throw std::runtime_error("draft mask_token_id out of range: " + std::to_string(cfg.maskTokenId));
 
+  // vLLM Speculators configs default sliding_window_non_causal to true when omitted.
+  if (const JsonValue *smt = root.get("speculators_model_type"); smt && !smt->isNull()) cfg.nonCausalBlock = true;
+
+  bool hasCausal = false;
+  bool explicitNonCausal = false;
+  const auto applyCausal = [&](bool nonCausal, const char *field) {
+    if (hasCausal && explicitNonCausal != nonCausal)
+      throw std::runtime_error(std::string("conflicting causality field ") + field + " in " + cfgPath);
+    hasCausal = true;
+    explicitNonCausal = nonCausal;
+    cfg.nonCausalBlock = nonCausal;
+  };
   if (const JsonValue *nc = root.get("sliding_window_non_causal")) {
     if (!nc->isBool()) throw std::runtime_error("invalid sliding_window_non_causal in " + cfgPath);
-    cfg.nonCausalBlock = nc->b;
+    applyCausal(nc->b, "sliding_window_non_causal");
+  }
+  if (const JsonValue *ic = root.get("is_causal")) {
+    if (!ic->isBool()) throw std::runtime_error("invalid is_causal in " + cfgPath);
+    applyCausal(!ic->b, "is_causal");
+  }
+  if (const JsonValue *dcCausal = dc ? dc->get("causal") : nullptr) {
+    if (!dcCausal->isBool()) throw std::runtime_error("invalid dflash_config.causal in " + cfgPath);
+    applyCausal(!dcCausal->b, "dflash_config.causal");
+  }
+
+  checkUintConst(&root, "block_size", 8u, cfgPath);
+  checkUintConst(dc, "block_size", 8u, cfgPath);
+  checkUintConst(tlc, "block_size", 8u, cfgPath);
+  checkUintConst(&root, "sliding_window", 2048u, cfgPath);
+  checkUintConst(tlc, "sliding_window", 2048u, cfgPath);
+  checkRopeTheta(&root, cfgPath);
+  checkRopeTheta(root.get("rope_parameters"), cfgPath);
+  checkRopeTheta(root.get("rope_scaling"), cfgPath);
+  checkRopeTheta(tlc, cfgPath);
+  if (tlc) {
+    checkRopeTheta(tlc->get("rope_parameters"), cfgPath);
+    checkRopeTheta(tlc->get("rope_scaling"), cfgPath);
   }
 
   if (const JsonValue *aux = root.get("aux_hidden_state_layer_ids")) {
     if (!readLayerArray(*aux, 0u, maxLayers, cfg.captureLayers))
       throw std::runtime_error("invalid aux_hidden_state_layer_ids in " + cfgPath);
-  } else if (const JsonValue *dc = root.get("dflash_config")) {
+  } else if (dc) {
     if (const JsonValue *ids = dc->get("target_layer_ids"))
       if (!readLayerArray(*ids, 1u, maxLayers, cfg.captureLayers))
         throw std::runtime_error("invalid dflash_config.target_layer_ids in " + cfgPath);

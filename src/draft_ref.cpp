@@ -187,7 +187,8 @@ std::vector<uint32_t> Draft::propose(uint32_t anchor) {
         const uint32_t kh = hd / (kHeads / kKvHeads);
         const float *qr = &q[r * qDim_ + hd * dim_];
         const uint32_t blockLen = cfg_.nonCausalBlock ? R : (r + 1u);
-        const uint32_t first = pos + blockLen > kWindow ? pos + blockLen - kWindow : 0;
+        const uint32_t end = pos + r + 1u;
+        const uint32_t first = end > kWindow ? end - kWindow : 0;
         std::vector<double> sc;
         std::vector<const float *> vs;
         for (uint32_t j = first; j < pos; ++j) {

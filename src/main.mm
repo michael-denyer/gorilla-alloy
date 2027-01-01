@@ -12,6 +12,7 @@
 #include "tokenizer.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <climits>
@@ -22,6 +23,7 @@
 #include <mach-o/dyld.h>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
 #include <vector>
@@ -377,6 +379,11 @@ int serve(const GlobalFlags &g, const char *argv0, int argc, char **argv) {
     } else
       throw std::runtime_error("serve: unknown flag " + flag);
   }
+  if (g.draft.empty()) {
+    struct stat st {};
+    if (::stat(o.draftPath.c_str(), &st) != 0 && errno == ENOENT)
+      throw std::runtime_error("cannot open " + o.draftPath);
+  }
   return runServer(o);
 }
 
@@ -502,7 +509,11 @@ int main(int argc, char **argv) {
     if (cmd == "ref-spec" && argc >= 3) return refSpec(g.modelPath(), g.draftPath(), argv[2], count(3, 32));
     if (cmd == "ref-greedy" && argc >= 3) return refGreedy(g.modelPath(), argv[2], count(3, 16));
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "gorilla-alloy: %s\n", e.what());
+    std::string msg = e.what();
+    if (msg.rfind("cannot open ", 0) == 0 && msg.find(kDefaultDraft) != std::string::npos)
+      msg += "\n  download it with: hf download RedHatAI/Qwen4-35B-A3B-speculator.dflash2 model.safetensors "
+             "config.json --revision 49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a";
+    std::fprintf(stderr, "gorilla-alloy: %s\n", msg.c_str());
     return 1;
   }
   return usage();

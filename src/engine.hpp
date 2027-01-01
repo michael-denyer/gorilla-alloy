@@ -100,7 +100,7 @@ struct Scratch {
   // Logits::None (kernels/dense_m2d.metal): |x| of each row, HeadBound[rows][tiles], the tiles to rescore, and their
   // HeadScore[tile][kMaxRows]. The last two start with one tile a row, the seeds.
   BufView headNorms, headBounds, headTiles, headGroups, headScores;
-  BufView captures; // [rows][5][2048]: the mixer mix of layers 20, 24, 28, 32, 36, the draft's features
+  BufView captures; // [rows][5][2048]: the mixer mix of the configured capture layers (default 20, 24, 28, 32, 36)
 };
 
 struct EngineOptions {

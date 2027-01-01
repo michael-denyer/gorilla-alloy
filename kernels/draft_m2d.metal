@@ -581,7 +581,7 @@ inline void draft_bf16_attention_impl(device const bfloat *qkv, device const bfl
   }
   const uint position = a.position + a.rows;
   const uint blockLen = NON_CAUSAL ? 8u : (r + 1u);
-  const uint end = position + blockLen;
+  const uint end = position + r + 1u;
   const uint first = end > 2048u ? end - 2048u : 0u;
   const uint context = position > first ? position - first : 0u;
   const uint kvOff = kh * HEAD_DIM;

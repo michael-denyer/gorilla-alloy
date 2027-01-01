@@ -249,6 +249,9 @@ int dump(Gpu &gpu, const GgufModel &model, const Safetensors &weights, const cha
   in.read(reinterpret_cast<char *>(tokens.data()), std::streamsize(total) * 4);
 
   DraftModel draft(gpu, weights, model, embeddingOf(gpu, model));
+  if (draft.captureLayers() != DraftConfig::kDefaultCaptureLayers)
+    throw std::runtime_error("target dumps record layers " + formatCaptureLayers(DraftConfig::kDefaultCaptureLayers) +
+                             ", but this draft expects " + formatCaptureLayers(draft.captureLayers()));
   const BufView captures = gpu.alloc(W * 4, "captures");
   std::ofstream out(outPath, std::ios::binary);
   header[0] = 0x4C443451;

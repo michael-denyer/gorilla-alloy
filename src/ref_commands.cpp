@@ -231,6 +231,10 @@ int refDraftDump(const std::string &modelPath, const std::string &draftPath, con
   GgufModel model(modelPath);
   Safetensors weights(draftPath);
   ref::Draft draft(weights, model);
+  if (draft.captureLayers() != DraftConfig::kDefaultCaptureLayers)
+    throw std::runtime_error("ref-draft-dump: target dumps record layers " +
+                             formatCaptureLayers(DraftConfig::kDefaultCaptureLayers) + ", but this draft expects " +
+                             formatCaptureLayers(draft.captureLayers()));
   draft.narrow = true;
   FilePtr f = openFile(path, "wb", "write");
   const uint32_t out[3] = {kLatticeMagic, promptLen, total};

@@ -21,6 +21,7 @@ KERNEL_HEADERS := $(wildcard kernels/*.h) src/quant_tables.h src/types.h src/ker
 AIR := $(patsubst kernels/%.metal,$(BUILD)/%.air,$(KERNELS))
 GGUF := $(HOME)/.cache/huggingface/hub/models--oracomputing--Qwen4-35B-A3B-Ora-GGUF/snapshots/9ec7eff2ded6ad0ed4b62ed43c0de63f1065e07b/Qwen4-35B-A3B-Ora-3.5bpw-00001-of-00002.gguf
 DRAFT := $(HOME)/.cache/huggingface/hub/models--RedHatAI--Qwen4-35B-A3B-speculator.dflash2/snapshots/49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a/model.safetensors
+DRAFT_INCOAI := $(HOME)/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe/model.safetensors
 
 .PHONY: all test test-full install dmg release-tarball clean
 all: $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib
@@ -100,6 +101,7 @@ test-full: all test $(BUILD)/layer_check $(BUILD)/head_test $(BUILD)/pinned_chec
 	$(BUILD)/pinned_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE 30
 	$(BUILD)/prefill_check $(GGUF) $(BUILD)/gorilla-alloy.metallib LICENSE --chunk 2048
 	$(BUILD)/draft_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $(DRAFT) --reference LICENSE
+	@if [ -f "$(DRAFT_INCOAI)" ]; then $(BUILD)/draft_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $(DRAFT_INCOAI) --reference LICENSE; else echo "skipping incoai draft_check --reference (not cached)"; fi
 	$(BUILD)/sample_check $(GGUF) $(BUILD)/gorilla-alloy.metallib $(DRAFT) --n 10
 	$(BUILD)/cache_test $(GGUF) $(BUILD)/gorilla-alloy.metallib
 	$(BUILD)/gorilla-alloy --model $(GGUF) --draft $(DRAFT) bench --rounds 1 --nonce-seed 42 --max-tokens 32 --out $(BUILD)/nonce_a.jsonl

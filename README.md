@@ -68,7 +68,7 @@ Qwen4-35B-A3B has 35 billion parameters and, beside them, an n-gram table of 20 
 
 Writing one token at a time forces the GPU to re-read gigabytes of weights for every single word. **Speculative decoding** breaks that bottleneck without changing the model's answer:
 
-1. **Guess ahead (`1.4 ms`):** A tiny 4-bit **DFlash2** draft model guesses the next tokens, and a **prompt lookup** spots phrases or code that the text has used before. The best guesses of both form a small branching tree of up to **15 candidate next tokens**. At temperature 0, the GPU starts the draft's pass right behind the check before it, without waiting for the CPU.
+1. **Guess ahead (`1.4 ms` on the `incoai` draft):** A tiny 4-bit **DFlash2** draft model guesses the next tokens, and a **prompt lookup** spots phrases or code that the text has used before. The best guesses of both form a small branching tree of up to **15 candidate next tokens**. At temperature 0, the GPU starts the draft's pass right behind the check before it, without waiting for the CPU.
 2. **Check all guesses at once (`17.9 ms`):** The 35B target model checks **every tree position**, the last token and all the guesses, **in one Metal 4 step**. The step reads the dense weights once instead of once for each position, and an expert that several positions need only once.
 3. **Keep every right guess:** The engine walks down the tree and keeps every token that the 35B model agrees with, plus one more that the 35B model adds itself. The six benchmark prompts average between **2.7 and 6.1 tokens per cycle**, and 4.6 over all. The output is the same as that of slow one-token-at-a-time decoding.
 
@@ -122,7 +122,7 @@ These numbers are from an **Apple M5 Pro (20 GPU cores, 64 GB of memory, macOS 2
 
 The two engines ran on different schedules, so a few tokens per second between them mean little. The five rounds of gorilla-alloy follow each other without a pause, and it slows down on the way, most likely because the chip warms up. The first round scored 273.7 tok/s and the last one 249.1. Each of Splash's three rounds started a new server, with runs of other models in between.
 
-On average, a decode cycle takes 1.40 ms for the draft and 17.92 ms for the check, **19.3 ms** in all, and writes 4.57 tokens. A cycle of Splash takes 20.60 ms.
+On average, a decode cycle takes 1.40 ms for the `incoai` draft and 17.92 ms for the check, **19.3 ms** in all, and writes 4.57 tokens. A cycle of Splash takes 20.60 ms. (In a later head-to-head run on the same prompts, the default `RedHatAI` draft takes 1.77 ms against 1.56 ms for `incoai`; see [docs/results.md](docs/results.md).)
 
 The code on `main` is faster than this release. It scores **300 tok/s** over 20 rounds (276.0 to 310.6). [docs/results.md](docs/results.md#300-toks) says what limits it.
 
@@ -132,7 +132,7 @@ These are from 21 December 2026, from the versions just before release v0.1.0.
 
 - **Reading a short prompt:** 48 tokens take **55.6 ms**, and 512 tokens take 214.1 ms (2,392 tok/s).
 - **Reading a long prompt:** Prompts of 1K, 2K, 4K and 16K tokens are read at **2,636, 2,753, 2,482 and 2,098 tok/s**. That is 4.2 to 4.7 times as fast as reading 16 tokens at a time. Splash 1.9.0 is faster here, with 3,339 tok/s for 2K tokens and 3,167 tok/s for 8K tokens.
-- **Long context:** A decode cycle takes about **18.87 ms** after 2K tokens and about **19.06 ms** after 32K tokens. That is 17.46 and 17.65 ms for the check, and 1.41 ms for the draft. Splash 1.9.0 takes 18.78 ms and 19.43 ms.
+- **Long context:** A decode cycle takes about **18.87 ms** after 2K tokens and about **19.06 ms** after 32K tokens. That is 17.46 and 17.65 ms for the check, and 1.41 ms for the `incoai` draft. Splash 1.9.0 takes 18.78 ms and 19.43 ms.
 - **Follow-up messages:** The server keeps the state of the last chat, so the first token of a follow-up message comes after **54.1 ms** instead of 356.2 ms, which is 6.6 times as fast. With 2.7K tokens of history, it is 15.5 to 19.4 times as fast.
 - **Sampling:** At temperature 0.7, the same six prompts score **235.1 tok/s** (214.7 to 247.3), with 4.38 tokens a cycle.
 - **Start-up and memory:** Once the cache exists, the server is ready after **1.15 to 1.25 s** and gives the first token of its first request after 48.8 ms. It needs **0.63 GiB** of anonymous memory of its own, against 13.60 GiB without the cache. An `MTLResidencySet` on the command queue holds the **16 GB** of weight buffers that the GPU reads, so a 64-token prompt after a four-second idle pause starts in 52 ms instead of 560 ms. The remaining 12 GB of CPU-only GGUF and draft Safetensors data stay outside the residency set.
