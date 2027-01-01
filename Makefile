@@ -6,7 +6,7 @@ PREFIX ?= /usr/local
 DIST := dist
 CXX := clang++
 WERROR ?=
-CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter $(WERROR) -DGORILLA_ALLOY_VERSION=\"$(VERSION)\"
+CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -Werror=format-security $(WERROR) -DGORILLA_ALLOY_VERSION=\"$(VERSION)\"
 OBJCXXFLAGS := $(CXXFLAGS) -fobjc-arc
 FRAMEWORKS := -framework Metal -framework Foundation -framework IOSurface
 BUILD := build
@@ -135,11 +135,15 @@ LIB_FUZZING_ENGINE ?= -fsanitize=fuzzer
 FUZZ_SECONDS ?= 60
 FUZZ_SMOKE_RUNS ?= 5000
 FUZZ_DIR := $(BUILD)/fuzz
-FUZZ_TARGETS := fuzz_gguf fuzz_safetensors fuzz_tokenizer fuzz_vocabulary fuzz_server
-FUZZ_SRC := src/gguf.cpp src/safetensors.cpp src/tokenizer.cpp src/json.cpp src/http.cpp
-FUZZ_FLAGS := $(CXXFLAGS) -O1 -fno-omit-frame-pointer -include fuzz/memory_file.hpp \
+FUZZ_TARGETS := fuzz_gguf fuzz_safetensors fuzz_draft_config fuzz_chat fuzz_tokenizer fuzz_vocabulary fuzz_server
+FUZZ_SRC := src/gguf.cpp src/safetensors.cpp src/draft_config.cpp src/tokenizer.cpp src/json.cpp src/http.cpp src/sampling_cpu.cpp
+FUZZ_FLAGS := $(CXXFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O1 -fno-omit-frame-pointer -include fuzz/memory_file.hpp \
               -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all
 .PHONY: fuzz fuzz-seeds fuzz-smoke $(FUZZ_TARGETS)
+
+$(FUZZ_DIR)/fuzz_chat: fuzz/fuzz_chat.cpp $(wildcard fuzz/*.hpp) $(FUZZ_SRC) src/chat.mm $(wildcard src/*.hpp src/*.h) src/unicode_tables.inc
+	mkdir -p $(FUZZ_DIR)
+	$(CXX) $(FUZZ_FLAGS) -o $@ $< $(FUZZ_SRC) -x c++ src/chat.mm -x none $(LIB_FUZZING_ENGINE)
 
 $(FUZZ_DIR)/%: fuzz/%.cpp $(wildcard fuzz/*.hpp) $(FUZZ_SRC) $(wildcard src/*.hpp src/*.h) src/unicode_tables.inc
 	mkdir -p $(FUZZ_DIR)

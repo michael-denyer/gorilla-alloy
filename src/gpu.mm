@@ -41,9 +41,12 @@ Gpu::Gpu(const std::string &metallibPath) {
   if (!device_) throw std::runtime_error("no Metal device");
   queue_ = [device_ newCommandQueue];
   NSError *err = nil;
-  NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallibPath.c_str()]];
+  NSString *nsPath = [NSString stringWithUTF8String:metallibPath.c_str()];
+  if (!nsPath) throw std::runtime_error("invalid UTF-8 metallib path: " + metallibPath);
+  NSURL *url = [NSURL fileURLWithPath:nsPath];
   library_ = [device_ newLibraryWithURL:url error:&err];
-  if (!library_) throw std::runtime_error("cannot load " + metallibPath + ": " + err.localizedDescription.UTF8String);
+  if (!library_)
+    throw std::runtime_error("cannot load " + metallibPath + ": " + (err.localizedDescription.UTF8String ?: "unknown error"));
   grids_ = makeGrids(device_);
   residency_ = [device_ newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
   if (!residency_) throw std::runtime_error(std::string("no residency set: ") + err.localizedDescription.UTF8String);
@@ -98,7 +101,8 @@ BufView Gpu::alloc(uint64_t bytes, const char *label) {
 BufView Gpu::allocScratch(uint64_t bytes, const char *label) {
   const uint64_t len = std::max<uint64_t>(bytes, 16);
   id<MTLBuffer> b = own([device_ newBufferWithLength:len options:MTLResourceStorageModeShared]);
-  if (label) b.label = [NSString stringWithUTF8String:label];
+  if (label)
+    if (NSString *nsLabel = [NSString stringWithUTF8String:label]) b.label = nsLabel;
   allocated_ += b.length;
   return {b, 0, static_cast<uint8_t *>(b.contents), bytes};
 }
@@ -148,11 +152,13 @@ void Gpu::zero(const std::vector<BufView> &to) {
 
 id Gpu::pipeline(const std::string &name) {
   if (auto it = pipelines_.find(name); it != pipelines_.end()) return it->second;
-  id<MTLFunction> fn = [library_ newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
+  NSString *nsName = [NSString stringWithUTF8String:name.c_str()];
+  if (!nsName) throw std::runtime_error("invalid UTF-8 kernel name: " + name);
+  id<MTLFunction> fn = [library_ newFunctionWithName:nsName];
   if (!fn) throw std::runtime_error("no kernel " + name);
   NSError *err = nil;
   id<MTLComputePipelineState> ps = [device_ newComputePipelineStateWithFunction:fn error:&err];
-  if (!ps) throw std::runtime_error("pipeline " + name + ": " + err.localizedDescription.UTF8String);
+  if (!ps) throw std::runtime_error("pipeline " + name + ": " + (err.localizedDescription.UTF8String ?: "unknown error"));
   pipelines_[name] = ps;
   return ps;
 }

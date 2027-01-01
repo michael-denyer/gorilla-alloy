@@ -10,6 +10,8 @@ namespace q4e {
 namespace {
 
 constexpr size_t kMaxModelBytes = 1024; // every chunk of a stream repeats the name
+constexpr size_t kMaxStopStrings = 8;
+constexpr size_t kMaxStopBytes = 256;
 
 std::string normalizeEffort(const std::string &raw) {
   const std::string s = toLowerAscii(raw);
@@ -28,6 +30,7 @@ std::string extractContent(const JsonValue &v) {
     for (const JsonValue &part : v.arr) {
       if (!part.isObject()) throw std::runtime_error("message content array elements must be objects");
       const JsonValue *type = part.get("type");
+      if (type && !type->isString()) throw std::runtime_error("message content part type must be a string");
       const std::string kind = type ? type->str : "text"; // a part has its text under the name of its type
       const JsonValue *text = part.get(kind);
       if ((kind != "text" && kind != "refusal") || !text || !text->isString())
@@ -104,12 +107,18 @@ ChatRequest parseChatRequest(const std::string &body, const std::string &default
     req.stream = v->b;
   }
   if (const JsonValue *v = root.get("stop"); v && !v->isNull()) {
+    auto addStop = [&](const std::string &s) {
+      if (s.empty()) return;
+      if (s.size() > kMaxStopBytes) throw std::runtime_error("stop string is too long");
+      if (req.stop.size() >= kMaxStopStrings) throw std::runtime_error("too many stop strings");
+      req.stop.push_back(s);
+    };
     if (v->isString()) {
-      if (!v->str.empty()) req.stop.push_back(v->str);
+      addStop(v->str);
     } else if (v->isArray()) {
       for (const JsonValue &s : v->arr) {
         if (!s.isString()) throw std::runtime_error("stop entries must be strings");
-        if (!s.str.empty()) req.stop.push_back(s.str);
+        addStop(s.str);
       }
     } else {
       throw std::runtime_error("stop must be a string or array of strings");

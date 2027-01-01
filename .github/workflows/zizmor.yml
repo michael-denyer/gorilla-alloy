@@ -34,3 +34,26 @@ jobs:
           annotations: true
           persona: pedantic
           min-severity: low
+
+  arbitre:
+    name: Workflow policy (arbitre)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install arbitre 3.3.0
+        run: |
+          url="https://github.com/jdx/arbitre/releases/download/v3.3.0/arbitre_3.3.0_linux_amd64.tar.gz"
+          sha="56bae65c472f5ab3ce72501dbd3d8fa335a78d7f2148f01c1de57de71f437c76"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --show-error --location --proto '=https' --tlsv1.2 --retry 3 "$url" -o "$tmp/arbitre.tar.gz"
+          echo "$sha  $tmp/arbitre.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/arbitre.tar.gz" -C "$tmp" arbitre
+          install -m 0755 "$tmp/arbitre" /usr/local/bin/arbitre
+      - name: Run arbitre
+        run: arbitre --strict-exit --format github

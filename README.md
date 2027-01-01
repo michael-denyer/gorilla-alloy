@@ -247,7 +247,7 @@ A follow-up turn that reuses the prefix (`cache_n` above 0) can give different t
 
 A message may quote the chat template: `<|im_start|>`, `<|im_end|>` and `<|endoftext|>` inside a message are plain text and do not end its turn. The model can still follow instructions in a text that you pass on to it.
 
-Web pages cannot use the server unless you name their origin, for example `--cors-origin http://localhost:3000`, or allow all of them with `--cors-origin '*'`. A page that uses the model can also read its replies. Programs that are not web pages, such as `curl` and the OpenAI SDKs, need no flag.
+Web pages cannot use the server unless you name their origin, for example `--cors-origin http://localhost:3000`, or allow all of them with `--cors-origin '*'`. A page that uses the model can also read its replies. On loopback binds, only loopback `Host` headers (`127.0.0.1`, `localhost`, `localhost.`, `::1`) are accepted by default; pass `--allowed-host NAME` (repeatable) to allow extra hostnames such as `host.docker.internal` or `*.local` names. Programs that are not web pages connecting over loopback need no flag.
 
 Ctrl-C or `SIGTERM` stops the server once the requests in progress are done. A second one stops it at once.
 
@@ -275,6 +275,7 @@ Accepted by every command:
 | `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache (13.9 GB). A cache there is deleted 30 days after it was last opened, or after it was written if only v0.1.0 opens it |
 | `--no-cache` | `GORILLA_ALLOY_NO_CACHE=1` | off | Disable the persistent repack cache and repack in memory |
 | `--cors-origin ORIGIN` | none | none | `serve` only: the web page origin that may use the server, or `*` for all |
+| `--allowed-host NAME` | none | none | `serve` only (repeatable): extra `Host` header name allowed on non-wildcard binds |
 
 `--` ends these flags, so `gorilla-alloy greedy -- --model` takes `--model` as its prompt.
 

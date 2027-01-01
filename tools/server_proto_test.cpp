@@ -714,6 +714,111 @@ void testReplyRandom(std::mt19937_64 &rng) {
   check("reply:random", stops > 2000 && both > 2000, "too few replies with a stop, or with reasoning and content");
 }
 
+void testSecurityHardening() {
+  // JSON node-count cap prevents memory amplification bombs.
+  {
+    std::string bomb = "[";
+    for (size_t i = 0; i <= q4e::kMaxJsonNodes; ++i) {
+      if (i) bomb += ',';
+      bomb += '0';
+    }
+    bomb += ']';
+    bool threw = false;
+    try {
+      (void)q4e::parseJson(bomb);
+    } catch (const std::exception &) {
+      threw = true;
+    }
+    check("sec:json-node-cap", threw, "expected parseJson to reject node bomb");
+  }
+
+  // Chat stop limits and content part type check.
+  auto chatThrows = [](const std::string &body) {
+    try {
+      (void)q4e::parseChatRequest(body, "qwen4");
+      return false;
+    } catch (const std::exception &) {
+      return true;
+    }
+  };
+  check("sec:stop-count-cap",
+        chatThrows(R"({"messages":[{"role":"user","content":"hi"}],"stop":["1","2","3","4","5","6","7","8","9"]})"),
+        "expected >8 stop strings to throw");
+  check("sec:stop-len-cap",
+        chatThrows("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stop\":\"" + std::string(300, 'x') + "\"}"),
+        "expected >256-byte stop string to throw");
+  check("sec:content-type-nonstring",
+        chatThrows(R"({"messages":[{"role":"user","content":[{"type":123,"text":"hi"}]}]})"),
+        "expected non-string content part type to throw");
+
+  // Strict HTTP request-line and header parsing.
+  auto hdrErr = [](const std::string &block) {
+    q4e::HttpRequest req{};
+    q4e::HttpError err{};
+    return !q4e::parseHttpRequestHeader(block, req, err) && err.status == 400;
+  };
+  check("sec:http-te-and-cl",
+        hdrErr("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 4"),
+        "expected TE+CL to fail with 400");
+  check("sec:http-dup-te",
+        hdrErr("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity"),
+        "expected duplicate TE to fail with 400");
+  check("sec:http-header-no-colon",
+        hdrErr("GET /health HTTP/1.1\r\nBadHeaderLine"),
+        "expected malformed header line to fail with 400");
+  check("sec:http-header-ws-before-colon",
+        hdrErr("GET /health HTTP/1.1\r\nHost : localhost"),
+        "expected whitespace before colon to fail with 400");
+  check("sec:http-bad-version",
+        hdrErr("GET /health HTTP/2.0\r\nHost: localhost"),
+        "expected unsupported HTTP version to fail with 400");
+  check("sec:http-extra-reqline-token",
+        hdrErr("GET /health HTTP/1.1 EXTRA\r\nHost: localhost"),
+        "expected extra request-line token to fail with 400");
+
+  // Host header parsing and allowlist checks.
+  check("sec:strip-host-port", q4e::stripHostPort("127.0.0.1:8123") == "127.0.0.1", "IPv4 with port");
+  check("sec:strip-host-port", q4e::stripHostPort("LOCALHOST:8123") == "localhost", "uppercase hostname with port");
+  check("sec:strip-host-port", q4e::stripHostPort("[::1]:8123") == "::1", "bracketed IPv6 with port");
+  check("sec:strip-host-port", q4e::stripHostPort("[::1]") == "::1", "bracketed IPv6 without port");
+  check("sec:strip-host-port", q4e::stripHostPort("::1") == "::1", "bare IPv6");
+  check("sec:strip-host-port", q4e::stripHostPort("[::1").empty(), "unclosed IPv6 bracket");
+  check("sec:strip-host-port", q4e::stripHostPort("[::1]evil").empty(), "trailing garbage after IPv6 bracket");
+  check("sec:strip-host-port", q4e::stripHostPort("").empty(), "empty host");
+
+  // Default loopback bind allows loopback variants and rejects others.
+  for (const char *h : {"127.0.0.1", "127.0.0.1:8123", "localhost", "LOCALHOST:8123", "localhost.", "[::1]", "[::1]:8123", "::1"})
+    check("sec:allowed-host-loopback", q4e::isAllowedHost(h, "127.0.0.1"), std::string("loopback should allow ") + h);
+  for (const char *h : {"evil.example", "127.0.0.2", "host.docker.internal", "macbook.local", "", "[::1", "[::1]evil"})
+    check("sec:allowed-host-loopback-reject", !q4e::isAllowedHost(h, "127.0.0.1"), std::string("loopback should reject ") + h);
+
+  // Bracketed IPv6 loopback bind behaves the same.
+  check("sec:allowed-host-ipv6-bind", q4e::isAllowedHost("[::1]:8123", "[::1]"), "bracketed IPv6 bind");
+  check("sec:allowed-host-ipv6-bind", q4e::isAllowedHost("localhost:8123", "::1"), "IPv6 loopback accepts localhost");
+
+  // Explicit --allowed-host allowlist.
+  const std::vector<std::string> extra = {"host.docker.internal", "MyMac.local:8123"};
+  check("sec:allowed-host-extra", q4e::isAllowedHost("host.docker.internal:8123", "127.0.0.1", extra),
+        "allowed-host with port");
+  check("sec:allowed-host-extra", q4e::isAllowedHost("HOST.DOCKER.INTERNAL", "127.0.0.1", extra),
+        "allowed-host case-insensitive");
+  check("sec:allowed-host-extra", q4e::isAllowedHost("mymac.local", "127.0.0.1", extra),
+        "allowed-host entry with port");
+  check("sec:allowed-host-extra", !q4e::isAllowedHost("other.local", "127.0.0.1", extra),
+        "unlisted host still rejected");
+
+  // Wildcard binds disable Host restriction.
+  for (const char *bind : {"0.0.0.0", "::", ""})
+    check("sec:allowed-host-wildcard", q4e::isAllowedHost("evil.example", bind), std::string("wildcard bind ") + bind);
+
+  // Non-loopback specific bind accepts only itself and explicit allowedHosts.
+  check("sec:allowed-host-specific", q4e::isAllowedHost("192.168.1.5:8123", "192.168.1.5"), "specific bind self");
+  check("sec:allowed-host-specific", !q4e::isAllowedHost("localhost:8123", "192.168.1.5"),
+        "specific bind rejects localhost");
+  check("sec:allowed-host-specific", q4e::isAllowedHost("host.docker.internal", "192.168.1.5", extra),
+        "specific bind accepts allowed-host");
+}
+
 } // namespace
 
 int main() {
@@ -724,6 +829,7 @@ int main() {
   testSendQueue(rng);
   testMiscHelpers();
   testChatRequest();
+  testSecurityHardening();
   testReplyBytes();
   testReplyText();
   testReplyRandom(rng);

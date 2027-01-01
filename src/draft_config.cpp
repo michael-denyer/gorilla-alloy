@@ -31,8 +31,9 @@ bool readLayerArray(const JsonValue &v, uint32_t offset, uint32_t maxLayers, std
 }
 
 std::string readConfigFile(const std::string &path, bool &notFound) {
+  constexpr uint64_t kMaxDraftConfigBytes = 1024 * 1024;
   notFound = false;
-  const int fd = ::open(path.c_str(), O_RDONLY);
+  const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
   if (fd < 0) {
     const int err = errno;
     if (err == ENOENT) {
@@ -44,11 +45,20 @@ std::string readConfigFile(const std::string &path, bool &notFound) {
     }
     throw std::runtime_error("cannot open draft config " + path + ": " + std::strerror(err));
   }
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || uint64_t(st.st_size) > kMaxDraftConfigBytes) {
+    ::close(fd);
+    throw std::runtime_error("draft config.json must be a regular file <= 1 MiB: " + path);
+  }
   std::string data;
   char buf[4096];
   for (;;) {
     const ssize_t n = ::read(fd, buf, sizeof buf);
     if (n > 0) {
+      if (uint64_t(n) > kMaxDraftConfigBytes - data.size()) {
+        ::close(fd);
+        throw std::runtime_error("draft config.json exceeds 1 MiB: " + path);
+      }
       data.append(buf, size_t(n));
     } else if (n == 0) {
       break;
