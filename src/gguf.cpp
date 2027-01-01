@@ -240,8 +240,9 @@ void GgufModel::parse(uint32_t fileIndex) {
   }
   if (!std::has_single_bit(alignment) || alignment < 8)
     throw std::runtime_error("gguf: alignment must be a power of two >= 8");
+  if (nTensors > uint64_t(r.end - r.p) / 24ull) throw std::runtime_error("gguf: truncated tensor table");
   std::vector<Tensor> pending;
-  pending.reserve(nTensors);
+  pending.reserve(size_t(nTensors));
   for (uint64_t i = 0; i < nTensors; ++i) {
     Tensor t;
     t.name = r.str();
