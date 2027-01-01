@@ -183,6 +183,15 @@ void safetensorsCases() {
   refuses<Safetensors>("safetensors: duplicate tensor",
                        safetensors(R"({"t":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"t":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}})", 8),
                        "duplicate JSON object key");
+  refuses<Safetensors>("safetensors: duplicate nested key",
+                       safetensors(R"({"t":{"dtype":"BF16","dtype":"F32","shape":[2,2],"data_offsets":[0,8]}})", 8),
+                       "duplicate JSON object key");
+  refuses<Safetensors>("safetensors: duplicate __metadata__ key",
+                       safetensors(R"({"__metadata__":{"a":"1","a":"2"},"t":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}})", 8),
+                       "duplicate JSON object key");
+  refuses<Safetensors>("safetensors: duplicate escaped key",
+                       safetensors(R"({"t":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"\u0074":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}})", 8),
+                       "duplicate JSON object key");
 }
 
 std::string vocabulary(const std::vector<std::string> &tokens, const std::vector<int32_t> &types) {

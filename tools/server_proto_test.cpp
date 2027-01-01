@@ -284,6 +284,56 @@ void testChunkedDecoder(std::mt19937_64 &rng) {
   expectErr("chunked:trailer-too-large", "0\r\n" + std::string(q4e::kMaxHeaderBytes + 1, 'a') + "\r\n\r\n", 400,
             "chunked trailer exceeds maximum size");
   expectErr("chunked:trailer-unterminated", "0\r\nX-Sum: abc\r\n", 400, "unexpected EOF after final chunk");
+  // Chunked trailer fed byte-by-byte, cumulative cap, and exact-cap split final CRLF.
+  {
+    const std::string wire = "5\r\nhello\r\n0\r\nX-Sum: abc\r\nX-More: def\r\n\r\n";
+    size_t idx = 0;
+    auto readOne = [&](std::string &buf) {
+      if (idx >= wire.size()) return false;
+      buf += wire[idx++];
+      return true;
+    };
+    std::string raw, out;
+    q4e::HttpError err{};
+    check("chunked:trailer-trickle", q4e::decodeChunkedBody(raw, 0, out, err, readOne) && out == "hello", err.message);
+  }
+  {
+    // Cumulative trailer size crossing kMaxHeaderBytes across many short lines (also triggers mid-trailer erase).
+    const std::string line = "X-T: " + std::string(100, 'a') + "\r\n"; // 107 bytes
+    const size_t nLines = q4e::kMaxHeaderBytes / line.size() + 1;
+    size_t sent = 0;
+    auto readLines = [&](std::string &buf) {
+      if (sent++ < nLines) {
+        buf += line;
+        return true;
+      }
+      buf += "\r\n";
+      return true;
+    };
+    std::string raw = "0\r\n", out;
+    q4e::HttpError err{};
+    check("chunked:trailer-cumulative-cap",
+          !q4e::decodeChunkedBody(raw, 0, out, err, readLines) && err.status == 400 &&
+              err.message == "chunked trailer exceeds maximum size",
+          err.message);
+  }
+  {
+    // Exact kMaxHeaderBytes trailer passes even when the terminating CRLF arrives split across reads.
+    const std::string exactLine = "X:" + std::string(q4e::kMaxHeaderBytes - 4, 'b') + "\r\n";
+    int step = 0;
+    auto readSplit = [&](std::string &buf) {
+      if (step == 0) buf += exactLine;
+      else if (step == 1) buf += '\r';
+      else if (step == 2) buf += '\n';
+      else return false;
+      ++step;
+      return true;
+    };
+    std::string raw = "0\r\n", out;
+    q4e::HttpError err{};
+    check("chunked:trailer-exact-cap-split", q4e::decodeChunkedBody(raw, 0, out, err, readSplit) && out.empty(),
+          err.message);
+  }
   expectOk("chunked:single", "5\r\nhello\r\n0\r\n\r\n", "hello");
   expectOk("chunked:ext", "5;ext=1;foo=bar\r\nhello\r\n6 ; x\r\n world\r\n0;last\r\n\r\n", "hello world");
   expectOk("chunked:hex-case", "a\r\n0123456789\r\nA\r\nabcdefghij\r\n0\r\n\r\n", "0123456789abcdefghij");
@@ -819,7 +869,7 @@ void testSecurityHardening() {
   for (const char *bind : {"0.0.0.0", "::", ""})
     check("sec:allowed-host-wildcard", q4e::isAllowedHost("evil.example", bind), std::string("wildcard bind ") + bind);
   // Wildcard binds with --allowed-host keep loopback allowed and reject unlisted hosts.
-  for (const char *bind : {"0.0.0.0", "::"}) {
+  for (const char *bind : {"0.0.0.0", "::", ""}) {
     check("sec:allowed-host-wildcard-extra", q4e::isAllowedHost("localhost:8123", bind, extra),
           std::string("wildcard+extra allows localhost on ") + bind);
     check("sec:allowed-host-wildcard-extra", q4e::isAllowedHost("127.0.0.1:8123", bind, extra),

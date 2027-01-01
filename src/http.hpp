@@ -53,8 +53,7 @@ int bindListenSocket(const std::string &host, uint16_t port);
 // False with `err` set if the client does not send a whole request.
 bool readHttpRequest(int fd, HttpRequest &req, HttpError &err);
 
-// Sends all of it. Waits for a client that reads slowly, but gives up on one that has
-// stopped: kIoTimeoutSec without progress.
+// Sends all of it. Allows kIoTimeoutSec * 4 plus 1 s per 16 KiB of payload (a 16 KiB/s floor).
 bool sendAll(int fd, const std::string &s);
 
 // Buffered stream output with a read offset, so a slow client does not cause O(N^2) shifts.

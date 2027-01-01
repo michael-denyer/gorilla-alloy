@@ -688,7 +688,6 @@ inline void draft_bf16_attention_impl(device const bfloat *qkv, device const bfl
 DEF_DRAFT_ATTN(draft_bf16_attention, 128u, false)
 DEF_DRAFT_ATTN(draft_bf16_attention_d128_nc, 128u, true)
 DEF_DRAFT_ATTN(draft_bf16_attention_d256, 256u, false)
-DEF_DRAFT_ATTN(draft_bf16_attention_d256_nc, 256u, true)
 
 // Tiled, split-context non-causal HD=256 draft attention (5 splits x 8 q-pairs = 40 TGs = 2 exact
 // waves on 20-core M5 Pro; TILE=16 half4 sK/sV shared across all 8 rows -> 16 KB TG mem, 0 spill).

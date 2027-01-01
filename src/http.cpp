@@ -156,7 +156,7 @@ bool readSome(int fd, std::string &buf, std::chrono::steady_clock::time_point de
 }
 
 bool sendAll(int fd, const char *data, size_t len) {
-  const int64_t deadlineSec = std::max<int64_t>(kIoTimeoutSec * 4, int64_t(len / (64 * 1024)));
+  const int64_t deadlineSec = int64_t(kIoTimeoutSec) * 4 + int64_t(len / (16 * 1024));
   const auto hardDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(deadlineSec);
   size_t sent = 0;
   while (sent < len) {
@@ -257,7 +257,9 @@ bool decodeChunkedBody(std::string &raw, size_t pos, std::string &out, HttpError
       for (;;) {
         size_t lineEnd;
         while ((lineEnd = raw.find("\r\n", pos)) == std::string::npos) {
-          if (raw.size() - pos > kMaxHeaderBytes - trailerBytes)
+          const size_t avail = raw.size() - pos;
+          const bool couldBeFinalCrlf = avail == 0 || (avail == 1 && raw[pos] == '\r');
+          if (!couldBeFinalCrlf && avail > kMaxHeaderBytes - trailerBytes)
             return refuse(err, 400, "chunked trailer exceeds maximum size");
           if (!readMore || !readMore(raw)) return refuse(err, 400, "unexpected EOF after final chunk");
         }

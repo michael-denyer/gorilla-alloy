@@ -369,7 +369,7 @@ void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
   constexpr uint32_t R = kRows, P = kProposals;
   const bool d256 = cfg_.headDim == 256u;
   const char *qkKernel = d256 ? "draft_bf16_qk_prepare_d256" : "draft_bf16_qk_prepare";
-  const char *attnKernel = d256 ? (cfg_.nonCausalBlock ? "draft_bf16_attention_d256_nc" : "draft_bf16_attention_d256")
+  const char *attnKernel = d256 ? "draft_bf16_attention_d256"
                                 : (cfg_.nonCausalBlock ? "draft_bf16_attention_d128_nc" : "draft_bf16_attention");
   const auto matAf4 = [&](const Af4Mat &w, BufView x, BufView y) {
     m2dAf4(enc, false, w.K >= 2048u ? 16u : 8u, {w.tile, x, y}, w.K, w.N, R);
