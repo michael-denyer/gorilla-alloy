@@ -25,7 +25,8 @@ bool isLoopbackHost(const std::string &host) {
 std::string stripHostPort(const std::string &raw) {
   if (raw.empty()) return "";
   auto validPort = [](std::string_view p) {
-    if (p.empty() || p.size() > 5) return false;
+    if (p.empty()) return true;
+    if (p.size() > 5) return false;
     uint32_t v = 0;
     for (char c : p) {
       if (c < '0' || c > '9') return false;
@@ -52,11 +53,13 @@ std::string stripHostPort(const std::string &raw) {
 
 bool isAllowedHost(const std::string &hostHeader, const std::string &bindHost,
                    const std::vector<std::string> &allowedHosts) {
-  if ((bindHost.empty() || bindHost == "0.0.0.0" || bindHost == "::") && allowedHosts.empty()) return true;
+  const bool wildcard = bindHost.empty() || bindHost == "0.0.0.0" || bindHost == "::";
+  if (wildcard && allowedHosts.empty()) return true;
   const std::string h = stripHostPort(hostHeader);
   if (h.empty()) return false;
   if (h == stripHostPort(bindHost)) return true;
-  if (isLoopbackHost(bindHost) && (h == "127.0.0.1" || h == "localhost" || h == "localhost." || h == "::1"))
+  if ((wildcard || isLoopbackHost(bindHost)) &&
+      (h == "127.0.0.1" || h == "localhost" || h == "localhost." || h == "::1"))
     return true;
   for (const std::string &entry : allowedHosts) {
     const std::string allowed = stripHostPort(entry);
@@ -153,7 +156,8 @@ bool readSome(int fd, std::string &buf, std::chrono::steady_clock::time_point de
 }
 
 bool sendAll(int fd, const char *data, size_t len) {
-  const auto hardDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(kIoTimeoutSec * 4);
+  const int64_t deadlineSec = std::max<int64_t>(kIoTimeoutSec * 4, int64_t(len / (64 * 1024)));
+  const auto hardDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(deadlineSec);
   size_t sent = 0;
   while (sent < len) {
     const ssize_t n = ::send(fd, data + sent, len - sent, 0);
@@ -249,12 +253,27 @@ bool decodeChunkedBody(std::string &raw, size_t pos, std::string &out, HttpError
     if (!parseSize(sizeLine, 16, chunkSize)) return refuse(err, 400, "invalid chunk size");
     pos = crlf + 2;
     if (chunkSize == 0) {
-      while (raw.size() - pos < 2) {
-        if (!readMore || !readMore(raw)) return refuse(err, 400, "unexpected EOF after final chunk");
+      size_t trailerBytes = 0;
+      for (;;) {
+        size_t lineEnd;
+        while ((lineEnd = raw.find("\r\n", pos)) == std::string::npos) {
+          if (raw.size() - pos > kMaxHeaderBytes - trailerBytes)
+            return refuse(err, 400, "chunked trailer exceeds maximum size");
+          if (!readMore || !readMore(raw)) return refuse(err, 400, "unexpected EOF after final chunk");
+        }
+        const size_t lineLen = lineEnd - pos;
+        if (lineLen > kMaxHeaderBytes - trailerBytes)
+          return refuse(err, 400, "chunked trailer exceeds maximum size");
+        pos = lineEnd + 2;
+        if (lineLen == 0) return true;
+        if (lineLen + 2 > kMaxHeaderBytes - trailerBytes)
+          return refuse(err, 400, "chunked trailer exceeds maximum size");
+        trailerBytes += lineLen + 2;
+        if (pos >= kMaxHeaderBytes) {
+          raw.erase(0, pos);
+          pos = 0;
+        }
       }
-      if (raw[pos] != '\r' || raw[pos + 1] != '\n')
-        return refuse(err, 400, "missing CRLF after final chunk");
-      return true;
     }
     if (chunkSize > kMaxBodyBytes - out.size()) return refuse(err, 413, "request body exceeds maximum size");
     while (raw.size() - pos < size_t(chunkSize) + 2) {

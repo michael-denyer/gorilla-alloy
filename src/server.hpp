@@ -17,7 +17,7 @@ struct ServerOptions {
   EngineOptions engine;
   TreePolicy policy;
   std::string corsOrigin; // the web page origin that may use the server, "*" for any, empty for none
-  std::vector<std::string> allowedHosts; // extra Host header names allowed on non-wildcard binds
+  std::vector<std::string> allowedHosts; // extra Host header names allowed; on wildcard binds loopback stays allowed, list LAN IPs
 };
 
 // Runs a POSIX-socket OpenAI-compatible HTTP/1.1 server until SIGINT or SIGTERM.

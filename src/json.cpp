@@ -12,7 +12,8 @@ namespace {
 
 class JsonParser {
 public:
-  explicit JsonParser(const std::string &s) : s_(s) {}
+  explicit JsonParser(const std::string &s, bool rejectDuplicateKeys = false)
+      : s_(s), rejectDuplicateKeys_(rejectDuplicateKeys) {}
 
   JsonValue parse() {
     JsonValue v = parseValue(0);
@@ -182,7 +183,12 @@ private:
       for (;;) {
         const std::string key = parseString();
         expect(':');
-        v.obj[key] = parseValue(depth + 1);
+        JsonValue val = parseValue(depth + 1);
+        auto [it, inserted] = v.obj.emplace(key, std::move(val));
+        if (!inserted) {
+          if (rejectDuplicateKeys_) throw std::runtime_error("duplicate JSON object key: " + key);
+          it->second = std::move(val);
+        }
         const char next = peek();
         if (next == ',') {
           ++i_;
@@ -242,6 +248,7 @@ private:
   const std::string &s_;
   size_t i_ = 0;
   size_t nodes_ = 0;
+  bool rejectDuplicateKeys_ = false;
 };
 
 } // namespace
@@ -275,7 +282,9 @@ std::string validUtf8(const std::string &s) {
   return out;
 }
 
-JsonValue parseJson(const std::string &text) { return JsonParser(text).parse(); }
+JsonValue parseJson(const std::string &text, bool rejectDuplicateKeys) {
+  return JsonParser(text, rejectDuplicateKeys).parse();
+}
 
 static inline void appendJsonByte(std::string &out, unsigned char c) {
   switch (c) {

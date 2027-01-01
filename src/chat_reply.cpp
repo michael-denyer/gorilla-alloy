@@ -110,7 +110,6 @@ std::string ChatReply::add(const std::string &token) {
     thinking_ = false;
     return bytes;
   }
-  if (!stream_) return "";
   if (pending_.size() <= held_) return "";
   return take(completeUtf8Prefix(std::string_view(pending_.data(), pending_.size() - held_)));
 }

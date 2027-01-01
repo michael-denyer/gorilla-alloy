@@ -44,7 +44,7 @@ Safetensors::Safetensors(const std::string &path) : path_(path) {
     if (size_ < 8 || headerBytes > size_ - 8) throw std::runtime_error("safetensors header past end: " + path);
     const uint64_t dataStart = 8 + headerBytes;
     const std::string headerStr(reinterpret_cast<const char *>(base_ + 8), size_t(headerBytes));
-    const JsonValue root = parseJson(headerStr);
+    const JsonValue root = parseJson(headerStr, true);
     if (!root.isObject()) throw std::runtime_error("safetensors header must be an object: " + path);
     for (const auto &[name, val] : root.obj) {
       if (name == "__metadata__") continue;

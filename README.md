@@ -293,7 +293,7 @@ Accepted by every command:
 | `--cache-dir PATH` | `GORILLA_ALLOY_CACHE_DIR` | `$HOME/.cache/gorilla-alloy` | Directory for the persistent 16 KB-aligned repack cache (13.9 GB). A cache there is deleted 30 days after it was last opened, or after it was written if only v0.1.0 opens it |
 | `--no-cache` | `GORILLA_ALLOY_NO_CACHE=1` | off | Disable the persistent repack cache and repack in memory |
 | `--cors-origin ORIGIN` | none | none | `serve` only: the web page origin that may use the server, or `*` for all |
-| `--allowed-host NAME` | none | none | `serve` only (repeatable): extra `Host` header name allowed on non-wildcard binds |
+| `--allowed-host NAME` | none | none | `serve` only (repeatable): extra `Host` header name allowed. On wildcard binds (`0.0.0.0`, `::`), loopback stays allowed; list any LAN IPs you want accepted |
 
 `--` ends these flags, so `gorilla-alloy greedy -- --model` takes `--model` as its prompt.
 

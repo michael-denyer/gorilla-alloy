@@ -570,15 +570,10 @@ void Prefill::ple(Encoder &enc, uint32_t pos0, uint32_t rows) {
   const auto *tokens = reinterpret_cast<const uint32_t *>(allTokens_.host) + pos0;
   const auto back = [&](uint32_t r, uint32_t n) { return pos0 + r >= n ? tokens[int64_t(r) - n] : Engine::kPleNone; };
   constexpr uint32_t kBatch = 64;
-  if (rows <= 64u) {
-    for (uint32_t r = 0; r < rows; ++r)
+  dispatch_apply(ceilDiv(rows, kBatch), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b) {
+    for (uint32_t r = uint32_t(b) * kBatch; r < std::min(rows, uint32_t(b + 1) * kBatch); ++r)
       eng_.pleLookUp(tokens[r], back(r, 1), back(r, 2), pleEntries_.host + uint64_t(r) * kPleBlocks * kPleBlockBytes);
-  } else {
-    dispatch_apply(ceilDiv(rows, kBatch), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b) {
-      for (uint32_t r = uint32_t(b) * kBatch; r < std::min(rows, uint32_t(b + 1) * kBatch); ++r)
-        eng_.pleLookUp(tokens[r], back(r, 1), back(r, 2), pleEntries_.host + uint64_t(r) * kPleBlocks * kPleBlockBytes);
-    });
-  }
+  });
   enc.dispatchThreads("prefill_ple_decode", {pleEntries_, pleRows_}, sz(kPleBlocks, rows), sz(kPleBlocks, 1));
   const I8ActViews act{i8Codes_, i8Scales_, i8Terms_};
   dispatchPair(enc, w.pleKey, pleK_, 8192u, w.pleValue, pleV_, 2048u, pleRows_, rows, 2048u, &act);

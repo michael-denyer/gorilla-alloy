@@ -22,9 +22,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <memory>
 #include <mutex>
@@ -398,6 +400,7 @@ int runServer(const ServerOptions &options) {
     }
   });
 
+  bool pollFailed = false;
   while (!gStopRequested && !st.loadFailed.load(std::memory_order_acquire)) {
     struct pollfd pfd {};
     pfd.fd = listenFd;
@@ -405,6 +408,12 @@ int runServer(const ServerOptions &options) {
     const int pr = ::poll(&pfd, 1, 100);
     if (pr < 0) {
       if (errno == EINTR) continue;
+      if (errno == EAGAIN) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        continue;
+      }
+      std::fprintf(stderr, "gorilla-alloy serve: poll failed: %s\n", std::strerror(errno));
+      pollFailed = true;
       break;
     }
     if (pr == 0 || !(pfd.revents & POLLIN)) continue;
@@ -459,7 +468,7 @@ int runServer(const ServerOptions &options) {
     st.connCv.wait(lock, [&]() { return st.activeConns == 0; });
   }
 
-  if (st.loadFailed.load(std::memory_order_acquire)) return 1;
+  if (pollFailed || st.loadFailed.load(std::memory_order_acquire)) return 1;
   std::fprintf(stderr, "gorilla-alloy serve: shutdown complete\n");
   std::fflush(stderr);
   return 0;

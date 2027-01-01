@@ -37,7 +37,7 @@ struct JsonValue {
 };
 
 // Throws unless `text` is one JSON value.
-JsonValue parseJson(const std::string &text);
+JsonValue parseJson(const std::string &text, bool rejectDuplicateKeys = false);
 // `s` with every byte sequence that is not UTF-8 replaced by U+FFFD.
 std::string validUtf8(const std::string &s);
 // `s` as a JSON string, with its quotes.

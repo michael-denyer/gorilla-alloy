@@ -385,7 +385,7 @@ void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
     matAf4(l.qkv, bC_, bQkv_);
     dispatchFrom(enc, known, qkKernel, {bQkv_, l.qNorm, l.kNorm, invFreq_}, MTLSizeMake(R, 18, 1),
                  MTLSizeMake(cfg_.headDim / 2u, 1, 1));
-    if (d256 && cfg_.nonCausalBlock && length_ >= 512u) {
+    if (d256 && cfg_.nonCausalBlock) {
       dispatchFrom(enc, known, "draft_bf16_attention_d256_nc_tiled", {bQkv_, l.ringK, l.ringV, attnPart_},
                    MTLSizeMake(8, 5, 1), MTLSizeMake(256, 1, 1));
       enc.dispatch("draft_bf16_attention_d256_nc_combine", {attnPart_, bA_}, MTLSizeMake(R, 16, 1),

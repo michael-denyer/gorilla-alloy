@@ -180,6 +180,9 @@ void safetensorsCases() {
   refuses<Safetensors>("safetensors: missing data_offsets", safetensors(R"({"t":{"dtype":"BF16","shape":[2,2]}})", 8),
                        "needs two data_offsets");
   refuses<Safetensors>("safetensors: zero tensor dimension", entry("[0,2]", "[0,0]"), "zero dimension");
+  refuses<Safetensors>("safetensors: duplicate tensor",
+                       safetensors(R"({"t":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"t":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]}})", 8),
+                       "duplicate JSON object key");
 }
 
 std::string vocabulary(const std::vector<std::string> &tokens, const std::vector<int32_t> &types) {
@@ -325,10 +328,17 @@ void draftConfigCases() {
   check("draft config: non-bool dflash_config.causal", outcome([&] { (void)loadDraftConfig(weights); }),
         "invalid dflash_config.causal");
 
-  // Root mask_token_id is used when dflash_config exists without mask_token_id.
+  // Root mask_token_id is used when dflash_config exists without mask_token_id or sets it to null.
   writeCfg(R"({"mask_token_id":248044,"dflash_config":{"target_layer_ids":[19,23,27,31,35]}})");
   check("draft config: root mask fallback with dflash_config", outcome([&] {
           if (loadDraftConfig(weights).maskTokenId != 248044) throw std::runtime_error("lost root mask_token_id");
+        }),
+        "loaded");
+  writeCfg(R"({"mask_token_id":248044,"head_dim":256,"dflash_config":{"mask_token_id":null,"head_dim":null}})");
+  check("draft config: null nested fields fall back to root", outcome([&] {
+          const DraftConfig c = loadDraftConfig(weights);
+          if (c.maskTokenId != 248044 || c.headDim != 256u)
+            throw std::runtime_error("lost root fallback on null nested field");
         }),
         "loaded");
 

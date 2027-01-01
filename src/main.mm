@@ -428,6 +428,7 @@ int bandwidth(const char *argv0, double gib) {
     const double seconds = cb.GPUEndTime - cb.GPUStartTime;
     if (run >= 2 && seconds > 0.0) rates.push_back(double(bytes) / seconds / 1e9);
   }
+  if (rates.empty()) throw std::runtime_error("bandwidth: GPU timestamps reported no positive duration");
   std::sort(rates.begin(), rates.end());
   std::printf("stream read of %.2f GiB: median %.1f GB/s, range %.1f-%.1f GB/s over %zu runs (GPU timestamps)\n", gib,
               rates[rates.size() / 2], rates.front(), rates.back(), rates.size());

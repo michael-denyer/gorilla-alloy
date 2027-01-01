@@ -120,7 +120,9 @@ DraftConfig loadDraftConfig(const std::string &safetensorsPath, uint32_t maxLaye
   if (dc && !dc->isObject()) throw std::runtime_error("draft dflash_config must be an object: " + cfgPath);
 
   const JsonValue *hd = dc ? dc->get("head_dim") : nullptr;
+  if (hd && hd->isNull()) hd = nullptr;
   if (!hd && tlc) hd = tlc->get("head_dim");
+  if (hd && hd->isNull()) hd = nullptr;
   if (!hd) hd = root.get("head_dim");
   if (hd && !hd->isNull() && !readUint32Field(*hd, cfg.headDim))
     throw std::runtime_error("invalid draft head_dim in " + cfgPath);
@@ -128,6 +130,7 @@ DraftConfig loadDraftConfig(const std::string &safetensorsPath, uint32_t maxLaye
     throw std::runtime_error("unsupported draft head_dim (expected 128 or 256): " + std::to_string(cfg.headDim));
 
   const JsonValue *maskVal = dc ? dc->get("mask_token_id") : nullptr;
+  if (maskVal && maskVal->isNull()) maskVal = nullptr;
   if (!maskVal) maskVal = root.get("mask_token_id");
   if (maskVal && !maskVal->isNull() && !readUint32Field(*maskVal, cfg.maskTokenId))
     throw std::runtime_error("invalid mask_token_id in " + cfgPath);

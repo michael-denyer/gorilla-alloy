@@ -142,15 +142,16 @@ void Gpu::blit(const std::function<void(id<MTLBlitCommandEncoder>)> &encode) {
 
 void Gpu::copy(const std::vector<BufView> &from, const std::vector<BufView> &to) {
   if (from.size() != to.size()) throw std::runtime_error("Gpu::copy size mismatch");
+  for (size_t i = 0; i < from.size(); ++i) {
+    if (bytesOf(from[i]) > bytesOf(to[i])) throw std::runtime_error("Gpu::copy destination smaller than source");
+  }
   blit([&](id<MTLBlitCommandEncoder> enc) {
     for (size_t i = 0; i < from.size(); ++i) {
-      const NSUInteger n = bytesOf(from[i]);
-      if (n > bytesOf(to.at(i))) throw std::runtime_error("Gpu::copy destination smaller than source");
       [enc copyFromBuffer:from[i].buffer
              sourceOffset:from[i].offset
                  toBuffer:to[i].buffer
         destinationOffset:to[i].offset
-                     size:n];
+                     size:bytesOf(from[i])];
     }
   });
 }

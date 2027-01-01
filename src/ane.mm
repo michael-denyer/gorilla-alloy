@@ -228,8 +228,12 @@ Program::Program(const std::string &mil, const std::vector<uint8_t> &weights) : 
     const std::filesystem::path dir = std::filesystem::path(home) / "Library/Caches/q4e-ane" / key;
     std::filesystem::create_directories(dir);
     ::chmod(dir.c_str(), 0700);
-    if (!std::filesystem::exists(dir / "model.mil")) writeFile(dir / "model.mil", mil.data(), mil.size());
-    if (!std::filesystem::exists(dir / "weights.bin")) writeFile(dir / "weights.bin", weights.data(), weights.size());
+    auto needsWrite = [](const std::filesystem::path &p, size_t expected) {
+      std::error_code ec;
+      return !std::filesystem::exists(p, ec) || ec || std::filesystem::file_size(p, ec) != expected || ec;
+    };
+    if (needsWrite(dir / "model.mil", mil.size())) writeFile(dir / "model.mil", mil.data(), mil.size());
+    if (needsWrite(dir / "weights.bin", weights.size())) writeFile(dir / "weights.bin", weights.data(), weights.size());
     @autoreleasepool {
       impl_->model = [a.model modelAtURL:[NSURL fileURLWithPath:@(dir.c_str()) isDirectory:YES] key:@(key.c_str())];
       if (!impl_->model) fail("model creation", nil);
