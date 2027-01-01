@@ -179,8 +179,10 @@ MappedFile mapFile(const std::string &path) {
 std::string splitPath(const std::string &first, uint64_t index, uint64_t count) {
   char tag[64];
   std::snprintf(tag, sizeof tag, "-%05llu-of-%05llu.gguf", (unsigned long long)1, (unsigned long long)count);
-  const size_t at = first.rfind(tag);
-  if (at == std::string::npos) throw std::runtime_error("split GGUF name does not end in " + std::string(tag));
+  const std::string tagStr(tag);
+  if (first.size() < tagStr.size() || first.compare(first.size() - tagStr.size(), tagStr.size(), tagStr) != 0)
+    throw std::runtime_error("split GGUF name does not end in " + tagStr);
+  const size_t at = first.size() - tagStr.size();
   std::snprintf(tag, sizeof tag, "-%05llu-of-%05llu.gguf", (unsigned long long)index + 1, (unsigned long long)count);
   return first.substr(0, at) + tag;
 }
@@ -236,8 +238,10 @@ void GgufModel::parse(uint32_t fileIndex) {
     else if (auto p = std::get_if<int64_t>(&it->second); p && *p > 0) alignment = uint64_t(*p);
     else throw std::runtime_error("gguf: alignment is not a power of two");
   }
-  if (!std::has_single_bit(alignment)) throw std::runtime_error("gguf: alignment is not a power of two");
+  if (!std::has_single_bit(alignment) || alignment < 8)
+    throw std::runtime_error("gguf: alignment must be a power of two >= 8");
   std::vector<Tensor> pending;
+  pending.reserve(nTensors);
   for (uint64_t i = 0; i < nTensors; ++i) {
     Tensor t;
     t.name = r.str();
@@ -259,6 +263,7 @@ void GgufModel::parse(uint32_t fileIndex) {
     throw std::runtime_error("gguf: header alignment overflow");
   const uint64_t dataStart = (paddedHeader / alignment) * alignment;
   for (auto &t : pending) {
+    if (t.offset % alignment != 0) throw std::runtime_error("gguf: misaligned tensor offset: " + t.name);
     const BlockShape s = blockShape(t.type);
     if (t.dims[0] % s.elements) throw std::runtime_error("row not a whole number of blocks: " + t.name);
     bool fits = !__builtin_mul_overflow(t.dims[0] / s.elements, s.bytes, &t.bytes);
@@ -318,13 +323,23 @@ double GgufModel::metaF(const std::string &key) const {
 }
 
 const std::vector<std::string> &GgufModel::metaStrings(const std::string &key) const {
-  return std::get<std::vector<std::string>>(meta(key));
+  const MetaValue &v = meta(key);
+  if (auto p = std::get_if<std::vector<std::string>>(&v)) return *p;
+  throw std::runtime_error("metadata not a string array: " + key);
 }
 
 std::vector<uint64_t> GgufModel::metaUs(const std::string &key) const {
   const MetaValue &v = meta(key);
   if (auto p = std::get_if<std::vector<uint64_t>>(&v)) return *p;
-  if (auto p = std::get_if<std::vector<int64_t>>(&v)) return {p->begin(), p->end()};
+  if (auto p = std::get_if<std::vector<int64_t>>(&v)) {
+    std::vector<uint64_t> out;
+    out.reserve(p->size());
+    for (int64_t x : *p) {
+      if (x < 0) throw std::runtime_error("metadata array has negative integer: " + key);
+      out.push_back(uint64_t(x));
+    }
+    return out;
+  }
   throw std::runtime_error("metadata not an integer array: " + key);
 }
 

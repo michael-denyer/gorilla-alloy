@@ -49,7 +49,8 @@ Gpu::Gpu(const std::string &metallibPath) {
     throw std::runtime_error("cannot load " + metallibPath + ": " + (err.localizedDescription.UTF8String ?: "unknown error"));
   grids_ = makeGrids(device_);
   residency_ = [device_ newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
-  if (!residency_) throw std::runtime_error(std::string("no residency set: ") + err.localizedDescription.UTF8String);
+  if (!residency_)
+    throw std::runtime_error(std::string("no residency set: ") + (err.localizedDescription.UTF8String ?: "unknown error"));
   [residency_ addAllocation:grids_];
   residencyDirty_ = true;
   [(id<MTLCommandQueue>)queue_ addResidencySet:residency_];
@@ -61,6 +62,12 @@ void Gpu::ensureResident() {
   if (!residencyDirty_) return;
   [residency_ commit];
   residencyDirty_ = false;
+}
+
+void Gpu::untrack(BufView view) {
+  if (!view.buffer) return;
+  [residency_ removeAllocation:view.buffer];
+  residencyDirty_ = true;
 }
 
 id Gpu::own(id buffer) {
@@ -134,13 +141,17 @@ void Gpu::blit(const std::function<void(id<MTLBlitCommandEncoder>)> &encode) {
 }
 
 void Gpu::copy(const std::vector<BufView> &from, const std::vector<BufView> &to) {
+  if (from.size() != to.size()) throw std::runtime_error("Gpu::copy size mismatch");
   blit([&](id<MTLBlitCommandEncoder> enc) {
-    for (size_t i = 0; i < from.size(); ++i)
+    for (size_t i = 0; i < from.size(); ++i) {
+      const NSUInteger n = bytesOf(from[i]);
+      if (n > bytesOf(to.at(i))) throw std::runtime_error("Gpu::copy destination smaller than source");
       [enc copyFromBuffer:from[i].buffer
              sourceOffset:from[i].offset
-                 toBuffer:to.at(i).buffer
+                 toBuffer:to[i].buffer
         destinationOffset:to[i].offset
-                     size:bytesOf(from[i])];
+                     size:n];
+    }
   });
 }
 
@@ -165,7 +176,8 @@ id Gpu::pipeline(const std::string &name) {
 
 void throwIfFailed(id<MTLCommandBuffer> commands) {
   if (commands.error)
-    throw std::runtime_error(std::string("GPU command failed: ") + commands.error.localizedDescription.UTF8String);
+    throw std::runtime_error(std::string("GPU command failed: ") +
+                             (commands.error.localizedDescription.UTF8String ?: "unknown error"));
 }
 
 } // namespace q4e

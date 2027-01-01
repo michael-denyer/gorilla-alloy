@@ -367,8 +367,18 @@ kernel void prefill_i8_quantize_tiles(device const bfloat4 *input [[buffer(0)]],
   const uint xGroups = a.xStride >> 5;
   const uint group = tid.x * 32u + lane;
   const uint row0 = tid.y * pi8::kTileRows + y;
-  if (row0 >= a.rows) return;
   const bool live = group < groups;
+  if (row0 >= a.rows) {
+    if (live) {
+      const ulong sAt = (ulong(tid.y) * groups + group) * 8u + y;
+      const ulong cBase = sAt * 8u;
+#pragma unroll
+      for (uint w = 0u; w < 8u; ++w) codes[cBase + (w & 3u) * 2u + (w >> 2)] = uint4(0u);
+      scales[sAt] = float4(0.f);
+      terms[sAt] = bfloat4(0.0bf);
+    }
+    return;
+  }
   const bool4 rowsOk = row0 + uint4(0u, 8u, 16u, 24u) < a.rows;
 
   bfloat4 xv[4][8];

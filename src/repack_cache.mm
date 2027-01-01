@@ -329,6 +329,8 @@ bool RepackCache::openAndValidate(const std::string &path, const std::array<uint
   std::vector<DiskEntry> diskEntries(hdr.entryCount);
   if (manifestBytes > 0) std::memcpy(diskEntries.data(), base_ + hdr.manifestOffset, size_t(manifestBytes));
 
+  std::vector<std::pair<uint64_t, uint64_t>> usedSpans;
+  usedSpans.reserve(hdr.entryCount);
   entries_.reserve(hdr.entryCount);
   for (const DiskEntry &de : diskEntries) {
     if (de.byteSize > 0) {
@@ -337,6 +339,12 @@ bool RepackCache::openAndValidate(const std::string &path, const std::array<uint
         close();
         return false;
       }
+      const uint64_t end = alignUpPage(de.byteOffset + de.byteSize);
+      if (end < de.byteOffset + de.byteSize || end > fsize) {
+        close();
+        return false;
+      }
+      usedSpans.push_back({de.byteOffset, end});
     }
     const Key128 k{de.keyLo, de.keyHi};
     EntryMeta em{de.byteOffset, de.byteSize, de.aux0, de.aux1, de.aux2};
@@ -345,7 +353,13 @@ bool RepackCache::openAndValidate(const std::string &path, const std::array<uint
       return false;
     }
   }
-  ::madvise(base_, size_t(fileSize_), MADV_WILLNEED);
+  std::sort(usedSpans.begin(), usedSpans.end());
+  for (size_t i = 1; i < usedSpans.size(); ++i) {
+    if (usedSpans[i].first < usedSpans[i - 1].second) {
+      close();
+      return false;
+    }
+  }
   ::futimes(fd_, nullptr); // in use, see removeStale()
   return true;
 }
@@ -409,15 +423,23 @@ bool RepackCache::wrapIntoGpu(Gpu &gpu) {
   }
   planned.push_back({sliceStart, sliceEnd});
 
+  std::vector<MappedSlice> wrapped;
+  wrapped.reserve(planned.size());
   for (const auto &[s, e] : planned) {
-    if (e <= s || e > fileSize_) return false;
+    if (e <= s || e > fileSize_) {
+      for (const MappedSlice &sl : wrapped) gpu.untrack(sl.view);
+      return false;
+    }
     try {
       BufView bv = gpu.wrap(base_ + s, e - s);
-      slices_.push_back({s, e, bv});
+      wrapped.push_back({s, e, bv});
     } catch (...) {
+      for (const MappedSlice &sl : wrapped) gpu.untrack(sl.view);
       return false;
     }
   }
+  slices_ = std::move(wrapped);
+  ::madvise(base_, size_t(fileSize_), MADV_WILLNEED);
   return true;
 }
 
@@ -502,7 +524,9 @@ bool RepackCache::saveAtomic(const std::string &path, const std::array<uint8_t, 
   hdr.totalFileSize = totalFileSize;
   hdr.manifestOffset = manifestOffset;
   hdr.payloadOffset = payloadOffset;
-  CC_SHA256(entries.empty() ? nullptr : entries.data(), CC_LONG(manifestBytes), hdr.manifestSha256);
+  static const uint8_t kEmptyByte = 0;
+  CC_SHA256(entries.empty() ? &kEmptyByte : reinterpret_cast<const uint8_t *>(entries.data()), CC_LONG(manifestBytes),
+            hdr.manifestSha256);
 
   std::string tmpPath = path + ".tmp." + std::to_string(::getpid()) + ".XXXXXX";
   std::vector<char> tmpl(tmpPath.begin(), tmpPath.end());
@@ -516,11 +540,12 @@ bool RepackCache::saveAtomic(const std::string &path, const std::array<uint8_t, 
   tmpPath.assign(tmpl.data());
   ::fchmod(fd, 0600);
 
-  auto fail = [&]() -> bool {
-    const int saved = errno;
+  auto fail = [&](int err = -1) -> bool {
+    const int saved = err >= 0 ? err : errno;
     ::close(fd);
     ::unlink(tmpPath.c_str());
-    std::fprintf(stderr, "gorilla-alloy: repack cache: write failed for %s: %s\n", tmpPath.c_str(), std::strerror(saved));
+    std::fprintf(stderr, "gorilla-alloy: repack cache: write failed for %s: %s\n", tmpPath.c_str(),
+                 saved ? std::strerror(saved) : "short write");
     return false;
   };
 
@@ -532,12 +557,13 @@ bool RepackCache::saveAtomic(const std::string &path, const std::array<uint8_t, 
   for (size_t i = 0; i < items.size(); ++i) {
     const WriteItem &it = items[i];
     if (it.byteSize == 0) continue;
-    if (!it.data || !writeAll(fd, it.data, it.byteSize)) return fail();
+    if (!it.data) return fail(EINVAL);
+    if (!writeAll(fd, it.data, it.byteSize)) return fail();
     const uint64_t padded = alignUpPage(it.byteSize);
     if (padded > it.byteSize && !writeZeros(fd, padded - it.byteSize)) return fail();
   }
 
-  if (::fsync(fd) != 0) return fail();
+  if (::fcntl(fd, F_FULLFSYNC) != 0 && ::fsync(fd) != 0) return fail();
   if (::close(fd) != 0) {
     const int saved = errno;
     ::unlink(tmpPath.c_str());

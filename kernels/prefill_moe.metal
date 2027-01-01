@@ -734,7 +734,7 @@ kernel void prefill_moe_down_q8(device const uchar *dp0 [[buffer(0)]], device co
                                 device char *expOutI8 [[buffer(6)]],
                                 uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
-  device float *expOutSc = reinterpret_cast<device float *>(expOutI8 + ulong(2048u) * kPmTopK * kPmHidden);
+  device float *expOutSc = reinterpret_cast<device float *>(expOutI8 + ulong(kPrefillMaxChunk) * kPmTopK * kPmHidden);
   prefill_moe_down_impl<TD, 2u, 4u, true, true>(dp0, dp1, dm, actBf, expSlots, tileBuf, nullptr, tg, sg, lane,
                                                 expOutI8, expOutSc);
 }
@@ -746,7 +746,7 @@ kernel void prefill_moe_down_q8_r16(device const uchar *dp0 [[buffer(0)]], devic
                                     device char *expOutI8 [[buffer(6)]],
                                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]]) {
-  device float *expOutSc = reinterpret_cast<device float *>(expOutI8 + ulong(2048u) * kPmTopK * kPmHidden);
+  device float *expOutSc = reinterpret_cast<device float *>(expOutI8 + ulong(kPrefillMaxChunk) * kPmTopK * kPmHidden);
   prefill_moe_down_impl<TD, 2u, 1u, false, true>(dp0, dp1, dm, actBf, expSlots, tileBuf, nullptr, tg, sg, lane,
                                                  expOutI8, expOutSc);
 }

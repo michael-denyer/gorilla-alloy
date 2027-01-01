@@ -46,11 +46,32 @@ Utf8 decodeUtf8(const std::string &s) {
     const auto b = static_cast<unsigned char>(s[i]);
     uint32_t cp = b;
     size_t n = 1;
-    if (b >= 0xF0) n = 4, cp = b & 0x07;
-    else if (b >= 0xE0) n = 3, cp = b & 0x0F;
-    else if (b >= 0xC0) n = 2, cp = b & 0x1F;
-    if (i + n > s.size()) n = 1, cp = b;
-    for (size_t k = 1; k < n; ++k) cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+    if (b >= 0xC2 && b <= 0xDF) {
+      if (i + 1 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0) == 0x80) {
+        n = 2;
+        cp = ((b & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+      }
+    } else if (b >= 0xE0 && b <= 0xEF) {
+      if (i + 2 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && !((b == 0xE0 && b1 < 0xA0) || (b == 0xED && b1 >= 0xA0))) {
+          n = 3;
+          cp = ((b & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+        }
+      }
+    } else if (b >= 0xF0 && b <= 0xF4) {
+      if (i + 3 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        const auto b3 = static_cast<unsigned char>(s[i + 3]);
+        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 &&
+            !((b == 0xF0 && b1 < 0x90) || (b == 0xF4 && b1 >= 0x90))) {
+          n = 4;
+          cp = ((b & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+        }
+      }
+    }
     u.cps.push_back(cp);
     u.offs.push_back(i);
     i += n;
@@ -193,8 +214,11 @@ void Tokenizer::encodeWord(const std::string &word, std::vector<uint32_t> &out) 
   std::string mapped;
   for (unsigned char b : word) mapped += byteToUnicode_[b];
   if (auto it = ids_.find(mapped); it != ids_.end()) {
-    out.push_back(it->second);
-    return;
+    const std::string &tok = vocab_[it->second];
+    if (std::find(specials_.begin(), specials_.end(), tok) == specials_.end()) {
+      out.push_back(it->second);
+      return;
+    }
   }
   // A part is named by its offset in `mapped`. A merge moves the left part's end and
   // removes the right part by setting its end to 0.

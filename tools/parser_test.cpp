@@ -165,18 +165,20 @@ void safetensorsCases() {
   refuses<Safetensors>("safetensors: header longer than the file",
                        std::string(reinterpret_cast<const char *>(&tooLong), 8) + "{" + std::string(100000, ' '),
                        "header past end");
-  refuses<Safetensors>("safetensors: string ends in a backslash", safetensors("{\"a\\", 0), "expected \"");
-  refuses<Safetensors>("safetensors: word instead of a number", entry("[a]", "[0,8]"), "expected a number");
-  refuses<Safetensors>("safetensors: number above 64 bits", entry("[2,2]", "[0,18446744073709551624]"), "expected a number");
-  refuses<Safetensors>("safetensors: mismatched brackets", safetensors(R"({"__metadata__":[}})"), "expected a value");
+  refuses<Safetensors>("safetensors: string ends in a backslash", safetensors("{\"a\\", 0), "unterminated escape");
+  refuses<Safetensors>("safetensors: word instead of a number", entry("[a]", "[0,8]"), "unexpected token in JSON");
+  refuses<Safetensors>("safetensors: number above 64 bits", entry("[2,2]", "[0,18446744073709551624]"),
+                       "expected non-negative integer");
+  refuses<Safetensors>("safetensors: mismatched brackets", safetensors(R"({"__metadata__":[}})"),
+                       "unexpected token in JSON");
   refuses<Safetensors>("safetensors: a million brackets", safetensors(R"({"__metadata__":)" + std::string(1000000, '[')),
-                       "nested too deeply");
+                       "nesting too deep");
   refuses<Safetensors>("safetensors: tensor ends before it begins", entry("[2,2]", "[8,0]"), "past end");
   refuses<Safetensors>("safetensors: tensor offset wraps to 0", entry("[2,2]", "[18446744073709551600,18446744073709551608]"),
-                       "past end");
+                       "expected non-negative integer");
   refuses<Safetensors>("safetensors: shape larger than the data", entry("[2,200000]", "[0,8]"), "does not match its shape");
   refuses<Safetensors>("safetensors: missing data_offsets", safetensors(R"({"t":{"dtype":"BF16","shape":[2,2]}})", 8),
-                       "missing data_offsets");
+                       "needs two data_offsets");
   refuses<Safetensors>("safetensors: zero tensor dimension", entry("[0,2]", "[0,0]"), "zero dimension");
 }
 

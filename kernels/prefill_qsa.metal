@@ -162,15 +162,18 @@ kernel void prefill_qsa_save_pending(device const bfloat *pendIn [[buffer(0)]], 
   const uint endPos = a.pos0 + a.rows;
   const uint openStart = (endPos / kPqBlock) * kPqBlock;
   const uint openLen = endPos % kPqBlock;
+  bfloat pendVals[kQsaPending];
   for (uint s = 0; s < kQsaPending; ++s) {
-    bfloat v = 0.0bf;
+    pendVals[s] = 0.0bf;
     if (s < openLen) {
       const uint p = openStart + s;
-      v = p < a.pos0 ? pendIn[ulong(p % kPqBlock) * kPqDim + tid]
-                     : bfloat(kCur[ulong(p - a.pos0) * kPqDim + tid]);
+      pendVals[s] = p < a.pos0 ? pendIn[ulong(p % kPqBlock) * kPqDim + tid]
+                               : bfloat(kCur[ulong(p - a.pos0) * kPqDim + tid]);
     }
-    pendAll[ulong(s) * kPqDim + tid] = v;
-    pendAll[ulong(kQsaPending + s) * kPqDim + tid] = v;
+  }
+  for (uint s = 0; s < kQsaPending; ++s) {
+    pendAll[ulong(s) * kPqDim + tid] = pendVals[s];
+    pendAll[ulong(kQsaPending + s) * kPqDim + tid] = pendVals[s];
   }
 }
 
@@ -595,8 +598,7 @@ kernel void prefill_qsa_select_codes(device const half *scores [[buffer(0)]], de
     threadgroup_barrier(mem_flags::mem_threadgroup);
     before = x.simdCounts[sg];
   }
-  for (uint w = 0u; w < words; ++w)
-    if (tid == 0u) outBits[w] = 0u;
+  for (uint w = tid; w < words; w += kPqSelectThreads) outBits[w] = 0u;
   threadgroup_barrier(mem_flags::mem_device);
   device atomic_uint *atomicBits = reinterpret_cast<device atomic_uint *>(outBits);
   for (uint b = tieFirst; b < tieEnd; ++b) {

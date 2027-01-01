@@ -29,14 +29,14 @@ all: $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib
 $(BUILD) $(BUILD)/obj/src $(BUILD)/obj/tools:
 	mkdir -p $@
 
-$(BUILD)/%.air: kernels/%.metal $(KERNEL_HEADERS) | $(BUILD)
+$(BUILD)/%.air: kernels/%.metal $(KERNEL_HEADERS) Makefile | $(BUILD)
 	xcrun metal -std=metal4.0 -O2 $(WERROR) -c $< -o $@
 
 $(BUILD)/gorilla-alloy.metallib: $(AIR)
 	xcrun metallib $^ -o $@
 
 # The kernels of the start-up checks built for macOS 26.0, whose tensor layout they do not match.
-$(BUILD)/macos26/%.air: kernels/%.metal $(KERNEL_HEADERS)
+$(BUILD)/macos26/%.air: kernels/%.metal $(KERNEL_HEADERS) Makefile
 	mkdir -p $(BUILD)/macos26
 	MACOSX_DEPLOYMENT_TARGET=26.0 xcrun metal -std=metal4.0 -O2 -c $< -o $@
 
@@ -58,10 +58,10 @@ $(ENGINE): $(patsubst %,$(BUILD)/obj/%.o,$(basename $(ENGINE_SRC))) src
 	xcrun libtool -static -o $@ $(filter %.o,$^)
 
 $(BUILD)/gorilla-alloy: $(BUILD)/obj/src/main.o $(ENGINE)
-	$(CXX) $(CXXFLAGS) $(FRAMEWORKS) -o $@ $^
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(FRAMEWORKS) -o $@ $^
 
 $(TOOLS): $(BUILD)/%: $(BUILD)/obj/tools/%.o $(ENGINE)
-	$(CXX) $(CXXFLAGS) $(FRAMEWORKS) -o $@ $^
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(FRAMEWORKS) -o $@ $^
 
 test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/verify_tree_test $(BUILD)/parser_test $(BUILD)/server_proto_test $(BUILD)/sampling_prop_test $(BUILD)/dequant_prop_test $(BUILD)/dequant_test $(BUILD)/matmul_test $(BUILD)/matmul_bench $(BUILD)/moe_decode_test $(BUILD)/ane_test $(BUILD)/layout_test $(BUILD)/prefill_edge_test $(BUILD)/prefill_check $(BUILD)/draft_check $(BUILD)/sample_check $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
 	@printf 'Hello, world!\0<|im_start|>user\n2 + 2 = 4\n<|im_end|>\0日本語テスト 🚀' > $(BUILD)/tok_smoke.in
@@ -141,11 +141,11 @@ FUZZ_FLAGS := $(CXXFLAGS) -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O1 -fno-omit-fr
               -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all
 .PHONY: fuzz fuzz-seeds fuzz-smoke $(FUZZ_TARGETS)
 
-$(FUZZ_DIR)/fuzz_chat: fuzz/fuzz_chat.cpp $(wildcard fuzz/*.hpp) $(FUZZ_SRC) src/chat.mm $(wildcard src/*.hpp src/*.h) src/unicode_tables.inc
+$(FUZZ_DIR)/fuzz_chat: fuzz/fuzz_chat.cpp $(wildcard fuzz/*.hpp) $(FUZZ_SRC) src/chat.mm src/chat_reply.cpp $(wildcard src/*.hpp src/*.h) src/unicode_tables.inc
 	mkdir -p $(FUZZ_DIR)
-	$(CXX) $(FUZZ_FLAGS) -o $@ $< $(FUZZ_SRC) -x c++ src/chat.mm -x none $(LIB_FUZZING_ENGINE)
+	$(CXX) $(FUZZ_FLAGS) -o $@ $< $(FUZZ_SRC) src/chat_reply.cpp -x c++ src/chat.mm -x none $(LIB_FUZZING_ENGINE)
 
-$(FUZZ_DIR)/%: fuzz/%.cpp $(wildcard fuzz/*.hpp) $(FUZZ_SRC) $(wildcard src/*.hpp src/*.h) src/unicode_tables.inc
+$(FUZZ_DIR)/%: fuzz/%.cpp $(wildcard fuzz/*.hpp) $(FUZZ_SRC) $(wildcard src/*.hpp src/*.h) src/unicode_tables.inc Makefile
 	mkdir -p $(FUZZ_DIR)
 	$(CXX) $(FUZZ_FLAGS) -o $@ $< $(FUZZ_SRC) $(LIB_FUZZING_ENGINE)
 

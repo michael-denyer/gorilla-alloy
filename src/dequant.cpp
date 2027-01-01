@@ -8,7 +8,9 @@
 namespace q4e {
 
 float halfToFloat(uint16_t h) {
-  return float(*reinterpret_cast<const _Float16 *>(&h));
+  _Float16 f;
+  std::memcpy(&f, &h, 2);
+  return float(f);
 }
 
 float bf16ToFloat(uint16_t b) {

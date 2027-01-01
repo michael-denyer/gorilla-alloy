@@ -404,6 +404,7 @@ int bandwidth(const char *argv0, double gib) {
     throw std::runtime_error("bandwidth size must be between 0 and 16 GiB");
   Gpu gpu(metallibPath(argv0));
   const uint64_t bytes = uint64_t(gib * double(1ull << 30)) / 16 * 16;
+  if (bytes < 16) throw std::runtime_error("bandwidth size is too small (must be at least 16 bytes)");
   BufView src = gpu.alloc(bytes, "probe");
   std::memset(src.host, 1, bytes);
   const uint32_t threads = 1u << 18;
@@ -423,8 +424,9 @@ int bandwidth(const char *argv0, double gib) {
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    throwIfFailed(cb);
     const double seconds = cb.GPUEndTime - cb.GPUStartTime;
-    if (run >= 2) rates.push_back(double(bytes) / seconds / 1e9);
+    if (run >= 2 && seconds > 0.0) rates.push_back(double(bytes) / seconds / 1e9);
   }
   std::sort(rates.begin(), rates.end());
   std::printf("stream read of %.2f GiB: median %.1f GB/s, range %.1f-%.1f GB/s over %zu runs (GPU timestamps)\n", gib,
@@ -506,7 +508,11 @@ int main(int argc, char **argv) {
     }
     if (cmd == "bench") return bench(g, argv[0], argc - 2, argv + 2);
     if (cmd == "serve") return serve(g, argv[0], argc - 2, argv + 2);
-    if (cmd == "replay" && argc >= 4) return replay(argv[2], argv[3], policyArgs({argv + 4, argv + argc}, 0));
+    if (cmd == "replay" && argc >= 4) {
+      const std::vector<std::string> extra(argv + 4, argv + argc);
+      if (extra.size() > 2) throw std::runtime_error("replay takes at most 2 optional tree-policy arguments");
+      return replay(argv[2], argv[3], policyArgs(extra, 0));
+    }
     if (cmd == "ref-target-dump" && argc >= 5) return refTargetDump(g.modelPath(), argv[2], count(3, 0), argv[4]);
     if (cmd == "ref-draft-dump" && argc >= 4) return refDraftDump(g.modelPath(), g.draftPath(), argv[2], argv[3]);
     if (cmd == "ref-tree-routes" && argc >= 4) return refTreeRoutes(g.modelPath(), argv[2], argv[3]);

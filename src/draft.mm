@@ -412,13 +412,24 @@ void DraftModel::submit(Encoder &enc) {
   running_.buffers.insert(running_.buffers.end(), pass.buffers.begin(), pass.buffers.end());
 }
 
+DraftModel::~DraftModel() {
+  try {
+    std::exchange(running_, {}).wait();
+  } catch (...) {
+  }
+}
+
 void DraftModel::reset() {
-  running_ = {};
+  try {
+    std::exchange(running_, {}).wait();
+  } catch (...) {
+  }
   ahead_ = false;
   length_ = 0;
 }
 
 void DraftModel::addContext(Encoder &enc, BufView captures, uint32_t rows, uint32_t following) {
+  if (ahead_) throw std::runtime_error("DraftModel::addContext called with pending proposeAhead");
   const uint32_t skip = rows + following > kWindow ? std::min(rows, rows + following - kWindow) : 0u;
   length_ += skip;
   for (uint32_t r = skip; r < rows; r += kMaxContextRows) {
@@ -430,6 +441,8 @@ void DraftModel::addContext(Encoder &enc, BufView captures, uint32_t rows, uint3
 }
 
 void DraftModel::accept(const VerifyStep &step, const std::vector<uint32_t> &path) {
+  if (path.empty() || path.size() > kMaxContextRows)
+    throw std::runtime_error("DraftModel::accept: path length out of range");
   DraftStart start{0, uint32_t(path.size()), length_, {}};
   std::copy(path.begin(), path.end(), start.path);
   if (ahead_) {
@@ -491,6 +504,7 @@ void DraftModel::saveSnapshot(Snapshot &snap) const {
 }
 
 void DraftModel::restoreSnapshot(const Snapshot &snap) {
+  if (snap.rings.size() != 2) throw std::runtime_error("DraftModel::restoreSnapshot: expected 2 ring buffers");
   reset();
   gpu_.copy(snap.rings, {ringKAll_, ringVAll_});
   length_ = snap.length;

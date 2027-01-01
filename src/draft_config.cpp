@@ -113,17 +113,23 @@ DraftConfig loadDraftConfig(const std::string &safetensorsPath, uint32_t maxLaye
   if (!root.isObject()) throw std::runtime_error("draft config.json must be an object: " + cfgPath);
 
   const JsonValue *tlc = root.get("transformer_layer_config");
+  if (tlc && tlc->isNull()) tlc = nullptr;
+  if (tlc && !tlc->isObject()) throw std::runtime_error("draft transformer_layer_config must be an object: " + cfgPath);
   const JsonValue *dc = root.get("dflash_config");
+  if (dc && dc->isNull()) dc = nullptr;
+  if (dc && !dc->isObject()) throw std::runtime_error("draft dflash_config must be an object: " + cfgPath);
 
-  const JsonValue *hd = tlc ? tlc->get("head_dim") : nullptr;
+  const JsonValue *hd = dc ? dc->get("head_dim") : nullptr;
+  if (!hd && tlc) hd = tlc->get("head_dim");
   if (!hd) hd = root.get("head_dim");
-  if (hd && !readUint32Field(*hd, cfg.headDim)) throw std::runtime_error("invalid draft head_dim in " + cfgPath);
+  if (hd && !hd->isNull() && !readUint32Field(*hd, cfg.headDim))
+    throw std::runtime_error("invalid draft head_dim in " + cfgPath);
   if (cfg.headDim != 128u && cfg.headDim != 256u)
     throw std::runtime_error("unsupported draft head_dim (expected 128 or 256): " + std::to_string(cfg.headDim));
 
   const JsonValue *maskVal = dc ? dc->get("mask_token_id") : nullptr;
   if (!maskVal) maskVal = root.get("mask_token_id");
-  if (maskVal && !readUint32Field(*maskVal, cfg.maskTokenId))
+  if (maskVal && !maskVal->isNull() && !readUint32Field(*maskVal, cfg.maskTokenId))
     throw std::runtime_error("invalid mask_token_id in " + cfgPath);
   if (cfg.maskTokenId >= vocabSize)
     throw std::runtime_error("draft mask_token_id out of range: " + std::to_string(cfg.maskTokenId));
@@ -140,25 +146,37 @@ DraftConfig loadDraftConfig(const std::string &safetensorsPath, uint32_t maxLaye
     explicitNonCausal = nonCausal;
     cfg.nonCausalBlock = nonCausal;
   };
-  if (const JsonValue *nc = root.get("sliding_window_non_causal")) {
+  if (const JsonValue *nc = root.get("sliding_window_non_causal"); nc && !nc->isNull()) {
     if (!nc->isBool()) throw std::runtime_error("invalid sliding_window_non_causal in " + cfgPath);
     applyCausal(nc->b, "sliding_window_non_causal");
   }
-  if (const JsonValue *ic = root.get("is_causal")) {
+  if (const JsonValue *ic = root.get("is_causal"); ic && !ic->isNull()) {
     if (!ic->isBool()) throw std::runtime_error("invalid is_causal in " + cfgPath);
     applyCausal(!ic->b, "is_causal");
   }
-  if (const JsonValue *dcCausal = dc ? dc->get("causal") : nullptr) {
+  if (const JsonValue *dcCausal = dc ? dc->get("causal") : nullptr; dcCausal && !dcCausal->isNull()) {
     if (!dcCausal->isBool()) throw std::runtime_error("invalid dflash_config.causal in " + cfgPath);
     applyCausal(!dcCausal->b, "dflash_config.causal");
   }
 
+  checkUintConst(&root, "num_hidden_layers", 5u, cfgPath);
+  checkUintConst(tlc, "num_hidden_layers", 5u, cfgPath);
+  checkUintConst(&root, "hidden_size", 2048u, cfgPath);
+  checkUintConst(tlc, "hidden_size", 2048u, cfgPath);
+  checkUintConst(&root, "intermediate_size", 6144u, cfgPath);
+  checkUintConst(tlc, "intermediate_size", 6144u, cfgPath);
+  checkUintConst(&root, "num_attention_heads", 16u, cfgPath);
+  checkUintConst(tlc, "num_attention_heads", 16u, cfgPath);
+  checkUintConst(&root, "num_key_value_heads", 2u, cfgPath);
+  checkUintConst(tlc, "num_key_value_heads", 2u, cfgPath);
   checkUintConst(&root, "block_size", 8u, cfgPath);
   checkUintConst(dc, "block_size", 8u, cfgPath);
   checkUintConst(tlc, "block_size", 8u, cfgPath);
   checkUintConst(&root, "sliding_window", 2048u, cfgPath);
+  checkUintConst(dc, "sliding_window", 2048u, cfgPath);
   checkUintConst(tlc, "sliding_window", 2048u, cfgPath);
   checkRopeTheta(&root, cfgPath);
+  checkRopeTheta(dc, cfgPath);
   checkRopeTheta(root.get("rope_parameters"), cfgPath);
   checkRopeTheta(root.get("rope_scaling"), cfgPath);
   checkRopeTheta(tlc, cfgPath);
@@ -167,14 +185,19 @@ DraftConfig loadDraftConfig(const std::string &safetensorsPath, uint32_t maxLaye
     checkRopeTheta(tlc->get("rope_scaling"), cfgPath);
   }
 
-  if (const JsonValue *aux = root.get("aux_hidden_state_layer_ids")) {
-    if (!readLayerArray(*aux, 0u, maxLayers, cfg.captureLayers))
-      throw std::runtime_error("invalid aux_hidden_state_layer_ids in " + cfgPath);
-  } else if (dc) {
-    if (const JsonValue *ids = dc->get("target_layer_ids"))
-      if (!readLayerArray(*ids, 1u, maxLayers, cfg.captureLayers))
-        throw std::runtime_error("invalid dflash_config.target_layer_ids in " + cfgPath);
-  }
+  const JsonValue *aux = root.get("aux_hidden_state_layer_ids");
+  if (aux && aux->isNull()) aux = nullptr;
+  const JsonValue *ids = dc ? dc->get("target_layer_ids") : nullptr;
+  if (ids && ids->isNull()) ids = nullptr;
+  std::array<uint32_t, 5> auxLayers{}, dcLayers{};
+  if (aux && !readLayerArray(*aux, 0u, maxLayers, auxLayers))
+    throw std::runtime_error("invalid aux_hidden_state_layer_ids in " + cfgPath);
+  if (ids && !readLayerArray(*ids, 1u, maxLayers, dcLayers))
+    throw std::runtime_error("invalid dflash_config.target_layer_ids in " + cfgPath);
+  if (aux && ids && auxLayers != dcLayers)
+    throw std::runtime_error("conflicting aux_hidden_state_layer_ids and target_layer_ids in " + cfgPath);
+  if (aux) cfg.captureLayers = auxLayers;
+  else if (ids) cfg.captureLayers = dcLayers;
   return cfg;
 }
 

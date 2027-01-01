@@ -278,7 +278,7 @@ void testChunkedDecoder(std::mt19937_64 &rng) {
   };
 
   expectOk("chunked:empty", "0\r\n\r\n", "");
-  expectOk("chunked:empty-short", "0\r\n", "");
+  expectErr("chunked:empty-short", "0\r\n", 400, "unexpected EOF after final chunk");
   expectOk("chunked:single", "5\r\nhello\r\n0\r\n\r\n", "hello");
   expectOk("chunked:ext", "5;ext=1;foo=bar\r\nhello\r\n6 ; x\r\n world\r\n0;last\r\n\r\n", "hello world");
   expectOk("chunked:hex-case", "a\r\n0123456789\r\nA\r\nabcdefghij\r\n0\r\n\r\n", "0123456789abcdefghij");

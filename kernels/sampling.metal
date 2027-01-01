@@ -53,7 +53,7 @@ static inline void global_max_from_splits(device const SampleSplitScratch &sc, t
     if (v > b || (v == b && idx < ii)) b = v, ii = idx;
   }
   zMax = b;
-  argmaxId = ii;
+  argmaxId = ii < 0xFFFFFFFFu ? ii : 0u;
 }
 
 // Pass 1: exact max and argmax per (split, row), and reset per-row extraction counter.
@@ -146,7 +146,7 @@ kernel void sampling_pass2_sum_extract(device const float *logits [[buffer(0)]],
       const uint id = b + j;
       const float z = vals[j];
       if (z >= expCut || id == argmaxId) {
-        sOut += fast::exp2((z - zMax) * invTLog2e);
+        sOut += (z == zMax) ? 1.0f : fast::exp2((z - zMax) * invTLog2e);
       }
       if (doExtract && (z >= extCut || id == argmaxId)) {
         const uint slot = atomic_fetch_add_explicit(&scratch[r].count, 1u, memory_order_relaxed);
@@ -262,7 +262,7 @@ kernel void sampling_pass3_finish(device const float *logits [[buffer(0)]],
       const uint id = b + j;
       const float z = vals[j];
       if (z >= expCut || id == argmaxId) {
-        myOut += fast::exp2((z - zMax) * invTLog2e);
+        myOut += (z == zMax) ? 1.0f : fast::exp2((z - zMax) * invTLog2e);
       }
     }
   }

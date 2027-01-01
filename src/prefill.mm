@@ -5,6 +5,8 @@
 #include "../kernels/prefill_args.h"
 #include "types.h"
 
+static_assert(q4e::Prefill::kMaxChunk == kPrefillMaxChunk, "Prefill::kMaxChunk must match kPrefillMaxChunk");
+
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -717,10 +719,12 @@ std::optional<uint32_t> Prefill::ingest(const uint32_t *tokens, uint32_t count, 
     const uint32_t rows = isFinal ? (count - pos0) : (baseChunk + (c < extra ? extraStep : 0u));
     const bool needCaptures = bool(onCaptures) && (pos0 + rows + 2048u > count);
     if (beforeChunk && !beforeChunk()) return std::nullopt;
-    Encoder enc(eng_);
-    ingestChunk(enc, pos0, rows, convInHalf, initHalf, isFinal, needCaptures, false, logits);
-    if (onCaptures) onCaptures(enc, captures_, rows);
-    enc.finish();
+    @autoreleasepool {
+      Encoder enc(eng_);
+      ingestChunk(enc, pos0, rows, convInHalf, initHalf, isFinal, needCaptures, false, logits);
+      if (onCaptures) onCaptures(enc, captures_, rows);
+      enc.finish();
+    }
     pos0 += rows;
     convInHalf ^= 1u;
   }

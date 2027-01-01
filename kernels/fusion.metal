@@ -203,8 +203,9 @@ inline void attn_decode_gqa8_impl(device const float *qIn, device const char *kC
     device const float4 *g4 = (device const float4 *)(Q + ulong(r) * 8192 + qh * 512 + 256);
     const float4 gate0 = g4[lane * 2];
     const float4 gate1 = g4[lane * 2 + 1];
-    const float4 att0 = float4(bf16r(O0.x / l), bf16r(O0.y / l), bf16r(O0.z / l), bf16r(O0.w / l));
-    const float4 att1 = float4(bf16r(O1.x / l), bf16r(O1.y / l), bf16r(O1.z / l), bf16r(O1.w / l));
+    const float invL = l > 0.f ? 1.f / l : 0.f;
+    const float4 att0 = float4(bf16r(O0.x * invL), bf16r(O0.y * invL), bf16r(O0.z * invL), bf16r(O0.w * invL));
+    const float4 att1 = float4(bf16r(O1.x * invL), bf16r(O1.y * invL), bf16r(O1.z * invL), bf16r(O1.w * invL));
     const bfloat4 b0 = bfloat4(bfloat(att0.x * sigm(gate0.x)), bfloat(att0.y * sigm(gate0.y)),
                                bfloat(att0.z * sigm(gate0.z)), bfloat(att0.w * sigm(gate0.w)));
     const bfloat4 b1 = bfloat4(bfloat(att1.x * sigm(gate1.x)), bfloat(att1.y * sigm(gate1.y)),
@@ -272,8 +273,9 @@ kernel void attn_combine_f4(device const float *part [[buffer(0)]], device const
   device const float4 *g4 = (device const float4 *)(Q + ulong(r) * 8192 + qh * 512 + 256);
   const float4 gate0 = g4[lane * 2];
   const float4 gate1 = g4[lane * 2 + 1];
-  const float4 att0 = float4(bf16r(O0.x / l), bf16r(O0.y / l), bf16r(O0.z / l), bf16r(O0.w / l));
-  const float4 att1 = float4(bf16r(O1.x / l), bf16r(O1.y / l), bf16r(O1.z / l), bf16r(O1.w / l));
+  const float invL = l > 0.f ? 1.f / l : 0.f;
+  const float4 att0 = float4(bf16r(O0.x * invL), bf16r(O0.y * invL), bf16r(O0.z * invL), bf16r(O0.w * invL));
+  const float4 att1 = float4(bf16r(O1.x * invL), bf16r(O1.y * invL), bf16r(O1.z * invL), bf16r(O1.w * invL));
   const bfloat4 b0 = bfloat4(bfloat(att0.x * sigm(gate0.x)), bfloat(att0.y * sigm(gate0.y)),
                              bfloat(att0.z * sigm(gate0.z)), bfloat(att0.w * sigm(gate0.w)));
   const bfloat4 b1 = bfloat4(bfloat(att1.x * sigm(gate1.x)), bfloat(att1.y * sigm(gate1.y)),

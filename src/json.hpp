@@ -41,10 +41,10 @@ JsonValue parseJson(const std::string &text);
 // `s` with every byte sequence that is not UTF-8 replaced by U+FFFD.
 std::string validUtf8(const std::string &s);
 // `s` as a JSON string, with its quotes.
-std::string jsonEscape(const std::string &s);
+std::string jsonEscape(std::string_view s);
 
 // Returns the longest prefix length of `s` that ends on a complete UTF-8 codepoint.
-size_t completeUtf8Prefix(const std::string &s);
+size_t completeUtf8Prefix(std::string_view s);
 std::string toLowerAscii(std::string s);
 
 } // namespace q4e

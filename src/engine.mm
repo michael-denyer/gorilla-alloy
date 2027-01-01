@@ -207,6 +207,8 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
           r.attach(buf);
         }
         repackCacheHit_ = true;
+      } else {
+        repackCache_->close();
       }
     }
     RepackCache::removeStale(cacheDir);

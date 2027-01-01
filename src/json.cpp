@@ -147,7 +147,7 @@ private:
     char *end = nullptr;
     errno = 0;
     v.num = std::strtod(tok.c_str(), &end);
-    if (errno == ERANGE || end != tok.c_str() + tok.size() || !std::isfinite(v.num))
+    if (end != tok.c_str() + tok.size() || !std::isfinite(v.num))
       throw std::runtime_error("out-of-range JSON number");
     if (!isFloat) {
       errno = 0;
@@ -277,35 +277,60 @@ std::string validUtf8(const std::string &s) {
 
 JsonValue parseJson(const std::string &text) { return JsonParser(text).parse(); }
 
-std::string jsonEscape(const std::string &s) {
+static inline void appendJsonByte(std::string &out, unsigned char c) {
+  switch (c) {
+  case '"': out += "\\\""; break;
+  case '\\': out += "\\\\"; break;
+  case '\b': out += "\\b"; break;
+  case '\f': out += "\\f"; break;
+  case '\n': out += "\\n"; break;
+  case '\r': out += "\\r"; break;
+  case '\t': out += "\\t"; break;
+  default:
+    if (c < 0x20) {
+      char buf[7];
+      std::snprintf(buf, sizeof buf, "\\u%04x", unsigned(c));
+      out += buf;
+    } else {
+      out += char(c);
+    }
+    break;
+  }
+}
+
+std::string jsonEscape(std::string_view s) {
   std::string out;
   out.reserve(s.size() + 2);
   out += '"';
-  for (unsigned char c : validUtf8(s)) {
-    switch (c) {
-    case '"': out += "\\\""; break;
-    case '\\': out += "\\\\"; break;
-    case '\b': out += "\\b"; break;
-    case '\f': out += "\\f"; break;
-    case '\n': out += "\\n"; break;
-    case '\r': out += "\\r"; break;
-    case '\t': out += "\\t"; break;
-    default:
-      if (c < 0x20) {
-        char buf[7];
-        std::snprintf(buf, sizeof buf, "\\u%04x", unsigned(c));
-        out += buf;
-      } else {
-        out += char(c);
-      }
-      break;
+  for (size_t i = 0; i < s.size();) {
+    const unsigned char lead = static_cast<unsigned char>(s[i]);
+    if (lead < 0x80) {
+      appendJsonByte(out, lead);
+      ++i;
+      continue;
     }
+    const size_t length = lead >= 0xC2 && lead <= 0xDF ? 2
+                          : (lead & 0xF0) == 0xE0        ? 3
+                          : lead >= 0xF0 && lead <= 0xF4 ? 4
+                                                         : 0;
+    unsigned char low = lead == 0xE0 ? 0xA0 : lead == 0xF0 ? 0x90 : 0x80;
+    unsigned char high = lead == 0xED ? 0x9F : lead == 0xF4 ? 0x8F : 0xBF;
+    size_t have = 1;
+    while (have < length && i + have < s.size()) {
+      const unsigned char next = static_cast<unsigned char>(s[i + have]);
+      if (next < low || next > high) break;
+      low = 0x80, high = 0xBF;
+      ++have;
+    }
+    if (have == length) out.append(s.data() + i, have);
+    else out += "\xEF\xBF\xBD";
+    i += have;
   }
   out += '"';
   return out;
 }
 
-size_t completeUtf8Prefix(const std::string &s) {
+size_t completeUtf8Prefix(std::string_view s) {
   const size_t n = s.size();
   if (n == 0) return 0;
   // Walk back up to 3 bytes looking for a leading byte.

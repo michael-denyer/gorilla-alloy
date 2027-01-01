@@ -603,7 +603,7 @@ inline void draft_bf16_attention_impl(device const bfloat *qkv, device const bfl
       for (uint vi = 0; vi < VEC; ++vi) partDot += dot(qv[hh][vi], kv[vi]);
       const float s = simd_sum(partDot);
       if (s > m[hh]) {
-        const float rescale = fast::exp2(m[hh] - s);
+        const float rescale = (m[hh] == -INFINITY) ? 0.0f : fast::exp2(m[hh] - s);
 #pragma unroll
         for (uint vi = 0; vi < VEC; ++vi) acc[hh][vi] *= rescale;
         den[hh] *= rescale;
@@ -631,7 +631,7 @@ inline void draft_bf16_attention_impl(device const bfloat *qkv, device const bfl
       for (uint vi = 0; vi < VEC; ++vi) partDot += dot(qv[hh][vi], kv[vi]);
       const float s = simd_sum(partDot);
       if (s > m[hh]) {
-        const float rescale = fast::exp2(m[hh] - s);
+        const float rescale = (m[hh] == -INFINITY) ? 0.0f : fast::exp2(m[hh] - s);
 #pragma unroll
         for (uint vi = 0; vi < VEC; ++vi) acc[hh][vi] *= rescale;
         den[hh] *= rescale;
@@ -667,9 +667,10 @@ inline void draft_bf16_attention_impl(device const bfloat *qkv, device const bfl
         for (uint vi = 0; vi < VEC; ++vi) sum[vi] += float4(sacc[s][hh][lane + vi * 32u]) * ws;
       }
     }
+    const float invDsum = dsum > 0.0f ? 1.0f / dsum : 0.0f;
     device bfloat4 *op = (device bfloat4 *)(out + ulong(r) * Q_DIM + (hBase + hh) * HEAD_DIM);
 #pragma unroll
-    for (uint vi = 0; vi < VEC; ++vi) op[lane + vi * 32u] = bfloat4(sum[vi] / dsum);
+    for (uint vi = 0; vi < VEC; ++vi) op[lane + vi * 32u] = bfloat4(sum[vi] * invDsum);
   }
 }
 
@@ -784,7 +785,7 @@ kernel void draft_topk16_merge256(device const uint *tmpIds [[buffer(0)]], devic
       if (m2d_ranks_before(cv, ci, bestV, bestI)) bestG = gg, bestV = cv, bestI = ci;
     }
     ++h[bestG];
-    ids[row * 16u + k] = bestI;
+    ids[row * 16u + k] = bestI < 0xFFFFFFFFu ? bestI : 0u;
     vals[row * 16u + k] = bestV;
   }
 }

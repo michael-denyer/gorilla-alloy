@@ -159,8 +159,6 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     req.sampling.seed = (uint64_t(rd()) << 32) ^ uint64_t(rd());
   }
 
-  ChatReply reply(req, makeRequestId(++st.reqCounter), int64_t(std::time(nullptr)), st.corsHeaders);
-
   @autoreleasepool {
     if (promptIds.empty()) {
       sendError(fd, 400, "invalid_request_error", "encoded prompt is empty", st.corsHeaders);
@@ -182,15 +180,28 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       return;
     }
 
+    ChatReply reply(req, makeRequestId(++st.reqCounter), int64_t(std::time(nullptr)), st.corsHeaders);
     if (!sendAll(fd, reply.start())) return;
 
     // Other requests wait while this one holds the model, so nothing below waits for the
     // client until the lock is released. Poll briefly so dead queued clients drop their slot.
     std::unique_lock<std::timed_mutex> lock(st.inferMutex, std::defer_lock);
     while (!lock.try_lock_for(std::chrono::milliseconds(50))) {
-      if (clientGone(fd) || gStopRequested) return;
+      if (clientGone(fd)) return;
+      if (gStopRequested) {
+        SendQueue errQ;
+        errQ.append(reply.fail("server shutting down"));
+        errQ.flush(fd);
+        return;
+      }
     }
-    if (clientGone(fd) || gStopRequested) return;
+    if (clientGone(fd)) return;
+    if (gStopRequested) {
+      SendQueue errQ;
+      errQ.append(reply.fail("server shutting down"));
+      errQ.flush(fd);
+      return;
+    }
 
     SendQueue unsent;
     bool clientDisconnected = false;
@@ -216,8 +227,10 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     } catch (const std::exception &e) {
       lock.unlock();
       std::fprintf(stderr, "gorilla-alloy serve: generation error: %s\n", e.what());
-      unsent.append(reply.fail("internal server error"));
-      unsent.flush(fd);
+      if (!clientDisconnected) {
+        unsent.append(reply.fail("internal server error"));
+        unsent.flush(fd);
+      }
       return;
     }
     lock.unlock();
@@ -248,8 +261,12 @@ void handleClient(ServerState &st, int fd) {
   if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK); // for sendReady()
 
   // Reject unexpected Host headers (mitigates DNS rebinding on same-origin GET endpoints).
-  if (const auto it = req.headers.find("host");
-      it != req.headers.end() && !isAllowedHost(it->second, st.opts.host, st.opts.allowedHosts)) {
+  const auto hostIt = req.headers.find("host");
+  if (req.version == "HTTP/1.1" && hostIt == req.headers.end()) {
+    sendError(fd, 400, "invalid_request_error", "missing Host header", st.corsHeaders);
+    return;
+  }
+  if (hostIt != req.headers.end() && !isAllowedHost(hostIt->second, st.opts.host, st.opts.allowedHosts)) {
     sendError(fd, 403, "invalid_request_error", "disallowed Host header", st.corsHeaders);
     return;
   }
@@ -258,7 +275,7 @@ void handleClient(ServerState &st, int fd) {
   // one the user allowed is served.
   if (const auto it = req.headers.find("origin"); it != req.headers.end()) {
     const std::string &allowed = st.opts.corsOrigin;
-    if (allowed != "*" && allowed != it->second) {
+    if (allowed != "*" && (allowed.empty() || allowed != it->second)) {
       sendError(fd, 403, "invalid_request_error",
                 "web pages from " + it->second + " may not use this server; start it with --cors-origin to allow them",
                 st.corsHeaders);
@@ -386,8 +403,11 @@ int runServer(const ServerOptions &options) {
     pfd.fd = listenFd;
     pfd.events = POLLIN;
     const int pr = ::poll(&pfd, 1, 100);
-    if (pr <= 0) continue;
-    if (!(pfd.revents & POLLIN)) continue;
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0 || !(pfd.revents & POLLIN)) continue;
 
     struct sockaddr_storage addr {};
     socklen_t addrLen = sizeof addr;

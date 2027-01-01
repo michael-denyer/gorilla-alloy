@@ -22,7 +22,8 @@ void Encoder::bind(const std::string &kernel, std::initializer_list<BufView> buf
   [enc_ setComputePipelineState:gpu_.pipeline(kernel)];
   NSUInteger i = 0;
   for (const BufView &b : buffers) {
-    if (b.buffer) [enc_ setBuffer:b.buffer offset:b.offset atIndex:i];
+    if (!b.buffer) throw std::invalid_argument("Encoder::bind received a nil buffer for " + kernel);
+    [enc_ setBuffer:b.buffer offset:b.offset atIndex:i];
     ++i;
   }
   if (bytes) [enc_ setBytes:bytes length:byteCount atIndex:i];

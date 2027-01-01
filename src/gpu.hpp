@@ -44,6 +44,8 @@ public:
   BufView allocScratch(uint64_t bytes, const char *label = nullptr);
   // Commits any newly added allocations to the residency set before GPU work runs.
   void ensureResident();
+  // Removes a wrapped allocation from the residency set before its host mapping is released.
+  void untrack(BufView view);
 
   // On the GPU, after all the work committed before: copies each `from` to the `to` at its place, or zeroes each `to`,
   // across each view's `bytes`. Waits.
