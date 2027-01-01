@@ -177,7 +177,7 @@ int qsaSelectCodes(Gpu &gpu) {
       {"block selection: 1920 in threshold bin (fast path)", 4000, 2},
       {"block selection: 1921 in threshold bin (fallback)", 4000, 3},
       {"block selection: 2500 in threshold bin shuffled", 4000, 4},
-      {"block selection: 500 above + 1500 equal (fast path)", 4000, 5},
+      {"block selection: 500 above + 1400 equal (fast path)", 4000, 5},
       {"block selection: 500 above + 2000 equal (fallback)", 4000, 6},
       {"block selection: subnormals, zeros, negatives, +inf", 4000, 7},
       {"block selection: exact 512 in top bin", 4000, 8},
@@ -705,7 +705,7 @@ int greedyHeadQ6k(Gpu &gpu) {
   }
 
   const auto runMatrix = [&](const std::vector<uint8_t> &wRaw, const std::vector<std::vector<float>> &rowStates,
-                             uint32_t rows) -> bool {
+                             uint32_t rows, uint32_t *outGroups = nullptr) -> bool {
     const PlaneShape sh = denseM2dShape(GGML_Q6_K, K, N);
     const BufView wBuf = gpu.alloc(sh.bytes);
     denseM2dPackTileRange(GGML_Q6_K, wRaw.data(), wBuf.host, wBuf.host + sh.p1Off, wBuf.host + sh.metaOff, K,
@@ -783,6 +783,7 @@ int greedyHeadQ6k(Gpu &gpu) {
         ok = ok && (top <= bounds[size_t(r) * kTiles + t].bound);
       }
     }
+    if (outGroups) *outGroups = *reinterpret_cast<const uint32_t *>(bGroups.host);
     return ok;
   };
 
@@ -878,7 +879,9 @@ int greedyHeadQ6k(Gpu &gpu) {
       const float len = normalLengths[(rows + r) % 4];
       states[r] = leftOutRow(uint32_t(rng() % N), (r & 1u) ? -len : len);
     }
-    allRowsOk = allRowsOk && runMatrix(raw, states, rows);
+    uint32_t groups = kTiles;
+    allRowsOk = allRowsOk && runMatrix(raw, states, rows, &groups);
+    if (rows == 1u) allRowsOk = allRowsOk && (groups < kTiles);
   }
   const float tinyLengths[] = {1e-18f, 1e-30f, 1e-36f, 0.f};
   for (const uint32_t rows : {4u, 9u}) {

@@ -31,7 +31,7 @@ It is written directly in C++20, Objective-C++, and hand-tuned **Metal 4** GPU s
 Why use it:
 
 - **Fast local generation:** **256.6 tok/s** on an M5 Pro over six short prompts with greedy decoding, against 259.2 tok/s for Splash 1.9.0. [Benchmarks](#benchmarks) says how both were measured.
-- **Near-instant warm startup:** The first run builds a page-aligned disk cache. With it, the server is ready after **~1.25 s**, its first request gets its first token after **48.8 ms**, and the process uses **95% less anonymous RAM**.
+- **Near-instant warm startup:** The first run builds a page-aligned disk cache. With it, the server is ready after **1.15 to 1.25 s**, its first request gets its first token after **48.8 ms**, and the process uses **95% less anonymous RAM**.
 - **Long context without slowing down:** Attention reads every token up to 2,048 tokens and switches to sparse QSA attention beyond that, so a step takes only 1% longer at 32K tokens than at 2K. The context is 32K tokens by default, and `--max-context` is tested up to 128K (`131072`).
 - **Drop-in OpenAI-compatible server:** `gorilla-alloy serve` exposes `/v1/chat/completions` (streaming SSE and non-streaming) with **multi-turn prefix reuse**, which gives the first token of a follow-up message **6.6 to 19.4 times as fast**.
 - **Exact outputs, not approximations:** Target weights are never re-quantized on disk, speculative decoding matches greedy output token-for-token, and stochastic sampling preserves the exact target distribution.
@@ -135,7 +135,7 @@ These are from 21 December 2026, from the versions just before release v0.1.0.
 - **Long context:** A decode cycle takes about **18.87 ms** after 2K tokens and about **19.06 ms** after 32K tokens. That is 17.46 and 17.65 ms for the check, and 1.41 ms for the draft. Splash 1.9.0 takes 18.78 ms and 19.43 ms.
 - **Follow-up messages:** The server keeps the state of the last chat, so the first token of a follow-up message comes after **54.1 ms** instead of 356.2 ms, which is 6.6 times as fast. With 2.7K tokens of history, it is 15.5 to 19.4 times as fast.
 - **Sampling:** At temperature 0.7, the same six prompts score **235.1 tok/s** (214.7 to 247.3), with 4.38 tokens a cycle.
-- **Start-up and memory:** Once the cache exists, the server is ready after **1.05 to 1.25 s** and gives the first token of its first request after 48.8 ms. It needs **0.63 GiB** of anonymous memory of its own, against 13.60 GiB without the cache. An `MTLResidencySet` on the command queue holds the **16 GB** of weight buffers that the GPU reads, so a 64-token prompt after a four-second idle pause starts in 52 ms instead of 560 ms. The remaining 12 GB of CPU-only GGUF and draft Safetensors data stay outside the residency set.
+- **Start-up and memory:** Once the cache exists, the server is ready after **1.15 to 1.25 s** and gives the first token of its first request after 48.8 ms. It needs **0.63 GiB** of anonymous memory of its own, against 13.60 GiB without the cache. An `MTLResidencySet` on the command queue holds the **16 GB** of weight buffers that the GPU reads, so a 64-token prompt after a four-second idle pause starts in 52 ms instead of 560 ms. The remaining 12 GB of CPU-only GGUF and draft Safetensors data stay outside the residency set.
 - **Against Splash 1.9.1:** In turns with it on a busy Mac, the engine wrote **4.3% more tokens per second** (142.7 and 140.3 against 135.6), and it started in 8.2 s against 27.1 s. The record does not name the prompts, so do not compare these speeds with the ones above.
 
 ---

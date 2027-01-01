@@ -4,6 +4,7 @@
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,8 +21,10 @@ struct BufView {
   uint64_t bytes = 0;
 
   BufView slice(uint64_t byteOffset, uint64_t byteCount = UINT64_MAX) const {
-    const uint64_t rem = byteOffset <= bytes ? bytes - byteOffset : 0;
-    return {buffer, offset + byteOffset, host ? host + byteOffset : nullptr, std::min(byteCount, rem)};
+    if (byteOffset > bytes) throw std::out_of_range("BufView::slice offset out of range");
+    const uint64_t rem = bytes - byteOffset;
+    if (byteCount != UINT64_MAX && byteCount > rem) throw std::out_of_range("BufView::slice count out of range");
+    return {buffer, offset + byteOffset, host ? host + byteOffset : nullptr, byteCount == UINT64_MAX ? rem : byteCount};
   }
 };
 
