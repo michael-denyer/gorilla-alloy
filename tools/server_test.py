@@ -766,7 +766,43 @@ def main():
 
         print("[3/12] Testing /v1/models and HTTP error responses...", flush=True)
         model_id = check_models_and_errors(args.host, port, base, page)
-        print(f"      model_id={model_id!r}, 404/400/413 and web page checks passed", flush=True)
+        # Security regressions: CORS preflight headers, Host DNS rebinding, TE+CL smuggling, duplicate TE, JSON bomb, oversized stop.
+        with socket.create_connection((args.host, port), timeout=5.0) as sock:
+            sock.sendall(
+                b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Origin: " + page.encode("utf-8") + b"\r\nConnection: close\r\n\r\n"
+            )
+            opt_resp = sock.recv(4096).decode("utf-8", errors="replace")
+        assert "Access-Control-Allow-Headers: *, Authorization\r\n" in opt_resp, f"bad CORS preflight: {opt_resp!r}"
+        raw_checks = [
+            (b"GET /health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n", b"403 "),
+            (
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Transfer-Encoding: chunked\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0\r\n\r\n",
+                b"400 ",
+            ),
+            (
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                b"Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\nConnection: close\r\n\r\n0\r\n\r\n",
+                b"400 ",
+            ),
+        ]
+        for payload, want in raw_checks:
+            with socket.create_connection((args.host, port), timeout=5.0) as sock:
+                sock.sendall(payload)
+                resp = sock.recv(512)
+            assert want in resp.split(b"\r\n", 1)[0], f"expected {want!r} for {payload!r}, got {resp[:80]!r}"
+        bomb = b"[" + b"0," * 100001 + b"0]"
+        st_b, _ = http_req(base, "POST", "/v1/chat/completions", body=bomb)
+        assert st_b == 400, f"expected 400 for JSON node bomb, got {st_b}"
+        st_s, _ = http_req(
+            base,
+            "POST",
+            "/v1/chat/completions",
+            body={"messages": [{"role": "user", "content": "hi"}], "stop": [str(i) for i in range(9)]},
+        )
+        assert st_s == 400, f"expected 400 for >8 stop strings, got {st_s}"
+        print(f"      model_id={model_id!r}, 404/400/413, security and web page checks passed", flush=True)
 
         check_greedy_parity(args.host, port, base, model_id, prompt_text, max_toks_match, spec_text, spec_ids)
 

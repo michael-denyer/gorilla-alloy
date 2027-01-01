@@ -121,13 +121,15 @@ bool mkdirParents(const std::string &dir) {
     if (end > i) {
       if (!cur.empty() && cur.back() != '/') cur.push_back('/');
       cur.append(dir, i, end - i);
-      if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+      if (::mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) return false;
     }
     if (slash == std::string::npos) break;
     i = slash + 1;
   }
   struct stat st {};
-  return ::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+  if (::lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+  if (st.st_uid != ::geteuid() || (st.st_mode & 0022) != 0) return false;
+  return true;
 }
 
 bool writeAll(int fd, const uint8_t *buf, uint64_t len) {
@@ -255,7 +257,7 @@ std::string RepackCache::cacheFilePath(const std::string &cacheDir, const std::a
 
 bool RepackCache::openAndValidate(const std::string &path, const std::array<uint8_t, 32> &fingerprint) {
   close();
-  int fd = ::open(path.c_str(), O_RDONLY);
+  int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) return false;
 
   struct stat st {};
@@ -443,8 +445,11 @@ bool RepackCache::saveAtomic(const std::string &path, const std::array<uint8_t, 
     de.aux1 = it.aux1;
     de.aux2 = it.aux2;
     if (it.byteSize > 0) {
+      uint64_t nextEnd = 0;
+      if (__builtin_add_overflow(cursor, it.byteSize, &nextEnd)) return false;
       de.byteOffset = cursor;
-      cursor = alignUpPage(cursor + it.byteSize);
+      cursor = alignUpPage(nextEnd);
+      if (cursor < nextEnd) return false;
     } else {
       de.byteOffset = 0;
     }
@@ -455,7 +460,8 @@ bool RepackCache::saveAtomic(const std::string &path, const std::array<uint8_t, 
   struct statvfs vfs {};
   if (::statvfs(dir.c_str(), &vfs) == 0) {
     const uint64_t avail = uint64_t(vfs.f_bavail) * uint64_t(vfs.f_frsize);
-    if (avail < totalFileSize + kDiskHeadroomBytes) {
+    uint64_t needed = 0;
+    if (__builtin_add_overflow(totalFileSize, kDiskHeadroomBytes, &needed) || avail < needed) {
       std::fprintf(stderr,
                    "gorilla-alloy: repack cache: skipping write (need %.2f GiB + headroom, only %.2f GiB free in %s)\n",
                    double(totalFileSize) / (1ull << 30), double(avail) / (1ull << 30), dir.c_str());
@@ -477,17 +483,17 @@ bool RepackCache::saveAtomic(const std::string &path, const std::array<uint8_t, 
   hdr.payloadOffset = payloadOffset;
   CC_SHA256(entries.empty() ? nullptr : entries.data(), CC_LONG(manifestBytes), hdr.manifestSha256);
 
-  const std::string tmpPath = path + ".tmp." + std::to_string(::getpid());
-  int fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+  std::string tmpPath = path + ".tmp.XXXXXX";
+  std::vector<char> tmpl(tmpPath.begin(), tmpPath.end());
+  tmpl.push_back('\0');
+  int fd = ::mkstemp(tmpl.data());
   if (fd < 0) {
-    // Clean up stale tmp from same pid if any, then retry once.
-    ::unlink(tmpPath.c_str());
-    fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
-    if (fd < 0) {
-      std::fprintf(stderr, "gorilla-alloy: repack cache: cannot create %s: %s\n", tmpPath.c_str(), std::strerror(errno));
-      return false;
-    }
+    std::fprintf(stderr, "gorilla-alloy: repack cache: cannot create temp file for %s: %s\n", path.c_str(),
+                 std::strerror(errno));
+    return false;
   }
+  tmpPath.assign(tmpl.data());
+  ::fchmod(fd, 0600);
 
   auto fail = [&]() -> bool {
     const int saved = errno;

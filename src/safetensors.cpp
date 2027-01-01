@@ -1,5 +1,6 @@
 #include "safetensors.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cstring>
 #include <fcntl.h>
@@ -79,11 +80,12 @@ bool isBf16Size(const std::vector<uint64_t> &shape, uint64_t bytes) {
 } // namespace
 
 Safetensors::Safetensors(const std::string &path) : path_(path) {
-  fd_ = ::open(path.c_str(), O_RDONLY);
+  fd_ = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
   if (fd_ < 0) throw std::runtime_error("cannot open " + path);
   try {
     struct stat st {};
-    ::fstat(fd_, &st);
+    if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
+      throw std::runtime_error("not a non-empty regular file: " + path);
     size_ = uint64_t(st.st_size);
     void *m = ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
     if (m == MAP_FAILED) throw std::runtime_error("cannot mmap " + path);
@@ -132,10 +134,19 @@ Safetensors::Safetensors(const std::string &path) : path_(path) {
         if (e.dtype == "BF16" && !isBf16Size(e.shape, e.bytes))
           throw std::runtime_error("safetensors tensor does not match its shape: " + name);
         e.data = base_ + e.offset;
-        tensors_.emplace(name, std::move(e));
+        if (!tensors_.emplace(name, std::move(e)).second)
+          throw std::runtime_error("duplicate safetensors tensor: " + name);
       }
       if (j.peek(',')) j.expect(',');
     }
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ranges.reserve(tensors_.size());
+    for (const auto &[name, entry] : tensors_)
+      if (entry.bytes > 0) ranges.emplace_back(entry.offset, entry.offset + entry.bytes);
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i)
+      if (ranges[i].first < ranges[i - 1].second)
+        throw std::runtime_error("overlapping safetensors tensor data ranges: " + path);
   } catch (...) {
     if (base_) ::munmap(base_, size_);
     if (fd_ >= 0) ::close(fd_);

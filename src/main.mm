@@ -397,8 +397,10 @@ int tokenize(const GlobalFlags &g, const std::string &text) {
 }
 
 int bandwidth(const char *argv0, double gib) {
+  if (!std::isfinite(gib) || gib <= 0.0 || gib > 16.0)
+    throw std::runtime_error("bandwidth size must be between 0 and 16 GiB");
   Gpu gpu(metallibPath(argv0));
-  const uint64_t bytes = uint64_t(gib * (1ull << 30)) / 16 * 16;
+  const uint64_t bytes = uint64_t(gib * double(1ull << 30)) / 16 * 16;
   BufView src = gpu.alloc(bytes, "probe");
   std::memset(src.host, 1, bytes);
   const uint32_t threads = 1u << 18;

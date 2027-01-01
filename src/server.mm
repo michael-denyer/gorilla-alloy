@@ -38,6 +38,37 @@
 namespace q4e {
 namespace {
 
+constexpr int kMaxActiveConns = 16;
+constexpr size_t kMaxPromptBytes = 4 * 1024 * 1024;
+
+bool isLoopbackHost(const std::string &host) {
+  const std::string h = toLowerAscii(host);
+  return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]";
+}
+
+std::string stripHostPort(const std::string &raw) {
+  if (raw.empty()) return "";
+  if (raw[0] == '[') {
+    const size_t close = raw.find(']');
+    if (close == std::string::npos) return "";
+    return toLowerAscii(raw.substr(1, close - 1));
+  }
+  const size_t colon = raw.find(':');
+  if (colon != std::string::npos) {
+    if (raw.find(':', colon + 1) != std::string::npos) return toLowerAscii(raw);
+    return toLowerAscii(raw.substr(0, colon));
+  }
+  return toLowerAscii(raw);
+}
+
+bool isAllowedHost(const std::string &hostHeader, const std::string &bindHost) {
+  if (bindHost.empty() || bindHost == "0.0.0.0" || bindHost == "::") return true;
+  const std::string h = stripHostPort(hostHeader);
+  if (h.empty()) return false;
+  if (h == toLowerAscii(bindHost)) return true;
+  return isLoopbackHost(bindHost) && (h == "127.0.0.1" || h == "localhost" || h == "::1");
+}
+
 volatile sig_atomic_t gStopRequested = 0;
 
 // The first signal lets the requests in progress finish, the second one does not.
@@ -111,6 +142,15 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     return;
   }
 
+  size_t totalMsgBytes = 0;
+  for (const auto &m : req.messages) {
+    totalMsgBytes += m.content.size() + m.reasoningContent.size();
+    if (totalMsgBytes > kMaxPromptBytes) {
+      sendError(fd, 413, "invalid_request_error", "prompt text exceeds maximum size", st.corsHeaders);
+      return;
+    }
+  }
+
   std::vector<uint32_t> promptIds;
   try {
     promptIds = chatPrompt(*st.tokenizer, req);
@@ -172,7 +212,8 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       stats = st.session->generate(promptIds, effectiveMax, st.opts.policy, emitToken, req.sampling, clientStays);
     } catch (const std::exception &e) {
       lock.unlock();
-      unsent.append(reply.fail(e.what()));
+      std::fprintf(stderr, "gorilla-alloy serve: generation error: %s\n", e.what());
+      unsent.append(reply.fail("internal server error"));
       unsent.flush(fd);
       return;
     }
@@ -202,6 +243,12 @@ void handleClient(ServerState &st, int fd) {
   }
 
   if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK); // for sendReady()
+
+  // Reject unexpected Host headers (mitigates DNS rebinding on same-origin GET endpoints).
+  if (const auto it = req.headers.find("host"); it != req.headers.end() && !isAllowedHost(it->second, st.opts.host)) {
+    sendError(fd, 403, "invalid_request_error", "disallowed Host header", st.corsHeaders);
+    return;
+  }
 
   // Browsers name the web page that sends a request. Any page can reach this port, so only the
   // one the user allowed is served.
@@ -291,6 +338,9 @@ int runServer(const ServerOptions &options) {
   st.createdAt = int64_t(std::time(nullptr));
 
   const int listenFd = bindListenSocket(options.host, options.port);
+  if (!isLoopbackHost(options.host))
+    std::fprintf(stderr, "gorilla-alloy serve: WARNING: bound to non-loopback host %s without authentication or TLS\n",
+                 options.host.c_str());
   std::fprintf(stderr, "gorilla-alloy serve: listening on http://%s:%u (loading model %s ...)\n",
                options.host.c_str(), unsigned(options.port), st.modelId.c_str());
   std::fflush(stderr);
@@ -340,9 +390,20 @@ int runServer(const ServerOptions &options) {
     const int clientFd = ::accept(listenFd, reinterpret_cast<struct sockaddr *>(&addr), &addrLen);
     if (clientFd < 0) continue;
 
+    bool overLimit = false;
     {
       std::lock_guard<std::mutex> lock(st.connMutex);
-      ++st.activeConns;
+      if (st.activeConns >= kMaxActiveConns) {
+        overLimit = true;
+      } else {
+        ++st.activeConns;
+      }
+    }
+    if (overLimit) {
+      if (const int flags = ::fcntl(clientFd, F_GETFL, 0); flags >= 0) ::fcntl(clientFd, F_SETFL, flags | O_NONBLOCK);
+      sendError(clientFd, 503, "service_unavailable", "too many concurrent connections", st.corsHeaders);
+      ::close(clientFd);
+      continue;
     }
     const auto finish = [&st, clientFd] {
       ::close(clientFd);

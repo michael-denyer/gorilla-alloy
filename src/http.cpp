@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -59,15 +60,45 @@ bool refuse(HttpError &err, int status, const char *message) {
   return false;
 }
 
-bool readSome(int fd, std::string &buf) {
+bool isTokenChar(unsigned char c) {
+  if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
+  switch (c) {
+  case '!': case '#': case '$': case '%': case '&': case '\'': case '*': case '+':
+  case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool isValidToken(const std::string &s) {
+  if (s.empty()) return false;
+  for (unsigned char c : s)
+    if (!isTokenChar(c)) return false;
+  return true;
+}
+
+bool readSome(int fd, std::string &buf, std::chrono::steady_clock::time_point deadline) {
   char tmp[8192];
   for (;;) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return false;
+    const auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    const int waitMs = remMs <= 0 ? 1 : (remMs > 30000 ? 30000 : int(remMs));
+    struct pollfd pfd {fd, POLLIN, 0};
+    const int ready = ::poll(&pfd, 1, waitMs);
+    if (ready < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (ready == 0) continue;
     const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
     if (n > 0) {
       buf.append(tmp, size_t(n));
       return true;
     }
     if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && errno == EAGAIN) continue;
     return false;
   }
 }
@@ -101,9 +132,15 @@ bool parseHttpRequestHeader(const std::string &headerBlock, HttpRequest &req, Ht
   size_t lineEnd = headerBlock.find("\r\n");
   const std::string requestLine = headerBlock.substr(0, lineEnd);
   {
-    std::istringstream iss(requestLine);
-    std::string target;
-    if (!(iss >> req.method >> target >> req.version)) return refuse(err, 400, "malformed HTTP request line");
+    const size_t sp1 = requestLine.find(' ');
+    const size_t sp2 = sp1 == std::string::npos ? std::string::npos : requestLine.find(' ', sp1 + 1);
+    if (sp1 == std::string::npos || sp2 == std::string::npos || requestLine.find(' ', sp2 + 1) != std::string::npos)
+      return refuse(err, 400, "malformed HTTP request line");
+    req.method = requestLine.substr(0, sp1);
+    const std::string target = requestLine.substr(sp1 + 1, sp2 - sp1 - 1);
+    req.version = requestLine.substr(sp2 + 1);
+    if (!isValidToken(req.method) || target.empty() || (req.version != "HTTP/1.1" && req.version != "HTTP/1.0"))
+      return refuse(err, 400, "malformed HTTP request line");
     const size_t q = target.find('?');
     if (q == std::string::npos) {
       req.path = target;
@@ -119,16 +156,21 @@ bool parseHttpRequestHeader(const std::string &headerBlock, HttpRequest &req, Ht
       const std::string line =
           lineEnd == std::string::npos ? headerBlock.substr(lineStart) : headerBlock.substr(lineStart, lineEnd - lineStart);
       const size_t colon = line.find(':');
-      if (colon != std::string::npos) {
-        const std::string name = toLowerAscii(trimAscii(line.substr(0, colon))), value = trimAscii(line.substr(colon + 1));
-        if (name == "content-length" && req.headers.contains(name) && req.headers[name] != value)
-          return refuse(err, 400, "conflicting Content-Length headers");
-        req.headers[name] = value;
-      }
+      if (colon == std::string::npos) return refuse(err, 400, "malformed HTTP header line");
+      const std::string rawName = line.substr(0, colon);
+      if (!isValidToken(rawName)) return refuse(err, 400, "invalid HTTP header name");
+      const std::string name = toLowerAscii(rawName), value = trimAscii(line.substr(colon + 1));
+      if (name == "content-length" && req.headers.contains(name) && req.headers[name] != value)
+        return refuse(err, 400, "conflicting Content-Length headers");
+      if (name == "transfer-encoding" && req.headers.contains(name))
+        return refuse(err, 400, "duplicate Transfer-Encoding header");
+      req.headers[name] = value;
       if (lineEnd == std::string::npos) break;
       lineStart = lineEnd + 2;
     }
   }
+  if (req.headers.contains("transfer-encoding") && req.headers.contains("content-length"))
+    return refuse(err, 400, "conflicting Transfer-Encoding and Content-Length headers");
   return true;
 }
 
@@ -207,11 +249,12 @@ void sendError(int fd, int status, const std::string &type, const std::string &m
 }
 
 bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kIoTimeoutSec);
   std::string raw;
   size_t headerEnd = std::string::npos;
   while ((headerEnd = raw.find("\r\n\r\n")) == std::string::npos) {
     if (raw.size() > kMaxHeaderBytes) return refuse(err, 400, "HTTP headers too large");
-    if (!readSome(fd, raw)) return refuse(err, 400, "empty or truncated HTTP request");
+    if (!readSome(fd, raw, deadline)) return refuse(err, 400, "empty or truncated HTTP request");
   }
   const std::string headerBlock = raw.substr(0, headerEnd);
   if (!parseHttpRequestHeader(headerBlock, req, err)) return false;
@@ -219,13 +262,16 @@ bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
   const size_t bodyStart = headerEnd + 4;
   bool chunked = false;
   if (auto it = req.headers.find("transfer-encoding"); it != req.headers.end()) {
-    if (toLowerAscii(it->second).find("chunked") != std::string::npos) chunked = true;
+    const std::string te = toLowerAscii(trimAscii(it->second));
+    if (te != "chunked") return refuse(err, 400, "unsupported Transfer-Encoding");
+    chunked = true;
   }
   if (chunked) {
     if (auto it = req.headers.find("expect"); it != req.headers.end() && toLowerAscii(it->second) == "100-continue") {
-      sendAll(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+      if (!sendAll(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return refuse(err, 400, "client closed before request body");
     }
-    return decodeChunkedBody(raw, bodyStart, req.body, err, [fd](std::string &buf) { return readSome(fd, buf); });
+    return decodeChunkedBody(raw, bodyStart, req.body, err,
+                             [fd, deadline](std::string &buf) { return readSome(fd, buf, deadline); });
   }
 
   size_t contentLength = 0;
@@ -236,10 +282,10 @@ bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
     contentLength = size_t(n);
   }
   if (auto it = req.headers.find("expect"); it != req.headers.end() && toLowerAscii(it->second) == "100-continue") {
-    sendAll(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+    if (!sendAll(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return refuse(err, 400, "client closed before request body");
   }
   while (raw.size() < bodyStart + contentLength) {
-    if (!readSome(fd, raw)) return refuse(err, 400, "unexpected EOF while reading request body");
+    if (!readSome(fd, raw, deadline)) return refuse(err, 400, "unexpected EOF while reading request body");
   }
   req.body = raw.substr(bodyStart, contentLength);
   return true;

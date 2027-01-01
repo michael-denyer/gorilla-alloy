@@ -9,6 +9,7 @@
 namespace q4e {
 
 inline constexpr int kMaxJsonDepth = 64;
+inline constexpr size_t kMaxJsonNodes = 100000;
 
 struct JsonValue {
   enum class Type { Null, Bool, Number, String, Array, Object };

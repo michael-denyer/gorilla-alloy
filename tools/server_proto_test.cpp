@@ -714,6 +714,69 @@ void testReplyRandom(std::mt19937_64 &rng) {
   check("reply:random", stops > 2000 && both > 2000, "too few replies with a stop, or with reasoning and content");
 }
 
+void testSecurityHardening() {
+  // JSON node-count cap prevents memory amplification bombs.
+  {
+    std::string bomb = "[";
+    for (size_t i = 0; i <= q4e::kMaxJsonNodes; ++i) {
+      if (i) bomb += ',';
+      bomb += '0';
+    }
+    bomb += ']';
+    bool threw = false;
+    try {
+      (void)q4e::parseJson(bomb);
+    } catch (const std::exception &) {
+      threw = true;
+    }
+    check("sec:json-node-cap", threw, "expected parseJson to reject node bomb");
+  }
+
+  // Chat stop limits and content part type check.
+  auto chatThrows = [](const std::string &body) {
+    try {
+      (void)q4e::parseChatRequest(body, "qwen4");
+      return false;
+    } catch (const std::exception &) {
+      return true;
+    }
+  };
+  check("sec:stop-count-cap",
+        chatThrows(R"({"messages":[{"role":"user","content":"hi"}],"stop":["1","2","3","4","5","6","7","8","9"]})"),
+        "expected >8 stop strings to throw");
+  check("sec:stop-len-cap",
+        chatThrows("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stop\":\"" + std::string(300, 'x') + "\"}"),
+        "expected >256-byte stop string to throw");
+  check("sec:content-type-nonstring",
+        chatThrows(R"({"messages":[{"role":"user","content":[{"type":123,"text":"hi"}]}]})"),
+        "expected non-string content part type to throw");
+
+  // Strict HTTP request-line and header parsing.
+  auto hdrErr = [](const std::string &block) {
+    q4e::HttpRequest req{};
+    q4e::HttpError err{};
+    return !q4e::parseHttpRequestHeader(block, req, err) && err.status == 400;
+  };
+  check("sec:http-te-and-cl",
+        hdrErr("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 4"),
+        "expected TE+CL to fail with 400");
+  check("sec:http-dup-te",
+        hdrErr("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity"),
+        "expected duplicate TE to fail with 400");
+  check("sec:http-header-no-colon",
+        hdrErr("GET /health HTTP/1.1\r\nBadHeaderLine"),
+        "expected malformed header line to fail with 400");
+  check("sec:http-header-ws-before-colon",
+        hdrErr("GET /health HTTP/1.1\r\nHost : localhost"),
+        "expected whitespace before colon to fail with 400");
+  check("sec:http-bad-version",
+        hdrErr("GET /health HTTP/2.0\r\nHost: localhost"),
+        "expected unsupported HTTP version to fail with 400");
+  check("sec:http-extra-reqline-token",
+        hdrErr("GET /health HTTP/1.1 EXTRA\r\nHost: localhost"),
+        "expected extra request-line token to fail with 400");
+}
+
 } // namespace
 
 int main() {
@@ -724,6 +787,7 @@ int main() {
   testSendQueue(rng);
   testMiscHelpers();
   testChatRequest();
+  testSecurityHardening();
   testReplyBytes();
   testReplyText();
   testReplyRandom(rng);

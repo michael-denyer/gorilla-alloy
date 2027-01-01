@@ -163,6 +163,7 @@ private:
 
   JsonValue parseValue(int depth) {
     if (depth > kMaxJsonDepth) throw std::runtime_error("JSON nesting too deep");
+    if (++nodes_ > kMaxJsonNodes) throw std::runtime_error("JSON has too many values");
     const char c = peek();
     if (c == '"') {
       JsonValue v;
@@ -240,6 +241,7 @@ private:
 
   const std::string &s_;
   size_t i_ = 0;
+  size_t nodes_ = 0;
 };
 
 } // namespace
