@@ -101,6 +101,7 @@ private:
   BufView bCap_, bCtxF_, bCtxH_, bCtxKvAll_;
   BufView bHIn_, bH_, bH1_, bX_, bDyn_, bC_, bQkv_, bA_, bO_, bAct_, bM_, bNormed_;
   BufView topkTmpI256_, topkTmpV256_;
+  BufView attnPart_;
   BufView logits_, ids_, vals_, sel_, edges_;
   BufView start_; // a DraftStart, where the GPU finds it
   uint32_t length_ = 0;

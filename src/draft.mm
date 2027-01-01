@@ -214,7 +214,7 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
     Af4Mat w;
     w.K = K;
     w.N = N;
-    w.tile = gpu.alloc(uint64_t(N / 32u) * (K / 64u) * 1152u, (name + ".af4").c_str());
+    w.tile = gpu.allocScratch(uint64_t(N / 32u) * (K / 64u) * 1152u, (name + ".af4").c_str());
     const auto *src = reinterpret_cast<const uint16_t *>(e.data);
     uint8_t *dst = w.tile.host;
     dispatch_apply(N, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t n) {
@@ -230,7 +230,7 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
     Af4Mat w;
     w.K = K;
     w.N = N;
-    w.tile = gpu.alloc(uint64_t(N / 32u) * (K / 64u) * 1152u, (n0 + ".qkv.af4").c_str());
+    w.tile = gpu.allocScratch(uint64_t(N / 32u) * (K / 64u) * 1152u, (n0 + ".qkv.af4").c_str());
     const auto *s0 = reinterpret_cast<const uint16_t *>(e0.data);
     const auto *s1 = reinterpret_cast<const uint16_t *>(e1.data);
     const auto *s2 = reinterpret_cast<const uint16_t *>(e2.data);
@@ -247,7 +247,7 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
   kNormAll_ = gpu.alloc(uint64_t(kLayers) * cfg_.headDim * 4u, "draft k norm all");
   af4CtxKvAll_.K = H;
   af4CtxKvAll_.N = kLayers * 2u * kvDim_;
-  af4CtxKvAll_.tile = gpu.alloc(uint64_t(af4CtxKvAll_.N / 32u) * (H / 64u) * 1152u, "draft ctx kv all af4");
+  af4CtxKvAll_.tile = gpu.allocScratch(uint64_t(af4CtxKvAll_.N / 32u) * (H / 64u) * 1152u, "draft ctx kv all af4");
   for (uint32_t L = 0; L < kLayers; ++L) {
     const std::string b = "layers." + std::to_string(L) + ".";
     Layer l;
@@ -289,7 +289,7 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
   if (out.dims[1] - kNarrowHigh + kNarrowLow != kNarrow) throw std::runtime_error("unexpected vocabulary size");
   const uint32_t K = uint32_t(out.dims[0]);
   const uint32_t colTiles = kNarrow / 32u, numBg = K / 32u;
-  headM2d_ = gpu.alloc(uint64_t(colTiles) * numBg * 640u, "draft head af4g32 m2d");
+  headM2d_ = gpu.allocScratch(uint64_t(colTiles) * numBg * 640u, "draft head af4g32 m2d");
   uint8_t *dst = headM2d_.host;
   dispatch_apply(kNarrow, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t n) {
     const uint32_t srcRow = n < kNarrowLow ? uint32_t(n) : uint32_t(kNarrowHigh + (n - kNarrowLow));
@@ -332,6 +332,8 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
   bNormed_ = rowsBf16(17, H, "b normed");
   topkTmpI256_ = rowsF32(kProposals * 256, kCandidates, "draft topk tmp256 ids");
   topkTmpV256_ = rowsF32(kProposals * 256, kCandidates, "draft topk tmp256 vals");
+  if (cfg_.headDim == 256u && cfg_.nonCausalBlock)
+    attnPart_ = gpu.allocScratch(uint64_t(kRows) * 16u * 5u * (2u + 256u) * 4u, "draft attn part");
   start_ = gpu.alloc(sizeof(DraftStart), "draft start");
   logits_ = rowsF32(kProposals, kNarrow, "draft logits");
   ids_ = rowsF32(kProposals, kCandidates, "draft ids");
@@ -383,8 +385,15 @@ void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
     matAf4(l.qkv, bC_, bQkv_);
     dispatchFrom(enc, known, qkKernel, {bQkv_, l.qNorm, l.kNorm, invFreq_}, MTLSizeMake(R, 18, 1),
                  MTLSizeMake(cfg_.headDim / 2u, 1, 1));
-    dispatchFrom(enc, known, attnKernel, {bQkv_, l.ringK, l.ringV, bA_},
-                 MTLSizeMake(R, 16u / (512u / cfg_.headDim), 1), MTLSizeMake(256, 1, 1));
+    if (d256 && cfg_.nonCausalBlock && length_ >= 512u) {
+      dispatchFrom(enc, known, "draft_bf16_attention_d256_nc_tiled", {bQkv_, l.ringK, l.ringV, attnPart_},
+                   MTLSizeMake(8, 5, 1), MTLSizeMake(256, 1, 1));
+      enc.dispatch("draft_bf16_attention_d256_nc_combine", {attnPart_, bA_}, MTLSizeMake(R, 16, 1),
+                   MTLSizeMake(32, 1, 1));
+    } else {
+      dispatchFrom(enc, known, attnKernel, {bQkv_, l.ringK, l.ringV, bA_},
+                   MTLSizeMake(R, 16u / (512u / cfg_.headDim), 1), MTLSizeMake(256, 1, 1));
+    }
     matAf4(l.o, bA_, bO_);
     conv1RmsBf16(enc, bO_, bDyn_, l.attnBase, L ? bH_ : bHIn_, l.postNorm, bH1_, bX_, R);
     matAf4(l.mlpDyn, bX_, bDyn_);
@@ -403,8 +412,8 @@ void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
   enc.dispatch("draft_topk16_merge256", {topkTmpI256_, topkTmpV256_, ids_, vals_}, MTLSizeMake(P, 1, 1),
                MTLSizeMake(256, 1, 1));
   m2dAf4(enc, true, 16u, {af4Sel_.tile, normedProp, sel_}, H, kSel, P);
-  dispatchFrom(enc, known, "draft_edges", {ids_, sel_, predecessors_, successors_, edges_}, MTLSizeMake(1, 1, P),
-               MTLSizeMake(16, 16, 1));
+  dispatchFrom(enc, known, "draft_edges", {ids_, sel_, predecessors_, successors_, edges_}, MTLSizeMake(4, 1, P),
+               MTLSizeMake(4, 16, 1));
 }
 
 void DraftModel::submit(Encoder &enc) {
@@ -480,7 +489,7 @@ void DraftModel::proposeAhead(const VerifyStep &step, uint32_t most) {
   std::copy_n(step.parents, step.rows, tree.parents);
   Encoder enc(gpu_);
   enc.dispatch("draft_accept", {step.argmax, start_}, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1), &tree, sizeof tree);
-  encodeContext(enc, nullptr, step.captures, step.rows);
+  encodeContext(enc, nullptr, step.captures, std::min(step.rows, most));
   encodeProposal(enc, nullptr);
   submit(enc);
   ahead_ = true;
