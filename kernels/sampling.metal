@@ -42,6 +42,7 @@ static inline void split_bounds(uint split, uint n4, thread uint &begin4, thread
   end4 = uint((ulong(split + 1u) * n4) / kSampleSplits);
 }
 
+// The argmax is 0xFFFFFFFF, which no token has, if no logit of the row is a number.
 static inline void global_max_from_splits(device const SampleSplitScratch &sc, thread float &zMax,
                                           thread uint &argmaxId) {
   float b = sc.maxVal[0];
@@ -53,7 +54,7 @@ static inline void global_max_from_splits(device const SampleSplitScratch &sc, t
     if (v > b || (v == b && idx < ii)) b = v, ii = idx;
   }
   zMax = b;
-  argmaxId = ii < 0xFFFFFFFFu ? ii : 0u;
+  argmaxId = ii;
 }
 
 // Pass 1: exact max and argmax per (split, row), and reset per-row extraction counter.

@@ -125,6 +125,10 @@ bool Sampler::tryBuildExactFromGpu(const RowStats &stats, const Cand *raw, uint3
   std::vector<CandPair> cands;
   cands.reserve(stats.count);
   for (uint32_t i = 0; i < stats.count; ++i) cands.push_back({raw[i].id, raw[i].logit});
+  if (stats.argmax >= vocab) { // No logit is a number, so the row names no token. The CPU fallback would pick token 0.
+    out = finalizeFromCandidates(cands, stats.argmax, stats.zMax, params, vocab);
+    return true;
+  }
 
   // For top-k + top-p (no min-p) when fewer than topK tokens exceeded extCut,
   // use the exact sandwich bound W_ext <= W_K <= W_all: if the nucleus cutoff

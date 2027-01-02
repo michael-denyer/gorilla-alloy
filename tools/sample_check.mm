@@ -326,6 +326,35 @@ int main(int argc, char **argv) {
     allOk &= grown == 0;
     std::printf("  memory kept by the next request: %s (%llu bytes)\n", grown ? "FAIL" : "PASS", (unsigned long long)grown);
 
+    // Damaged weights must end a reply with an error, not with invented tokens.
+    {
+      const BufView norm = engine.finalHyper.norm;
+      const BufView damaged = engine.gpu().alloc(norm.bytes, "damaged-norm");
+      std::memcpy(damaged.host, norm.host, norm.bytes);
+      reinterpret_cast<float *>(damaged.host)[0] = NAN;
+      engine.finalHyper.norm = damaged;
+      SamplingParams hot, nucleus, all;
+      hot.temperature = nucleus.temperature = all.temperature = 0.7f;
+      nucleus.topP = all.topP = 0.9f;
+      all.topK = 40, all.minP = 0.05f;
+      const std::pair<const char *, SamplingParams> settings[] = {
+          {"greedy", SamplingParams{}}, {"T", hot}, {"T, top-p", nucleus}, {"T, top-k, top-p, min-p", all}};
+      for (const auto &[name, ssp] : settings) {
+        size_t emitted = 0;
+        std::string error = "none";
+        try {
+          speculator.generate(detPrompt, 32, policy, [&](uint32_t) { ++emitted; return true; }, ssp);
+        } catch (const std::exception &e) {
+          error = e.what();
+        }
+        const bool refused = emitted == 0 && error == "no logit of the model is a number";
+        allOk &= refused;
+        std::printf("  a norm that is not a number, %s: %s (%zu tokens, error: %s)\n", name, refused ? "PASS" : "FAIL",
+                    emitted, error.c_str());
+      }
+      engine.finalHyper.norm = norm;
+    }
+
     // Plain decoding, one token a step, after the same prompt ingest path.
     Sampler plainSampler(engine.gpu());
     auto runPlain = [&](const std::vector<uint32_t> &prompt, const SamplingParams &ssp) {

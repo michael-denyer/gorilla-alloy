@@ -16,6 +16,11 @@ static_assert(kMaxVerifyRows == Engine::kMaxRows);
 using Clock = std::chrono::steady_clock;
 double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
+// The head and the sampler name no token when no logit of a row is a number, as with damaged weights.
+void requireToken(uint32_t token) {
+  if (token >= Engine::kVocab) throw std::runtime_error("no logit of the model is a number");
+}
+
 // The longest path along which each row holds the target's own next token and no stop token, and the token after it.
 TreeSampleResult greedyPath(const VerifyTree &tree, uint32_t most, const uint32_t *next) {
   std::vector<uint32_t> path(tree.tokens.size());
@@ -117,7 +122,7 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     st.cancelled = !emit(token);
     done = ++st.generated >= maxTokens || st.cancelled;
   };
-  if (next >= Engine::kVocab) next = 0;
+  requireToken(next);
   put(next);
   if (useLookup) lookup.append(next);
   st.firstEmission = st.generated;
@@ -194,7 +199,8 @@ GenerationStats Speculator::generate(const std::vector<uint32_t> &prompt, uint32
     std::vector<uint32_t> emitted;
     emitted.reserve(path.size());
     for (size_t d = 1; d < path.size(); ++d) emitted.push_back(tree.tokens[path[d]]);
-    emitted.push_back(next = (following < Engine::kVocab ? following : 0u));
+    requireToken(following);
+    emitted.push_back(next = following);
     for (const uint32_t token : emitted) put(token);
     if (useLookup) {
       observeLookup(lat, tree, match, emitted, lookupAcceptance_);
