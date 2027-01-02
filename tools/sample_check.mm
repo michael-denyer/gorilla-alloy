@@ -353,6 +353,40 @@ int main(int argc, char **argv) {
                     emitted, error.c_str());
       }
       engine.finalHyper.norm = norm;
+
+      // The same after the first token, when the draft has already started on the next one.
+      for (const auto &[name, ssp] : settings) {
+        const std::vector<uint32_t> before = runLive(detPrompt, ssp);
+        size_t emitted = 0;
+        std::string error = "none";
+        try {
+          speculator.generate(detPrompt, 32, policy, [&](uint32_t) {
+            engine.finalHyper.norm = damaged;
+            ++emitted;
+            return true;
+          }, ssp);
+        } catch (const std::exception &e) {
+          error = e.what();
+        }
+        engine.finalHyper.norm = norm;
+        const bool refused = emitted == 1 && error == "no logit of the model is a number";
+        const bool recovered = runLive(detPrompt, ssp) == before;
+        allOk &= refused && recovered;
+        std::printf("  the same within a reply, %s: %s (%zu tokens, error: %s), next reply: %s\n", name,
+                    refused ? "PASS" : "FAIL", emitted, error.c_str(), recovered ? "PASS" : "FAIL");
+      }
+
+      const uint32_t outside = Engine::kVocab;
+      std::string error = "none";
+      engine.reset();
+      try {
+        engine.forward(&outside, 1);
+      } catch (const std::exception &e) {
+        error = e.what();
+      }
+      const bool refused = error == "a step takes only tokens of the vocabulary";
+      allOk &= refused;
+      std::printf("  a step with a token outside the vocabulary: %s (error: %s)\n", refused ? "PASS" : "FAIL", error.c_str());
     }
 
     // Plain decoding, one token a step, after the same prompt ingest path.

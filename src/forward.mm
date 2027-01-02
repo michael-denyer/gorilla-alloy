@@ -178,6 +178,8 @@ void Engine::begin(const uint32_t *tokens, uint32_t rows, const int32_t *parents
   if (position() + rows > maxContext_)
     throw std::runtime_error("context " + std::to_string(position() + rows) + " exceeds maxContext " +
                              std::to_string(maxContext_));
+  if (std::any_of(tokens, tokens + rows, [](uint32_t token) { return token >= kVocab; }))
+    throw std::runtime_error("a step takes only tokens of the vocabulary");
   StepTree t = nextStep(rows);
   for (uint32_t r = 0; r < rows; ++r) {
     const int32_t p = parents ? parents[r] : int32_t(r) - 1;
