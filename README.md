@@ -2,7 +2,7 @@
   <img src="assets/logo.png" width="560" alt="gorilla-alloy: forged Metal 4 inference, Apple Silicon. Beside the name, the head of a gorilla made of metal plates.">
 </p>
 
-<p align="center"><a href="https://github.com/michael-denyer/gorilla-alloy/releases/tag/v0.4.1"><img src="https://img.shields.io/badge/release-v0.4.1-C2591A" alt=""></a>&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0F766E" alt=""></a>&nbsp;<img src="https://img.shields.io/badge/Apple_Silicon-Metal_4-1C1917?logo=apple&logoColor=white" alt="">&nbsp;<img src="https://img.shields.io/badge/C%2B%2B20_%2F_Obj--C%2B%2B-0_runtime_deps-475569" alt=""></p>
+<p align="center"><a href="https://github.com/michael-denyer/gorilla-alloy/releases/tag/v0.4.2"><img src="https://img.shields.io/badge/release-v0.4.2-C2591A" alt=""></a>&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0F766E" alt=""></a>&nbsp;<img src="https://img.shields.io/badge/Apple_Silicon-Metal_4-1C1917?logo=apple&logoColor=white" alt="">&nbsp;<img src="https://img.shields.io/badge/C%2B%2B20_%2F_Obj--C%2B%2B-0_runtime_deps-475569" alt=""></p>
 
 <p align="center">
   <a href="#what-is-gorilla-alloy"><strong>What it is</strong></a> &nbsp;·&nbsp;
@@ -140,7 +140,7 @@ On the same 5 rotated rounds (`max_tokens = 256`, `4,107` and `22,659` prompt to
 | Tokens / cycle | 3.06 | 2.87 | **3.17** |
 | Cycle time | 17.79 ms | **17.56 ms** | 20.55 ms |
 
-Paired across the 5 rotated rounds, `gorilla-alloy` v0.4.1 (`RedHatAI`) beats Splash 1.9.3 (`auto`) in **5/5 rounds** by **+13.90%** decode (+1.55% to +15.76%), with prefill nearly tied at -0.89%. `RedHatAI` beats `incoai` in **4/5 rounds** by **+4.28%** (-0.95% to +7.66%). With the tiled split-context `HD=256` draft attention added in v0.4.1, `RedHatAI` is within 0.23 ms/cycle of `incoai` at 4K to 22K (down from 0.47 ms/cycle in v0.4.0) and finishes each cycle 2.76 ms faster than Splash (17.79 vs 20.55 ms).
+Paired across the 5 rotated rounds, `gorilla-alloy` v0.4.1 (`RedHatAI`) beats Splash 1.9.3 (`auto`) in **5/5 rounds** by **+13.90%** decode (+1.55% to +15.76%), with prefill nearly tied at -0.89%. `RedHatAI` beats `incoai` in **4/5 rounds** by **+4.28%** (-0.95% to +7.66%). With the tiled split-context `HD=256` draft attention added in v0.4.1, `RedHatAI` is within 0.23 ms/cycle of `incoai` at 4K to 22K (down from 0.47 ms/cycle in v0.4.0) and finishes each cycle 2.76 ms faster than Splash (17.79 vs 20.55 ms). In **v0.4.2** (PR #66), the unified 16-row `matmul2d` draft attention and packed `RGBA32Uint` `IQ2` grid texture improve on v0.4.1 in a separate 5-round alternating A/B/B/A run (40/40 exact parity, `cache_n = 0`): **+2.26%** long decode (`168.4 -> 171.4 tok/s`, `17.72 -> 17.52 ms/c`, 4/5 rounds; `pf_4k 163.8 -> 167.6`, `pf_22k 173.0 -> 177.1`) and **+0.14%** short decode (`295.9 -> 298.3 tok/s`, `18.10 -> 18.00 ms/c`, 3/5 rounds). The Splash comparison tables and charts above remain from the v0.4.1 run.
 
 For reference, the earlier `v0.4.0` release scored 289.7 short / 167.2 long against 255.7 / 148.5 for Splash 1.9.3, and `v0.2.0` scored 256.6 against 259.2 for Splash 1.9.0; [docs/results.md](docs/results.md) keeps the full history.
 
@@ -188,7 +188,7 @@ brew install michael-denyer/tap/gorilla-alloy
 
 **macOS DMG:**
 
-Download `gorilla-alloy-0.4.1-arm64.dmg` from [GitHub Releases](https://github.com/michael-denyer/gorilla-alloy/releases), open it, and either:
+Download `gorilla-alloy-0.4.2-arm64.dmg` from [GitHub Releases](https://github.com/michael-denyer/gorilla-alloy/releases), open it, and either:
 
 - Drag **Gorilla Alloy.app** to **Applications** (launching it opens Terminal with `gorilla-alloy` on `PATH`), or
 - Double-click **Install CLI.command** to install the binary and Metal 4 shader library into `/usr/local` (or `~/.local` if `/usr/local` is not writable).

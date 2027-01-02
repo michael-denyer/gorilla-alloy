@@ -1,4 +1,4 @@
-VERSION := 0.4.1
+VERSION := 0.4.2
 # The minimum macOS a build declares. Never go below 26.2: the kernels rely on the cooperative
 # tensor layout Apple uses from there, and a 26.0 library fails the start-up check in src/layout_check.mm.
 export MACOSX_DEPLOYMENT_TARGET := 27.3
