@@ -46,6 +46,10 @@ struct MatmulArgs {
 #define kIqGridIq3S 3072
 #define kIqGridIq3Xxs 3584
 #define kIqGridTexels 3840
+// Packed IQ2_S/IQ2_XS grids in one RGBA32Uint texture: eight half values (one entry) per texel.
+#define kIqGrid2Iq2S 0
+#define kIqGrid2Iq2Xs 1024
+#define kIqGrid2Texels 1536
 
 // Bytes of a GDN step tape for 16 rows; gdn_fused.metal has its layout.
 #define kGdnTapeBytes 461824

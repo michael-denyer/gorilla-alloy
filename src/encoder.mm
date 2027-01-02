@@ -11,6 +11,7 @@ void Encoder::open() {
   cb_ = [gpu_.queue() commandBuffer];
   enc_ = [cb_ computeCommandEncoder];
   [enc_ setTexture:gpu_.grids() atIndex:0];
+  [enc_ setTexture:gpu_.grids2() atIndex:1];
 }
 
 Encoder::~Encoder() {

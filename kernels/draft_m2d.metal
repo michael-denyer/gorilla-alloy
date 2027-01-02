@@ -846,6 +846,192 @@ kernel void draft_bf16_attention_d256_nc_combine(device const float *part [[buff
   for (uint vi = 0; vi < VEC; ++vi) op[lane + vi * 32u] = bfloat4(sum[vi] * inv);
 }
 
+// matmul2d non-causal HD=256 draft attention (ROW_BLK=2 rows x 8 heads = 16 queries/TG,
+// TILE=32, SPLITS=10 -> grid (2, 4, 10) = 80 exact waves on 20-core M5 Pro; -42.5% at ctx >= 2048).
+kernel void draft_bf16_attention_d256_nc_m2d(device const bfloat *qkv [[buffer(0)]],
+                                             device const bfloat *ringK [[buffer(1)]],
+                                             device const bfloat *ringV [[buffer(2)]],
+                                             device float *part [[buffer(3)]],
+                                             constant DraftStart &a [[buffer(4)]],
+                                             uint3 g [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]],
+                                             uint sg [[simdgroup_index_in_threadgroup]],
+                                             uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint HD = 256u, Q_DIM = 16u * HD, KV_DIM = 2u * HD, QKV_STRIDE = 20u * HD;
+  constexpr uint ROW_BLK = 2u, kM = ROW_BLK * 8u, kN = 32u, SPLITS = 10u;
+  threadgroup bfloat sKV[kN][HD];
+  threadgroup float sS[kM][kN];
+  threadgroup bfloat sP[kM][kN];
+  threadgroup float sRowM[kM], sRowD[kM], sRowRS[kM];
+  threadgroup atomic_uint needRescale;
+
+  const uint kh = g.x, rBase = g.y * ROW_BLK, split = g.z;
+  const uint hBase = kh * 8u, kvOff = kh * HD;
+  const float scaleLog2 = rsqrt(float(HD)) * 1.4426950408889634f;
+
+  constexpr auto qkDesc = matmul2d_descriptor(8, int(kN), int(HD), false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+  constexpr auto pvDesc = matmul2d_descriptor(8, int(HD), int(kN), false, false, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qkDesc, execution_simdgroups<8>> qkOp;
+  matmul2d<pvDesc, execution_simdgroups<8>> pvOp;
+
+  auto kMat = tensor(&sKV[0][0], extents<int, int(HD), int(kN)>(), array<int, 2>{1, int(HD)});
+  auto vMat = tensor(&sKV[0][0], extents<int, int(HD), int(kN)>(), array<int, 2>{1, int(HD)});
+  auto pMat0 = tensor(&sP[0][0], extents<int, int(kN), 8>(), array<int, 2>{1, int(kN)});
+  auto pMat1 = tensor(&sP[8][0], extents<int, int(kN), 8>(), array<int, 2>{1, int(kN)});
+  auto o0 = pvOp.template get_destination_cooperative_tensor<decltype(pMat0), decltype(vMat), float>();
+  auto o1 = pvOp.template get_destination_cooperative_tensor<decltype(pMat1), decltype(vMat), float>();
+#pragma unroll
+  for (ushort e = 0; e < o0.get_capacity(); ++e) {
+    o0[e] = 0.0f;
+    o1[e] = 0.0f;
+  }
+  if (tid < kM) {
+    sRowM[tid] = -INFINITY;
+    sRowD[tid] = 0.0f;
+  }
+
+  const uint position = a.position + a.rows;
+  const uint first0 = (position + 1u > 2048u) ? (position + 1u - 2048u) : 0u;
+  const uint maxRowFirst = (position + rBase + ROW_BLK > 2048u) ? (position + rBase + ROW_BLK - 2048u) : 0u;
+  const uint ctx = position > first0 ? position - first0 : 0u;
+  const uint chunk = (ctx + SPLITS - 1u) / SPLITS;
+  const uint start = min(ctx, split * chunk), end = min(ctx, start + chunk);
+
+  auto processTile = [&](uint n, uint absStart, bool isBlock) {
+    if (tid == 0u) atomic_store_explicit(&needRescale, 0u, memory_order_relaxed);
+    const uint total4 = kN * (HD / 4u);
+    if (isBlock) {
+      for (uint i = tid; i < 8u * (HD / 4u); i += 256u) {
+        const uint t = i >> 6, d4 = i & 63u;
+        ((threadgroup bfloat4 *)&sKV[t][0])[d4] =
+            ((device const bfloat4 *)(qkv + ulong(t) * QKV_STRIDE + Q_DIM + kvOff))[d4];
+      }
+      for (uint i = tid + 8u * (HD / 4u); i < total4; i += 256u) {
+        const uint t = i >> 6, d4 = i & 63u;
+        ((threadgroup bfloat4 *)&sKV[t][0])[d4] = bfloat4(0.0bf);
+      }
+    } else {
+      for (uint i = tid; i < n * (HD / 4u); i += 256u) {
+        const uint t = i >> 6, d4 = i & 63u;
+        const uint slot = (absStart + t) & 2047u;
+        ((threadgroup bfloat4 *)&sKV[t][0])[d4] =
+            ((device const bfloat4 *)(ringK + ulong(slot) * KV_DIM + kvOff))[d4];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint rr = 0; rr < ROW_BLK; ++rr) {
+      device bfloat *qp = const_cast<device bfloat *>(qkv + ulong(rBase + rr) * QKV_STRIDE + hBase * HD);
+      auto qMat = tensor(qp, extents<int, int(HD), 8>(), array<int, 2>{1, int(HD)});
+      auto sMat = tensor(&sS[rr * 8u][0], extents<int, int(kN), 8>(), array<int, 2>{1, int(kN)});
+      auto sAcc = qkOp.template get_destination_cooperative_tensor<decltype(qMat), decltype(kMat), float>();
+      qkOp.run(qMat, kMat, sAcc);
+      sAcc.store(sMat);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (isBlock) {
+      for (uint i = tid; i < 8u * (HD / 4u); i += 256u) {
+        const uint t = i >> 6, d4 = i & 63u;
+        ((threadgroup bfloat4 *)&sKV[t][0])[d4] =
+            ((device const bfloat4 *)(qkv + ulong(t) * QKV_STRIDE + Q_DIM + KV_DIM + kvOff))[d4];
+      }
+      for (uint i = tid + 8u * (HD / 4u); i < total4; i += 256u) {
+        const uint t = i >> 6, d4 = i & 63u;
+        ((threadgroup bfloat4 *)&sKV[t][0])[d4] = bfloat4(0.0bf);
+      }
+    } else {
+      for (uint i = tid; i < n * (HD / 4u); i += 256u) {
+        const uint t = i >> 6, d4 = i & 63u;
+        const uint slot = (absStart + t) & 2047u;
+        ((threadgroup bfloat4 *)&sKV[t][0])[d4] =
+            ((device const bfloat4 *)(ringV + ulong(slot) * KV_DIM + kvOff))[d4];
+      }
+    }
+    const bool allLive = !isBlock && (n == kN) && (absStart >= maxRowFirst);
+    for (uint qIdx = sg; qIdx < kM; qIdx += 8u) {
+      const uint rr = qIdx >> 3;
+      const uint rowFirst = (position + rBase + rr + 1u > 2048u) ? (position + rBase + rr + 1u - 2048u) : 0u;
+      const bool live = allLive ? true : (isBlock ? (lane < 8u) : (lane < n && (absStart + lane) >= rowFirst));
+      const float sc = live ? sS[qIdx][lane] * scaleLog2 : -INFINITY;
+      const float tmax = simd_max(sc);
+      const float mPrev = sRowM[qIdx];
+      const float mNew = max(mPrev, tmax);
+      const float rs = (mNew == -INFINITY || mNew == mPrev) ? 1.0f : fast::exp2(mPrev - mNew);
+      const float p = live ? fast::exp2(sc - mNew) : 0.0f;
+      sP[qIdx][lane] = bfloat(p);
+      const float psum = simd_sum(p);
+      if (lane == 0u) {
+        sRowM[qIdx] = mNew;
+        sRowD[qIdx] = sRowD[qIdx] * rs + psum;
+        sRowRS[qIdx] = rs;
+        if (rs != 1.0f) atomic_store_explicit(&needRescale, 1u, memory_order_relaxed);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (atomic_load_explicit(&needRescale, memory_order_relaxed)) {
+#pragma unroll
+      for (ushort e = 0; e < o0.get_capacity(); ++e) {
+        const auto idx = o0.get_multidimensional_index(e);
+        o0[e] *= sRowRS[idx[1]];
+      }
+#pragma unroll
+      for (ushort e = 0; e < o1.get_capacity(); ++e) {
+        const auto idx = o1.get_multidimensional_index(e);
+        o1[e] *= sRowRS[8u + idx[1]];
+      }
+    }
+    pvOp.run(pMat0, vMat, o0);
+    pvOp.run(pMat1, vMat, o1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  };
+  for (uint b = start; b < end; b += kN) processTile(min(kN, end - b), first0 + b, false);
+  if (split == 0u) processTile(8u, 0u, true);
+  if (tid < kM) {
+    const uint rr = tid >> 3, hh = tid & 7u;
+    device float *p = part + (((ulong(rBase + rr) * 16u + hBase + hh) * SPLITS + split) * (2u + HD));
+    p[0] = sRowM[tid];
+    p[1] = sRowD[tid];
+  }
+  const int rowStride = int(SPLITS * (2u + HD));
+  device float *dst0 = part + (((ulong(rBase) * 16u + hBase) * SPLITS + split) * (2u + HD)) + 2u;
+  device float *dst1 = part + (((ulong(rBase + 1u) * 16u + hBase) * SPLITS + split) * (2u + HD)) + 2u;
+  auto ot0 = tensor(dst0, extents<int, int(HD), 8>(), array<int, 2>{1, rowStride});
+  auto ot1 = tensor(dst1, extents<int, int(HD), 8>(), array<int, 2>{1, rowStride});
+  o0.store(ot0);
+  o1.store(ot1);
+}
+
+kernel void draft_bf16_attention_d256_nc_combine_s10(device const float *part [[buffer(0)]],
+                                                     device bfloat *out [[buffer(1)]],
+                                                     uint2 g [[threadgroup_position_in_grid]],
+                                                     uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint HD = 256u, VEC = 2u, SPLITS = 10u, Q_DIM = 16u * HD;
+  const uint r = g.x, h = g.y;
+  device const float *base = part + (ulong(r) * 16u + h) * SPLITS * (2u + HD);
+  float mx = -INFINITY;
+#pragma unroll
+  for (uint s = 0; s < SPLITS; ++s) mx = max(mx, base[s * (2u + HD)]);
+  float d = 0.0f;
+  float4 sum[VEC] = {float4(0.0f), float4(0.0f)};
+#pragma unroll
+  for (uint s = 0; s < SPLITS; ++s) {
+    device const float *ps = base + s * (2u + HD);
+    if (ps[1] > 0.0f) {
+      const float w = fast::exp2(ps[0] - mx);
+      d += ps[1] * w;
+      device const float4 *p4 = (device const float4 *)(ps + 2u);
+#pragma unroll
+      for (uint vi = 0; vi < VEC; ++vi) sum[vi] = fma(p4[lane + vi * 32u], w, sum[vi]);
+    }
+  }
+  const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+  device bfloat4 *op = (device bfloat4 *)(out + ulong(r) * Q_DIM + h * HD);
+#pragma unroll
+  for (uint vi = 0; vi < VEC; ++vi) op[lane + vi * 32u] = bfloat4(sum[vi] * inv);
+}
+
 inline bool m2d_ranks_before(float va, uint ia, float vb, uint ib) { return va > vb || (va == vb && ia < ib); }
 
 // Faster parallel topk16 pass 1: grid (256, rows) of 96 threads (3 simdgroups).
