@@ -100,15 +100,16 @@ def cut_lattices_reported() -> tuple[bool, str]:
     target = struct.pack("<3I", 0x44543451, prompt, len(tokens)) + struct.pack(f"<{len(tokens)}I", *tokens)
     lattice = struct.pack("<112I", *range(112)) + bytes(4 * (112 + 7 * 256))
     records = [struct.pack("<I", anchor) + lattice for anchor in range(prompt, len(tokens) - 1)]
+    header = struct.pack("<3I", 0x4C443451, prompt, len(tokens))
+    said = []
     with tempfile.TemporaryDirectory() as folder:
-        paths = [os.path.join(folder, name) for name in ("target", "whole", "cut")]
-        header = struct.pack("<3I", 0x4C443451, prompt, len(tokens))
-        for path, data in zip(paths, (target, header + b"".join(records), header + b"".join(records[:3])), strict=True):
-            with open(path, "wb") as f:
-                f.write(data)
-        said = []
-        for path in paths[1:]:
-            command = [os.path.abspath(PROGRAM), "replay", paths[0], path, "7", "0"]
+        target_path, lattice_path = os.path.join(folder, "target"), os.path.join(folder, "lattices")
+        with open(target_path, "wb") as f:
+            f.write(target)
+        for kept in (records, records[:3]):
+            with open(lattice_path, "wb") as f:
+                f.write(header + b"".join(kept))
+            command = [os.path.abspath(PROGRAM), "replay", target_path, lattice_path, "7", "0"]
             result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
             said.append(f"exit {result.returncode}: {result.stderr.strip()}")
     return said[0] == "exit 0: " and "ends before anchor 5 of 8" in said[1], " | ".join(said)
