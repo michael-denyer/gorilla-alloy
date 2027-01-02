@@ -17,7 +17,7 @@ def read_text(rel: str, root: pathlib.Path = ROOT) -> str:
 def check_version_parity(root: pathlib.Path = ROOT) -> list[str]:
     errors: list[str] = []
     makefile = read_text("Makefile", root)
-    m = re.search(r"^VERSION\s*:=\s*([0-9]+\.[0-9]+\.[0-9]+)\s*$", makefile, re.M)
+    m = re.search(r"^VERSION\s*:=\s*([0-9]+\.[0-9]+\.[0-9]+)\s*$", makefile, re.MULTILINE)
     if not m:
         return ["Makefile: missing `VERSION := X.Y.Z`"]
     version = m.group(1)
@@ -29,8 +29,7 @@ def check_version_parity(root: pathlib.Path = ROOT) -> list[str]:
     )
     if expected_url not in formula:
         errors.append(
-            f"Formula/gorilla-alloy.rb: url does not match Makefile VERSION ({version}); "
-            f"expected `{expected_url}`"
+            f"Formula/gorilla-alloy.rb: url does not match Makefile VERSION ({version}); expected `{expected_url}`"
         )
 
     readme = read_text("README.md", root)
@@ -47,10 +46,8 @@ def check_version_parity(root: pathlib.Path = ROOT) -> list[str]:
 
     # Prevent hardcoded GORILLA_ALLOY_VERSION strings from drifting outside Makefile.
     main_mm = read_text("src/main.mm", root)
-    if re.search(r'#\s*define\s+GORILLA_ALLOY_VERSION\b', main_mm):
-        errors.append(
-            "src/main.mm: do not hardcode GORILLA_ALLOY_VERSION; pass it from Makefile VERSION"
-        )
+    if re.search(r"#\s*define\s+GORILLA_ALLOY_VERSION\b", main_mm):
+        errors.append("src/main.mm: do not hardcode GORILLA_ALLOY_VERSION; pass it from Makefile VERSION")
 
     for script in ("packaging/build-tarball.sh", "packaging/build-dmg.sh"):
         body = read_text(script, root)
@@ -63,9 +60,7 @@ def check_version_parity(root: pathlib.Path = ROOT) -> list[str]:
             text = wf.read_text(encoding="utf-8")
             if re.search(r'DGORILLA_ALLOY_VERSION=[\'"\\]*[0-9]+\.[0-9]+\.[0-9]+', text):
                 rel = wf.relative_to(root)
-                errors.append(
-                    f"{rel}: do not hardcode GORILLA_ALLOY_VERSION; read VERSION from Makefile"
-                )
+                errors.append(f"{rel}: do not hardcode GORILLA_ALLOY_VERSION; read VERSION from Makefile")
 
     return errors
 
@@ -86,9 +81,7 @@ def check_docs_ignore_parity(root: pathlib.Path = ROOT) -> list[str]:
     if not m:
         return [".github/workflows/fuzz.yml: could not parse pull_request paths-ignore list"]
     fuzz_raw = [
-        line.split("-", 1)[1].strip().strip("'\"")
-        for line in m.group(1).splitlines()
-        if line.strip().startswith("-")
+        line.split("-", 1)[1].strip().strip("'\"") for line in m.group(1).splitlines() if line.strip().startswith("-")
     ]
     # GitHub Actions uses `**.md` / `docs/**`; git pathspecs use `*.md` / `docs`.
     fuzz_norm = sorted(p.replace("/**", "").replace("**", "*") for p in fuzz_raw)
