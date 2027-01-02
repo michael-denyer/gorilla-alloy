@@ -145,7 +145,7 @@ int headStart(Gpu &gpu, const GgufModel &model, const Safetensors &weights) {
   std::printf("mismatch: %u of 6 replies stopped or kept wrongly\n", wrong);
 
   uint32_t steps = 0, differ = 0;
-  for (const uint32_t context : {16u, 500u, 2032u}) { // 500 covers mid-context; 2032 goes past the window's 2,048 positions
+  for (const uint32_t context : {16u, 240u, 500u, 2032u}) { // 240 crosses 256; 500 covers mid-context; 2032 wraps 2,048
     plain.reset();
     ahead.reset();
     while (plain.contextLength() < context) {

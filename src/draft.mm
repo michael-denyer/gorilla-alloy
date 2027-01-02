@@ -333,7 +333,7 @@ DraftModel::DraftModel(Gpu &gpu, const Safetensors &weights, const GgufModel &ta
   topkTmpI256_ = rowsF32(kProposals * 256, kCandidates, "draft topk tmp256 ids");
   topkTmpV256_ = rowsF32(kProposals * 256, kCandidates, "draft topk tmp256 vals");
   if (cfg_.headDim == 256u && cfg_.nonCausalBlock)
-    attnPart_ = gpu.allocScratch(uint64_t(kRows) * 16u * 10u * (2u + 256u) * 4u, "draft attn part");
+    attnPart_ = gpu.allocScratch(uint64_t(kRows) * 16u * kDraftAttnSplits * (2u + 256u) * 4u, "draft attn part");
   start_ = gpu.alloc(sizeof(DraftStart), "draft start");
   logits_ = rowsF32(kProposals, kNarrow, "draft logits");
   ids_ = rowsF32(kProposals, kCandidates, "draft ids");
@@ -386,17 +386,10 @@ void DraftModel::encodeProposal(Encoder &enc, const DraftStart *known) const {
     dispatchFrom(enc, known, qkKernel, {bQkv_, l.qNorm, l.kNorm, invFreq_}, MTLSizeMake(R, 18, 1),
                  MTLSizeMake(cfg_.headDim / 2u, 1, 1));
     if (d256 && cfg_.nonCausalBlock) {
-      if (length_ >= 256u) {
-        dispatchFrom(enc, known, "draft_bf16_attention_d256_nc_m2d", {bQkv_, l.ringK, l.ringV, attnPart_},
-                     MTLSizeMake(2, 4, 10), MTLSizeMake(256, 1, 1));
-        enc.dispatch("draft_bf16_attention_d256_nc_combine_s10", {attnPart_, bA_}, MTLSizeMake(R, 16, 1),
-                     MTLSizeMake(32, 1, 1));
-      } else {
-        dispatchFrom(enc, known, "draft_bf16_attention_d256_nc_tiled", {bQkv_, l.ringK, l.ringV, attnPart_},
-                     MTLSizeMake(8, 5, 1), MTLSizeMake(256, 1, 1));
-        enc.dispatch("draft_bf16_attention_d256_nc_combine", {attnPart_, bA_}, MTLSizeMake(R, 16, 1),
-                     MTLSizeMake(32, 1, 1));
-      }
+      dispatchFrom(enc, known, "draft_bf16_attention_d256_nc_m2d", {bQkv_, l.ringK, l.ringV, attnPart_},
+                   MTLSizeMake(2, 4, kDraftAttnSplits), MTLSizeMake(256, 1, 1));
+      enc.dispatch("draft_bf16_attention_d256_nc_combine", {attnPart_, bA_}, MTLSizeMake(R, 16, 1),
+                   MTLSizeMake(32, 1, 1));
     } else {
       dispatchFrom(enc, known, attnKernel, {bQkv_, l.ringK, l.ringV, bA_},
                    MTLSizeMake(R, 16u / (512u / cfg_.headDim), 1), MTLSizeMake(256, 1, 1));

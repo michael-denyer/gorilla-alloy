@@ -14,11 +14,8 @@ static id<MTLTexture> makeGrids(id<MTLDevice> device) {
     const auto *bytes = reinterpret_cast<const uint8_t *>(grid);
     std::copy(bytes, bytes + sizeof grid, values.begin() + texel * 4);
   };
-  static_assert(kIqGridIq2Xs * 4 == sizeof kIQ2SGrid && (kIqGridIq3S - kIqGridIq2Xs) * 4 == sizeof kIQ2XSGrid &&
-                (kIqGridIq3Xxs - kIqGridIq3S) * 4 == sizeof kIQ3SGrid &&
+  static_assert(kIqGridIq3S == 0 && (kIqGridIq3Xxs - kIqGridIq3S) * 4 == sizeof kIQ3SGrid &&
                 (kIqGridTexels - kIqGridIq3Xxs) * 4 == sizeof kIQ3XXSGrid);
-  put(kIqGridIq2S, kIQ2SGrid);
-  put(kIqGridIq2Xs, kIQ2XSGrid);
   put(kIqGridIq3S, kIQ3SGrid);
   put(kIqGridIq3Xxs, kIQ3XXSGrid);
   constexpr NSUInteger rows = kIqGridTexels / kIqGridWidth;

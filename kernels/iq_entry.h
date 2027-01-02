@@ -52,6 +52,7 @@ struct IqGridTexture {
     return texels.read(ushort2(ushort(i % kIqGridWidth), ushort((FIRST + i) / kIqGridWidth)));
   }
   template <uint FIRST> void readPair(uint i, thread half4 &g0, thread half4 &g1) const {
+    static_assert(FIRST % kIqGridWidth == 0u, "IQ2 grid base must be row-aligned");
     const uint4 v = texels2.read(ushort2(ushort(i & (kIqGridWidth - 1u)), ushort((FIRST + i) / kIqGridWidth)));
     g0 = as_type<half4>(v.xy);
     g1 = as_type<half4>(v.zw);
@@ -59,13 +60,11 @@ struct IqGridTexture {
 };
 struct IqGridTables {
   template <uint FIRST> half4 read(uint i) const {
-    if constexpr (FIRST == kIqGridIq2S) return kIQ2SHalf.v[i];
-    else if constexpr (FIRST == kIqGridIq2Xs) return kIQ2XSHalf.v[i];
-    else if constexpr (FIRST == kIqGridIq3S) return kIQ3SHalf.v[i];
+    if constexpr (FIRST == kIqGridIq3S) return kIQ3SHalf.v[i];
     else return kIQ3XXSHalf.v[i];
   }
   template <uint FIRST> void readPair(uint i, thread half4 &g0, thread half4 &g1) const {
-    if constexpr (FIRST == kIqGridIq2S) {
+    if constexpr (FIRST == kIqGrid2Iq2S) {
       g0 = kIQ2SHalf.v[i * 2u];
       g1 = kIQ2SHalf.v[i * 2u + 1u];
     } else {

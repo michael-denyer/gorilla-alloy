@@ -39,13 +39,11 @@ struct MatmulArgs {
 // Interleaved Q8_0 hyper-connection injection layout: char4[2048][4] (32768 B) | half4[256] scales (2048 B).
 #define kHcInjectQ8OffScales 32768u
 
-// The routed experts' IQ grids in one RGBA16Float texture, four values a texel, kIqGridWidth texels a row.
+// The routed experts' IQ3 grids in one RGBA16Float texture, four values a texel, kIqGridWidth texels a row.
 #define kIqGridWidth 64
-#define kIqGridIq2S 0
-#define kIqGridIq2Xs 2048
-#define kIqGridIq3S 3072
-#define kIqGridIq3Xxs 3584
-#define kIqGridTexels 3840
+#define kIqGridIq3S 0
+#define kIqGridIq3Xxs 512
+#define kIqGridTexels 768
 // Packed IQ2_S/IQ2_XS grids in one RGBA32Uint texture: eight half values (one entry) per texel.
 #define kIqGrid2Iq2S 0
 #define kIqGrid2Iq2Xs 1024
@@ -121,6 +119,9 @@ struct HcNormArgs {
 // A row's PLE entries: 16 heads of 128 values, in blocks of 32 values and kPleBlockBytes.
 #define kPleBlocks 64
 #define kPleBlockBytes 18
+
+// Split count for non-causal HD=256 draft attention (kernels/draft_m2d.metal, src/draft.mm).
+#define kDraftAttnSplits 10u
 
 // DFlash2 draft (kernels/draft_m2d.metal).
 struct RmsArgs {
