@@ -58,6 +58,7 @@ public:
   id device() const { return device_; }
   id queue() const { return queue_; }
   id grids() const { return grids_; } // id<MTLTexture>, laid out as in kernel_args.h
+  id grids2() const { return grids2_; } // id<MTLTexture>, RGBA32Uint packed IQ2_S/IQ2_XS pairs
   uint64_t allocatedBytes() const { return allocated_; }
 
   // While profiling, every Encoder dispatch runs in a command buffer of its
@@ -78,6 +79,7 @@ private:
   id queue_ = nullptr;
   id library_ = nullptr;
   id grids_ = nullptr;
+  id grids2_ = nullptr;
   std::unordered_map<std::string, id> pipelines_;
   id residency_ = nullptr; // id<MTLResidencySet> of every buffer: without it, the first reply after a few idle seconds
                            // waits half a second and more while the weights become resident again

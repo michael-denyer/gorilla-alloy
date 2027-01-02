@@ -562,6 +562,7 @@ kernel void moe_m2d_chained(device const uchar *gp0 [[buffer(0)]], device const 
                             device coherent(device) bfloat *actBf16 [[buffer(19)]],
                             device bfloat *expOutBf16 [[buffer(20)]], device uint *groups [[buffer(21)]],
                             texture2d<half, access::read> grids [[texture(0)]],
+                            texture2d<uint, access::read> grids2 [[texture(1)]],
                             uint i [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]],
                             uint simd [[simdgroup_index_in_threadgroup]],
@@ -576,7 +577,7 @@ kernel void moe_m2d_chained(device const uchar *gp0 [[buffer(0)]], device const 
 
   if (i < kM2dGuCols * nTiles) {
     const uint y = i / kM2dGuCols, gx = i % kM2dGuCols;
-    moe_m2d_gu_tile<TYPE_G, TYPE_U, SH_G, SH_U>({grids}, gp0, gp1, gmeta, up0, up1, umeta,
+    moe_m2d_gu_tile<TYPE_G, TYPE_U, SH_G, SH_U>({grids, grids2}, gp0, gp1, gmeta, up0, up1, umeta,
                                                 sgp0, sgp1, sgmeta, sup0, sup1, sumeta,
                                                 xBf16, actBf16, groups, y, gx, simd, lane, tgGate);
     device atomic_uint *tile = counters + y * CStride;
@@ -591,7 +592,7 @@ kernel void moe_m2d_chained(device const uchar *gp0 [[buffer(0)]], device const 
     for (uint dx = 0; dx < kM2dDownCols; ++dx) {
       if (marks[dx] == kM2dGivenUp) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        moe_m2d_down_tile<TYPE_D, SH_D>({grids}, dp0, dp1, dmeta, sdp0, sdp1, sdmeta,
+        moe_m2d_down_tile<TYPE_D, SH_D>({grids, grids2}, dp0, dp1, dmeta, sdp0, sdp1, sdmeta,
                                         (device coherent(device) const bfloat *)actBf16,
                                         expOutBf16, groups, y, dx, simd, lane);
       }
@@ -611,7 +612,7 @@ kernel void moe_m2d_chained(device const uchar *gp0 [[buffer(0)]], device const 
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!arrival[0]) return;
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-  moe_m2d_down_tile<TYPE_D, SH_D>({grids}, dp0, dp1, dmeta, sdp0, sdp1, sdmeta,
+  moe_m2d_down_tile<TYPE_D, SH_D>({grids, grids2}, dp0, dp1, dmeta, sdp0, sdp1, sdmeta,
                                   (device coherent(device) const bfloat *)actBf16,
                                   expOutBf16, groups, y, dx, simd, lane);
 }

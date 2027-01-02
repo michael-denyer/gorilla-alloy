@@ -169,6 +169,7 @@ int checkType(Gpu &gpu, const GgufModel &model, GgmlType ty, const char *label) 
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce setComputePipelineState:gpu.pipeline(kernel)];
     [ce setTexture:gpu.grids() atIndex:0];
+    [ce setTexture:gpu.grids2() atIndex:1];
     [ce setBuffer:p0.buffer offset:p0.offset atIndex:0];
     [ce setBuffer:p1.buffer offset:p1.offset atIndex:1];
     [ce setBuffer:meta.buffer offset:meta.offset atIndex:2];

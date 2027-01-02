@@ -42,20 +42,35 @@ constant constexpr IqHalfLut32<512> kIQ3SHalf(kIQ3SGrid);
 constant constexpr IqHalfLut64<512> kIQ2XSHalf(kIQ2XSGrid);
 constant constexpr IqHalfLut64<1024> kIQ2SHalf(kIQ2SGrid);
 
-// Where decodeEntry reads its grids. Decode takes the texture: its step waits for these random reads, and the texture unit
-// serves them faster than the buffer cache. Prompt processing, with 32 rows a tile, is faster from constant tables.
+// Where decodeEntry reads its grids. Decode takes the textures: its step waits for these random reads, and the texture unit
+// serves them faster than the buffer cache. IQ2_S/IQ2_XS read one packed RGBA32Uint texel (8 halfs) per entry from texels2.
+// Prompt processing, with 32 rows a tile, is faster from constant tables.
 struct IqGridTexture {
   texture2d<half, access::read> texels;
+  texture2d<uint, access::read> texels2;
   template <uint FIRST> half4 read(uint i) const {
     return texels.read(ushort2(ushort(i % kIqGridWidth), ushort((FIRST + i) / kIqGridWidth)));
+  }
+  template <uint FIRST> void readPair(uint i, thread half4 &g0, thread half4 &g1) const {
+    static_assert(FIRST % kIqGridWidth == 0u, "IQ2 grid base must be row-aligned");
+    const uint4 v = texels2.read(ushort2(ushort(i & (kIqGridWidth - 1u)), ushort((FIRST + i) / kIqGridWidth)));
+    g0 = as_type<half4>(v.xy);
+    g1 = as_type<half4>(v.zw);
   }
 };
 struct IqGridTables {
   template <uint FIRST> half4 read(uint i) const {
-    if constexpr (FIRST == kIqGridIq2S) return kIQ2SHalf.v[i];
-    else if constexpr (FIRST == kIqGridIq2Xs) return kIQ2XSHalf.v[i];
-    else if constexpr (FIRST == kIqGridIq3S) return kIQ3SHalf.v[i];
+    if constexpr (FIRST == kIqGridIq3S) return kIQ3SHalf.v[i];
     else return kIQ3XXSHalf.v[i];
+  }
+  template <uint FIRST> void readPair(uint i, thread half4 &g0, thread half4 &g1) const {
+    if constexpr (FIRST == kIqGrid2Iq2S) {
+      g0 = kIQ2SHalf.v[i * 2u];
+      g1 = kIQ2SHalf.v[i * 2u + 1u];
+    } else {
+      g0 = kIQ2XSHalf.v[i * 2u];
+      g1 = kIQ2XSHalf.v[i * 2u + 1u];
+    }
   }
 };
 
@@ -81,9 +96,9 @@ template <> struct IqFmtTraits<GGML_IQ2_XS> {
                                  uint /*jg*/, ushort l, thread half4 &lo, thread half4 &hi) {
     const uint e = uint(*(device const ushort *)(p0 + 2u * l));
     const uint sc = (uint(*p1) >> (4u * (l >> 1))) & 0xFu;
-    const uint idx = (e & 511u) * 2u;
-    iq_signed_half4(grids.template read<kIqGridIq2Xs>(idx), grids.template read<kIqGridIq2Xs>(idx + 1u), iq_signs7(e >> 9),
-                    m.d * float(1u + 2u * sc), lo, hi);
+    half4 g0, g1;
+    grids.template readPair<kIqGrid2Iq2Xs>(e & 511u, g0, g1);
+    iq_signed_half4(g0, g1, iq_signs7(e >> 9), m.d * float(1u + 2u * sc), lo, hi);
   }
 };
 
@@ -99,9 +114,10 @@ template <> struct IqFmtTraits<GGML_IQ2_S> {
     const uint qs_sg = uint(*(device const ushort *)(p0 + 2u * l));
     const uint q = uint(*(device const ushort *)p1);
     const uint sc = (q >> (8u + 4u * (l >> 1))) & 0xFu;
-    const uint idx = ((qs_sg & 0xFFu) | (((q >> (2u * l)) & 3u) << 8)) * 2u;
-    iq_signed_half4(grids.template read<kIqGridIq2S>(idx), grids.template read<kIqGridIq2S>(idx + 1u), qs_sg >> 8,
-                    m.d * float(1u + 2u * sc), lo, hi);
+    const uint idx = (qs_sg & 0xFFu) | (((q >> (2u * l)) & 3u) << 8);
+    half4 g0, g1;
+    grids.template readPair<kIqGrid2Iq2S>(idx, g0, g1);
+    iq_signed_half4(g0, g1, qs_sg >> 8, m.d * float(1u + 2u * sc), lo, hi);
   }
 };
 

@@ -14,11 +14,8 @@ static id<MTLTexture> makeGrids(id<MTLDevice> device) {
     const auto *bytes = reinterpret_cast<const uint8_t *>(grid);
     std::copy(bytes, bytes + sizeof grid, values.begin() + texel * 4);
   };
-  static_assert(kIqGridIq2Xs * 4 == sizeof kIQ2SGrid && (kIqGridIq3S - kIqGridIq2Xs) * 4 == sizeof kIQ2XSGrid &&
-                (kIqGridIq3Xxs - kIqGridIq3S) * 4 == sizeof kIQ3SGrid &&
+  static_assert(kIqGridIq3S == 0 && (kIqGridIq3Xxs - kIqGridIq3S) * 4 == sizeof kIQ3SGrid &&
                 (kIqGridTexels - kIqGridIq3Xxs) * 4 == sizeof kIQ3XXSGrid);
-  put(kIqGridIq2S, kIQ2SGrid);
-  put(kIqGridIq2Xs, kIQ2XSGrid);
   put(kIqGridIq3S, kIQ3SGrid);
   put(kIqGridIq3Xxs, kIQ3XXSGrid);
   constexpr NSUInteger rows = kIqGridTexels / kIqGridWidth;
@@ -36,6 +33,30 @@ static id<MTLTexture> makeGrids(id<MTLDevice> device) {
   return t;
 }
 
+// Packed IQ2_S and IQ2_XS grids: 8 halfs (16 bytes = 1 RGBA32Uint texel) per entry for 1 texture read instead of 2.
+static id<MTLTexture> makeGrids2(id<MTLDevice> device) {
+  std::vector<__fp16> values(kIqGrid2Texels * 8);
+  static_assert(kIqGrid2Iq2Xs * 8 == sizeof kIQ2SGrid &&
+                (kIqGrid2Texels - kIqGrid2Iq2Xs) * 8 == sizeof kIQ2XSGrid);
+  const auto *sBytes = reinterpret_cast<const uint8_t *>(kIQ2SGrid);
+  const auto *xsBytes = reinterpret_cast<const uint8_t *>(kIQ2XSGrid);
+  std::copy(sBytes, sBytes + sizeof kIQ2SGrid, values.begin() + kIqGrid2Iq2S * 8);
+  std::copy(xsBytes, xsBytes + sizeof kIQ2XSGrid, values.begin() + kIqGrid2Iq2Xs * 8);
+  constexpr NSUInteger rows = kIqGrid2Texels / kIqGridWidth;
+  MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint
+                                                                               width:kIqGridWidth
+                                                                              height:rows
+                                                                           mipmapped:NO];
+  d.storageMode = MTLStorageModeShared;
+  id<MTLTexture> t = [device newTextureWithDescriptor:d];
+  if (!t) throw std::runtime_error("packed grid texture allocation failed");
+  [t replaceRegion:MTLRegionMake2D(0, 0, kIqGridWidth, rows)
+       mipmapLevel:0
+         withBytes:values.data()
+       bytesPerRow:kIqGridWidth * 8 * sizeof(__fp16)];
+  return t;
+}
+
 Gpu::Gpu(const std::string &metallibPath) {
   device_ = MTLCreateSystemDefaultDevice();
   if (!device_) throw std::runtime_error("no Metal device");
@@ -48,10 +69,12 @@ Gpu::Gpu(const std::string &metallibPath) {
   if (!library_)
     throw std::runtime_error("cannot load " + metallibPath + ": " + (err.localizedDescription.UTF8String ?: "unknown error"));
   grids_ = makeGrids(device_);
+  grids2_ = makeGrids2(device_);
   residency_ = [device_ newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
   if (!residency_)
     throw std::runtime_error(std::string("no residency set: ") + (err.localizedDescription.UTF8String ?: "unknown error"));
   [residency_ addAllocation:grids_];
+  [residency_ addAllocation:grids2_];
   residencyDirty_ = true;
   [(id<MTLCommandQueue>)queue_ addResidencySet:residency_];
 }
