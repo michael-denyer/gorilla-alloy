@@ -71,6 +71,8 @@ jobs:
         run: ruby -c Formula/gorilla-alloy.rb
       - name: Check repository invariants
         run: python3 tools/check_repo_invariants.py
+      - name: Test that the invariants check catches past mistakes
+        run: python3 tools/invariants_test.py
 
   sanitizers:
     name: Sanitizers (Linux)

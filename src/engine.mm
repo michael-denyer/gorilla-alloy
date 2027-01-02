@@ -234,7 +234,9 @@ Engine::Engine(const std::string &gguf, const std::string &metallib, const Engin
   ple_.table = model_->tensor("per_layer_token_embd.weight").data;
   for (int i = 0; i < 3; ++i) ple_.mult[i] = mult[i];
   for (int i = 0; i < 16; ++i) ple_.offset[i] = uint32_t(offs[i]), ple_.vocab[i] = uint32_t(vocab[i]);
-  ple_.eos = model_->hasMeta("qwen4exp.ple.eos_token_id") ? uint32_t(model_->metaU("qwen4exp.ple.eos_token_id")) : 248044;
+  ple_.eos = model_->hasMeta("qwen4exp.ple.eos_token_id")
+                 ? uint32_t(model_->metaU("qwen4exp.ple.eos_token_id"))
+                 : kStopTokenEndOfText;
 
   const uint32_t ggufCtx = model_->hasMeta("qwen4exp.context_length")
                                ? uint32_t(model_->metaU("qwen4exp.context_length"))

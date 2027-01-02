@@ -1,6 +1,7 @@
 #include "reference.hpp"
 
 #include "dequant.hpp"
+#include "kernel_args.h"
 #include "model_shapes.hpp"
 
 #include <algorithm>
@@ -66,7 +67,7 @@ Model::Model(const GgufModel &m) : m_(m) {
   std::copy(mult.begin(), mult.end(), mult_.begin());
   std::copy(offs.begin(), offs.end(), offset_.begin());
   std::copy(voc.begin(), voc.end(), vocab_.begin());
-  eos_ = m.hasMeta("qwen4exp.ple.eos_token_id") ? uint32_t(m.metaU("qwen4exp.ple.eos_token_id")) : 248044;
+  eos_ = m.hasMeta("qwen4exp.ple.eos_token_id") ? uint32_t(m.metaU("qwen4exp.ple.eos_token_id")) : kStopTokenEndOfText;
   reset();
 }
 

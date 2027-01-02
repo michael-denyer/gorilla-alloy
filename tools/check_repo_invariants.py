@@ -96,13 +96,19 @@ def check_docs_ignore_parity(root: pathlib.Path = ROOT) -> list[str]:
 def check_sanitizer_test_coverage(root: pathlib.Path = ROOT) -> list[str]:
     errors: list[str] = []
     ci = read_text(".github/workflows/ci.yml", root)
+    job = re.search(r"^  sanitizers:\n(.*?)(?=^  \S|\Z)", ci, re.MULTILINE | re.DOTALL)
+    if not job:
+        return [".github/workflows/ci.yml: could not find the sanitizers job"]
+    script = re.sub(r"^\s*#.*\n", "", job.group(1), flags=re.MULTILINE).replace("\\\n", " ")
+    commands = [line.split() for line in script.splitlines()]
     for test_path in sorted((root / "tools").glob("*_test.cpp")):
         rel = test_path.relative_to(root).as_posix()
         if rel in MODEL_REQUIRED_CPP_TESTS:
             continue
-        if rel not in ci:
+        built = any(rel in c and "-fsanitize=address,undefined" in c for c in commands)
+        if not built or [f"build/{test_path.stem}"] not in commands:
             errors.append(
-                f"{rel}: pure-C++ test is not run in .github/workflows/ci.yml sanitizers job "
+                f"{rel}: pure-C++ test is not built and run in .github/workflows/ci.yml sanitizers job "
                 f"(add it there, or to MODEL_REQUIRED_CPP_TESTS if it requires the GGUF model)"
             )
     return errors
@@ -113,20 +119,17 @@ def check_stop_token_single_source(root: pathlib.Path = ROOT) -> list[str]:
     # Allow the canonical definition in src/kernel_args.h and synthetic JSON fixtures in parser_test.cpp.
     skip = {"src/kernel_args.h", "tools/parser_test.cpp"}
     pattern = re.compile(r"\b(kStop[AB]|248044|248046)\b")
-    for folder in ("src", "tools"):
+    for folder in ("src", "tools", "kernels", "fuzz"):
         base = root / folder
         if not base.is_dir():
             continue
         for path in sorted(base.iterdir()):
-            if path.suffix not in {".h", ".hpp", ".cpp", ".mm"}:
+            if path.suffix not in {".h", ".hpp", ".cpp", ".mm", ".metal"}:
                 continue
             rel = path.relative_to(root).as_posix()
             if rel in skip:
                 continue
             for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                # Allow GGUF metadata fallback for qwen4exp.ple.eos_token_id.
-                if "qwen4exp.ple.eos_token_id" in line:
-                    continue
                 if pattern.search(line):
                     errors.append(
                         f"{rel}:{lineno}: use isStopToken / kStopTokenEndOfText / kStopTokenImEnd "

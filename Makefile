@@ -30,6 +30,7 @@ tools: $(TOOLS)
 
 check-invariants:
 	python3 tools/check_repo_invariants.py
+	python3 tools/invariants_test.py
 
 $(BUILD) $(BUILD)/obj/src $(BUILD)/obj/tools:
 	mkdir -p $@
@@ -84,6 +85,7 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/verify_tree_test $(BUILD)/
 	python3 tools/cli_test.py $(BUILD)/gorilla-alloy
 	python3 tools/draft_train/test_train_helpers.py
 	python3 tools/check_repo_invariants.py
+	python3 tools/invariants_test.py
 	! GORILLA_ALLOY_METALLIB=$(BUILD)/macos26/gorilla-alloy.metallib $(BUILD)/gorilla-alloy --model $(GGUF) --no-cache greedy hi 1 2> $(BUILD)/macos26.err
 	grep 'wrong matrix products' $(BUILD)/macos26.err
 	$(BUILD)/layout_test $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib
