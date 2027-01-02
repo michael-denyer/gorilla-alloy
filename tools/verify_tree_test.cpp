@@ -160,7 +160,9 @@ int main() {
 
     LookupMatch tooShort{kLookupShortest - 1, agreed.tokens};
     observeLookup(sure, treeAgreed, tooShort, agreed.tokens, accShort);
-    check(accShort.rate(64, 0, LookupAgreement::Candidate) == baseCand,
+    // A short match would count as one of the shortest length.
+    check(accShort.rate(kLookupShortest, 0, LookupAgreement::Candidate) ==
+              LookupAcceptance().rate(kLookupShortest, 0, LookupAgreement::Candidate),
           "short lookup matches do not mutate LookupAcceptance");
   }
 
