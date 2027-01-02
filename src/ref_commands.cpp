@@ -258,8 +258,13 @@ int refDraftDump(const std::string &modelPath, const std::string &draftPath, con
                              formatCaptureLayers(draft.captureLayers()));
   draft.narrow = true;
   FilePtr f = openFile(path, "wb", "write");
+  const auto flush = [&] { // after every anchor, so an interrupted dump can still be replayed
+    if (std::fflush(f.get()) != 0 || std::ferror(f.get()))
+      throw std::runtime_error(std::string("failed to write ") + path);
+  };
   const uint32_t out[3] = {kLatticeMagic, promptLen, total};
   std::fwrite(out, 4, 3, f.get());
+  flush();
   for (uint32_t a = 0; a + 1 < total; ++a) {
     if (a >= promptLen) {
       draft.propose(td.tokens[a]);
@@ -278,7 +283,7 @@ int refDraftDump(const std::string &modelPath, const std::string &draftPath, con
       std::fwrite(ids, 4, 7 * 16, f.get());
       std::fwrite(logits, 4, 7 * 16, f.get());
       std::fwrite(edges, 4, 7 * 16 * 16, f.get());
-      std::fflush(f.get());
+      flush();
       std::fprintf(stderr, "anchor %u of %u\n", a, total - 2);
     }
     draft.addContext(a, &td.captures[uint64_t(a) * 5 * 2048]);
@@ -384,6 +389,9 @@ int replay(const char *targetPath, const char *latticePath, const TreePolicy &po
     ++cycles, accepted += n, drafted += uint32_t(t.tokens.size()) - 1;
     anchor += n + 1;
   }
+  if (anchor + 1 < td.tokens.size())
+    std::fprintf(stderr, "replay: %s ends before anchor %u of %zu, so the averages leave out the rest\n", latticePath,
+                 anchor, td.tokens.size() - 2);
   std::string name = policy.rows ? "tree of " + std::to_string(policy.rows) + " rows" : "chain of 7";
   if (policy.lookupRows) name += ", lookup up to " + std::to_string(policy.lookupRows);
   std::printf("%s: cycles %u  accepted/cycle %.2f  tokens/cycle %.2f  drafted/cycle %.1f  lookup rows in %u cycles, "

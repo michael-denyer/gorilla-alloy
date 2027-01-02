@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -80,10 +81,37 @@ def fifo_refused() -> tuple[bool, str]:
         pipe, port = os.path.join(folder, "model.gguf"), free.getsockname()[1]
         os.mkfifo(pipe)
         free.close()
-        command = [os.path.abspath(PROGRAM), "--model", pipe, "--draft", pipe, "serve", "--port", str(port)]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
-        ok = result.returncode == 1 and "not a non-empty regular file" in result.stderr
-        return ok, f"exit {result.returncode}: {result.stderr.strip()}"
+        # serve opens the draft first, and tokenize opens only the model.
+        serve = ["--model", pipe, "--draft", pipe, "serve", "--port", str(port)]
+        for arguments in (serve, ["tokenize", "hi", "--model", pipe]):
+            command = [os.path.abspath(PROGRAM), *arguments]
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
+            except subprocess.TimeoutExpired:
+                return False, f"{' '.join(arguments)}: still running after 5 s"
+            if result.returncode != 1 or "not a non-empty regular file" not in result.stderr:
+                return False, f"{' '.join(arguments)}: exit {result.returncode}: {result.stderr.strip()}"
+        return True, "by serve and by tokenize"
+
+
+def cut_lattices_reported() -> tuple[bool, str]:
+    """replay must say when a lattice dump ends before the target's tokens do."""
+    tokens, prompt = range(100, 110), 2
+    target = struct.pack("<3I", 0x44543451, prompt, len(tokens)) + struct.pack(f"<{len(tokens)}I", *tokens)
+    lattice = struct.pack("<112I", *range(112)) + bytes(4 * (112 + 7 * 256))
+    records = [struct.pack("<I", anchor) + lattice for anchor in range(prompt, len(tokens) - 1)]
+    with tempfile.TemporaryDirectory() as folder:
+        paths = [os.path.join(folder, name) for name in ("target", "whole", "cut")]
+        header = struct.pack("<3I", 0x4C443451, prompt, len(tokens))
+        for path, data in zip(paths, (target, header + b"".join(records), header + b"".join(records[:3])), strict=True):
+            with open(path, "wb") as f:
+                f.write(data)
+        said = []
+        for path in paths[1:]:
+            command = [os.path.abspath(PROGRAM), "replay", paths[0], path, "7", "0"]
+            result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
+            said.append(f"exit {result.returncode}: {result.stderr.strip()}")
+    return said[0] == "exit 0: " and "ends before anchor 5 of 8" in said[1], " | ".join(said)
 
 
 def main() -> int:
@@ -100,9 +128,10 @@ def main() -> int:
             outcome, ok = "still running after 5 s", False
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'} {' '.join(f'{k}={v}' for k, v in env.items())} {arguments}: {outcome}")
-    ok, detail = fifo_refused()
-    failed += not ok
-    print(f"{'PASS' if ok else 'FAIL'} FIFO refused cleanly: {detail}")
+    for name, check in (("FIFO refused cleanly", fifo_refused), ("cut lattice dump reported", cut_lattices_reported)):
+        ok, detail = check()
+        failed += not ok
+        print(f"{'PASS' if ok else 'FAIL'} {name}: {detail}")
     missing = unlisted()
     print(f"{'FAIL' if missing else 'PASS'} --help leaves out: {', '.join(missing) or 'nothing'}")
     return 1 if failed or missing else 0
