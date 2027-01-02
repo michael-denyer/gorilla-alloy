@@ -115,11 +115,39 @@ def check_sanitizer_test_coverage(root: pathlib.Path = ROOT) -> list[str]:
     return errors
 
 
+def check_stop_token_single_source(root: pathlib.Path = ROOT) -> list[str]:
+    errors: list[str] = []
+    # Allow the canonical definition in src/kernel_args.h and synthetic JSON fixtures in parser_test.cpp.
+    skip = {"src/kernel_args.h", "tools/parser_test.cpp"}
+    pattern = re.compile(r"\b(kStop[AB]|248044|248046)\b")
+    for folder in ("src", "tools"):
+        base = root / folder
+        if not base.is_dir():
+            continue
+        for path in sorted(base.iterdir()):
+            if path.suffix not in {".h", ".hpp", ".cpp", ".mm"}:
+                continue
+            rel = path.relative_to(root).as_posix()
+            if rel in skip:
+                continue
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                # Allow GGUF metadata fallback for qwen4exp.ple.eos_token_id.
+                if "qwen4exp.ple.eos_token_id" in line:
+                    continue
+                if pattern.search(line):
+                    errors.append(
+                        f"{rel}:{lineno}: use isStopToken / kStopTokenEndOfText / kStopTokenImEnd "
+                        f"from src/kernel_args.h instead of duplicating stop-token literals"
+                    )
+    return errors
+
+
 def main(root: pathlib.Path = ROOT) -> int:
     errors = [
         *check_version_parity(root),
         *check_docs_ignore_parity(root),
         *check_sanitizer_test_coverage(root),
+        *check_stop_token_single_source(root),
     ]
     if errors:
         for err in errors:
