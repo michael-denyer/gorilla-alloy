@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.4.2}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="${1:-$(awk -F':= *' '/^VERSION := / {print $2; exit}' "${ROOT}/Makefile")}"
+: "${VERSION:?could not read VERSION from Makefile}"
 NAME="gorilla-alloy-${VERSION}-arm64-macos"
 DIST="${ROOT}/dist"
 STAGE="$(mktemp -d)"

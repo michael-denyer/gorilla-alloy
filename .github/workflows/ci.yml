@@ -69,6 +69,8 @@ jobs:
         run: prek run --all-files --show-diff-on-failure
       - name: Check Homebrew formula syntax
         run: ruby -c Formula/gorilla-alloy.rb
+      - name: Check repository invariants
+        run: python3 tools/check_repo_invariants.py
 
   sanitizers:
     name: Sanitizers (Linux)
@@ -131,9 +133,11 @@ jobs:
           fi
       - name: Run clang-tidy on pure C++ sources
         run: |
+          version=$(awk -F':= *' '/^VERSION := / {print $2; exit}' Makefile)
+          [ -n "$version" ] || { echo "could not read VERSION from Makefile" >&2; exit 1; }
           clang-tidy --config-file=.clang-tidy \
             src/*.cpp tools/*.cpp \
-            -- -std=c++20 -Wall -Wextra -Wno-unused-parameter -DGORILLA_ALLOY_VERSION='"0.4.2"'
+            -- -std=c++20 -Wall -Wextra -Wno-unused-parameter -DGORILLA_ALLOY_VERSION="\"$version\""
 
   # Runs only what needs neither the 15 GB model nor a Metal 4 GPU. Run
   # `make test` on an Apple Silicon Mac for the kernel and decoding checks.
