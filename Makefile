@@ -23,8 +23,10 @@ GGUF := $(HOME)/.cache/huggingface/hub/models--oracomputing--Qwen4-35B-A3B-Ora-G
 DRAFT := $(HOME)/.cache/huggingface/hub/models--RedHatAI--Qwen4-35B-A3B-speculator.dflash2/snapshots/49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a/model.safetensors
 DRAFT_INCOAI := $(HOME)/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe/model.safetensors
 
-.PHONY: all check-invariants test test-full install dmg release-tarball clean
+.PHONY: all tools check-invariants test test-full install dmg release-tarball clean
 all: $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib
+
+tools: $(TOOLS)
 
 check-invariants:
 	python3 tools/check_repo_invariants.py

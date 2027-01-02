@@ -70,8 +70,57 @@ def check_version_parity(root: pathlib.Path = ROOT) -> list[str]:
     return errors
 
 
+MODEL_REQUIRED_CPP_TESTS = {
+    "tools/dequant_test.cpp": "requires the 15 GB GGUF model",
+    "tools/tok_test.cpp": "requires the 15 GB GGUF model",
+}
+
+
+def check_docs_ignore_parity(root: pathlib.Path = ROOT) -> list[str]:
+    errors: list[str] = []
+    ci = read_text(".github/workflows/ci.yml", root)
+    fuzz = read_text(".github/workflows/fuzz.yml", root)
+
+    ci_excludes = sorted(re.findall(r":\(exclude\)([^'\"\s]+)", ci))
+    m = re.search(r"paths-ignore:\s*\n((?:\s*-\s*['\"]?[^'\"\n]+['\"]?\s*\n)+)", fuzz)
+    if not m:
+        return [".github/workflows/fuzz.yml: could not parse pull_request paths-ignore list"]
+    fuzz_raw = [
+        line.split("-", 1)[1].strip().strip("'\"")
+        for line in m.group(1).splitlines()
+        if line.strip().startswith("-")
+    ]
+    # GitHub Actions uses `**.md` / `docs/**`; git pathspecs use `*.md` / `docs`.
+    fuzz_norm = sorted(p.replace("/**", "").replace("**", "*") for p in fuzz_raw)
+    if ci_excludes != fuzz_norm:
+        errors.append(
+            f"docs-only exclusion mismatch: ci.yml has {ci_excludes}, "
+            f"fuzz.yml normalizes to {fuzz_norm} (keep both lists in sync)"
+        )
+    return errors
+
+
+def check_sanitizer_test_coverage(root: pathlib.Path = ROOT) -> list[str]:
+    errors: list[str] = []
+    ci = read_text(".github/workflows/ci.yml", root)
+    for test_path in sorted((root / "tools").glob("*_test.cpp")):
+        rel = test_path.relative_to(root).as_posix()
+        if rel in MODEL_REQUIRED_CPP_TESTS:
+            continue
+        if rel not in ci:
+            errors.append(
+                f"{rel}: pure-C++ test is not run in .github/workflows/ci.yml sanitizers job "
+                f"(add it there, or to MODEL_REQUIRED_CPP_TESTS if it requires the GGUF model)"
+            )
+    return errors
+
+
 def main(root: pathlib.Path = ROOT) -> int:
-    errors = check_version_parity(root)
+    errors = [
+        *check_version_parity(root),
+        *check_docs_ignore_parity(root),
+        *check_sanitizer_test_coverage(root),
+    ]
     if errors:
         for err in errors:
             print(f"check_repo_invariants: {err}", file=sys.stderr)
