@@ -4,15 +4,20 @@
 #include "../src/chat_reply.hpp"
 #include "../src/http.hpp"
 #include "../src/json.hpp"
+#include "../src/model_queue.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <future>
+#include <optional>
 #include <random>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -527,6 +532,61 @@ void testMiscHelpers() {
   expectBody("Content-Length: 5\r\nContent-Length: 2", "conflicting Content-Length headers");
   for (const char *length : {"", "+5", "-0", "-18446744073709551611", "0x5", "5 5"})
     expectBody(std::string("Content-Length: ") + length, "invalid Content-Length");
+
+  // The header has to come within a second here. A chunked body that keeps coming gets longer.
+  const auto sendSlowly = [](const std::vector<std::string> &parts) {
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) return std::string("no socket pair");
+    std::thread client([&] {
+      for (const std::string &part : parts) {
+        if (!q4e::sendAll(fds[0], part)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      }
+      shutdown(fds[0], SHUT_WR);
+    });
+    q4e::HttpRequest got;
+    q4e::HttpError refused{};
+    const bool ok = q4e::readHttpRequest(fds[1], got, refused, 1);
+    shutdown(fds[1], SHUT_RD);
+    client.join();
+    close(fds[0]);
+    close(fds[1]);
+    return ok ? got.body : refused.message;
+  };
+  const std::string head = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n", x = "1\r\nx\r\n";
+  const std::string slowBody = sendSlowly({head + "\r\n", x, x, x, x, x, "0\r\n\r\n"});
+  check("readHttpRequest", slowBody == "xxxxx", "a slow chunked body: " + slowBody);
+  const std::string slowHead = sendSlowly({head, "A: 1\r\n", "B: 1\r\n", "C: 1\r\n", "D: 1\r\n", "\r\n0\r\n\r\n"});
+  check("readHttpRequest", slowHead == "empty or truncated HTTP request", "a slow header: " + slowHead);
+}
+
+// Requests get the model in the order in which they joined, also when their waits time out.
+void testModelQueue() {
+  using std::chrono::milliseconds;
+  q4e::ModelQueue queue;
+  std::optional<q4e::ModelQueue::Turn> running(std::in_place, queue);
+  check("model queue", running->waitFor(milliseconds(0)), "an empty queue makes nobody wait");
+  std::vector<int> served; // only the request that has the model writes here
+  std::vector<std::thread> requests;
+  for (int i = 0; i < 8; ++i) {
+    std::promise<void> joined;
+    std::future<void> hasJoined = joined.get_future();
+    requests.emplace_back([&queue, &served, i, joined = std::move(joined)]() mutable {
+      q4e::ModelQueue::Turn turn(queue);
+      joined.set_value();
+      if (i == 3) return; // its client is gone
+      while (!turn.waitFor(milliseconds(1 + i % 3))) {}
+      served.push_back(i);
+      std::this_thread::sleep_for(milliseconds(10));
+    });
+    hasJoined.wait();
+  }
+  std::this_thread::sleep_for(milliseconds(20));
+  running.reset();
+  for (std::thread &request : requests) request.join();
+  std::string order;
+  for (const int i : served) order += std::to_string(i);
+  check("model queue", order == "0124567", "served in the order " + order);
 }
 
 void testChatRequest() {
@@ -888,6 +948,20 @@ void testSecurityHardening() {
         "specific bind rejects localhost");
   check("sec:allowed-host-specific", q4e::isAllowedHost("host.docker.internal", "192.168.1.5", extra),
         "specific bind accepts allowed-host");
+
+  // Other spellings of an address are checked as the address that the server listens on.
+  const auto bound = [](const char *host) {
+    const int fd = q4e::bindListenSocket(host, 0);
+    const std::string address = q4e::boundHost(fd);
+    close(fd);
+    return address;
+  };
+  check("sec:bound-host", bound("0") == "0.0.0.0", "0 listens on " + bound("0"));
+  check("sec:bound-host", bound("127.1") == "127.0.0.1", "127.1 listens on " + bound("127.1"));
+  check("sec:bound-host", q4e::isAllowedHost("localhost:8123", bound("127.1")), "127.1 accepts localhost");
+  check("sec:bound-host", !q4e::isAllowedHost("evil.example", bound("127.1")), "127.1 rejects other names");
+  // An empty address would count as a wildcard, which accepts every name.
+  check("sec:bound-host", !refusal([] { (void)q4e::boundHost(-1); }).empty(), "no address must be an error");
 }
 
 } // namespace
@@ -899,6 +973,7 @@ int main() {
   testChunkedDecoder(rng);
   testSendQueue(rng);
   testMiscHelpers();
+  testModelQueue();
   testChatRequest();
   testSecurityHardening();
   testReplyBytes();

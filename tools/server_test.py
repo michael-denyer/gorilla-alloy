@@ -296,6 +296,28 @@ def check_abandoned_requests(host, port, base):
     return waits
 
 
+def check_full_queue(host, port, base):
+    """With 16 requests running or queued, the next one is refused before its body is parsed."""
+    held = [
+        start_chat(host, port, "Write a long essay about the ocean.", max_tokens=2000, stream=True) for _ in range(16)
+    ]
+    replies = []  # a reply that nobody keeps closes its connection
+    try:
+        for conn in held:
+            replies.append(conn.getresponse())
+            assert replies[-1].status == 200, "one of 16 requests was refused"
+        status, reply = http_req(base, "POST", "/v1/chat/completions", body="{bad json")
+        assert status == 503 and "too many" in reply["error"]["message"], f"17th request: {status} {reply}"
+    finally:
+        for open_one in (*replies, *held):
+            open_one.close()
+    deadline = time.monotonic() + 10.0
+    while (status := http_req(base, "POST", "/v1/chat/completions", body="{bad json")[0]) == 503:
+        assert time.monotonic() < deadline, "16 clients left and their requests still hold the slots"
+        time.sleep(0.05)
+    assert status == 400, f"expected 400 for bad JSON with a free slot, got {status}"
+
+
 def wait_until_ready(proc, base, timeout):
     """Wait for the model. Returns whether /health answered and /ready said 503 before it was there."""
     saw_health_pre = False
@@ -641,6 +663,7 @@ def check_limits_and_concurrency(host, port, base, model_id):
         s1, c_r1 = f1.result(timeout=60.0)
         s2, c_r2 = f2.result(timeout=60.0)
     assert s1 == 200 and s2 == 200 and c_r1["id"] != c_r2["id"], f"concurrent requests failed: {s1}, {s2}"
+    check_full_queue(host, port, base)
     cut = check_replies_are_utf8(host, port, base)
     check_reasoning(host, port, base)
     check_quoted_turn_markers(base)
@@ -775,13 +798,14 @@ def main():
             opt_resp = sock.recv(4096).decode("utf-8", errors="replace")
         assert "Access-Control-Allow-Headers: *, Authorization\r\n" in opt_resp, f"bad CORS preflight: {opt_resp!r}"
         raw_checks = [
-            (b"GET /health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n", b"403 "),
+            (b"GET /health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n", b"403 ", b"disallowed Host"),
             (
                 (
                     b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                     b"Transfer-Encoding: chunked\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0\r\n\r\n"
                 ),
                 b"400 ",
+                b"conflicting Transfer-Encoding",
             ),
             (
                 (
@@ -789,16 +813,18 @@ def main():
                     b"Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\nConnection: close\r\n\r\n0\r\n\r\n"
                 ),
                 b"400 ",
+                b"duplicate Transfer-Encoding",
             ),
         ]
-        for payload, want in raw_checks:
+        for payload, want, why in raw_checks:
             with socket.create_connection((args.host, port), timeout=5.0) as sock:
                 sock.sendall(payload)
                 resp = sock.recv(512)
             assert want in resp.split(b"\r\n", 1)[0], f"expected {want!r} for {payload!r}, got {resp[:80]!r}"
+            assert why in resp, f"expected {why!r} for {payload!r}, got {resp!r}"
         bomb = b"[" + b"0," * 100001 + b"0]"
-        st_b, _ = http_req(base, "POST", "/v1/chat/completions", body=bomb)
-        assert st_b == 400, f"expected 400 for JSON node bomb, got {st_b}"
+        st_b, r_b = http_req(base, "POST", "/v1/chat/completions", body=bomb)
+        assert st_b == 400 and "too many values" in r_b["error"]["message"], f"JSON node bomb: {st_b} {r_b}"
         st_s, _ = http_req(
             base,
             "POST",

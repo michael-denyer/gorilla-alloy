@@ -11,7 +11,7 @@ namespace q4e {
 
 inline constexpr size_t kMaxHeaderBytes = 64 * 1024;
 inline constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
-inline constexpr int kIoTimeoutSec = 30; // base timeout for headers and sends; body scales with Content-Length
+inline constexpr int kIoTimeoutSec = 30; // for the headers, and the least for a body or a send
 
 // Host header validation helpers for loopback / explicit --allowed-host checks.
 bool isLoopbackHost(const std::string &host);
@@ -50,8 +50,10 @@ bool decodeChunkedBody(std::string &raw, size_t pos, std::string &out, HttpError
 
 // Throws if it cannot listen there.
 int bindListenSocket(const std::string &host, uint16_t port);
+// The address a socket listens on, as digits: "0.0.0.0" for --host 0. Throws if it has none.
+std::string boundHost(int listenFd);
 // False with `err` set if the client does not send a whole request.
-bool readHttpRequest(int fd, HttpRequest &req, HttpError &err);
+bool readHttpRequest(int fd, HttpRequest &req, HttpError &err, int headerTimeoutSec = kIoTimeoutSec);
 
 // Sends all of it. Allows kIoTimeoutSec * 4 plus 1 s per 16 KiB of payload (a 16 KiB/s floor).
 bool sendAll(int fd, const std::string &s);

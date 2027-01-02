@@ -7,6 +7,7 @@
 #include "engine.hpp"
 #include "http.hpp"
 #include "json.hpp"
+#include "model_queue.hpp"
 #include "safetensors.hpp"
 #include "session.hpp"
 #include "tokenizer.hpp"
@@ -74,6 +75,7 @@ std::string deriveModelId(const std::string &path) {
 
 struct ServerState {
   ServerOptions opts;
+  std::string boundHost; // the address that opts.host stands for
   std::string corsHeaders;
   std::string modelId;
   int64_t createdAt = 0;
@@ -81,7 +83,7 @@ struct ServerState {
   std::atomic<bool> ready{false};
   std::atomic<bool> loadFailed{false};
 
-  std::timed_mutex inferMutex;
+  ModelQueue modelQueue;
   std::unique_ptr<Safetensors> draftWeights;
   std::unique_ptr<Engine> engine;
   std::unique_ptr<DraftModel> draft;
@@ -127,6 +129,13 @@ std::string makeRequestId(uint64_t seq) {
 void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) {
   if (!st.ready.load(std::memory_order_acquire)) {
     sendError(fd, 503, "service_unavailable", "model is still loading", st.corsHeaders);
+    return;
+  }
+
+  // Before the prompt is tokenized, which can take 70 times the memory of its text.
+  GenSlot genSlot{st};
+  if (!genSlot.tryAcquire()) {
+    sendError(fd, 503, "service_unavailable", "too many concurrent generation requests", st.corsHeaders);
     return;
   }
 
@@ -176,19 +185,13 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     const uint32_t maxAvail = st.engine->maxContext() - uint32_t(promptIds.size()) - Engine::kMaxRows;
     const uint32_t effectiveMax = std::min(req.maxTokens, maxAvail);
 
-    GenSlot genSlot{st};
-    if (!genSlot.tryAcquire()) {
-      sendError(fd, 503, "service_unavailable", "too many concurrent generation requests", st.corsHeaders);
-      return;
-    }
-
     ChatReply reply(req, makeRequestId(++st.reqCounter), int64_t(std::time(nullptr)), st.corsHeaders);
     if (!sendAll(fd, reply.start())) return;
 
     // Other requests wait while this one holds the model, so nothing below waits for the
-    // client until the lock is released. Poll briefly so dead queued clients drop their slot.
-    std::unique_lock<std::timed_mutex> lock(st.inferMutex, std::defer_lock);
-    while (!lock.try_lock_for(std::chrono::milliseconds(50))) {
+    // client until the turn is released. Poll briefly so dead queued clients drop their slot.
+    ModelQueue::Turn turn(st.modelQueue);
+    while (!turn.waitFor(std::chrono::milliseconds(50))) {
       if (clientGone(fd)) return;
       if (gStopRequested) {
         SendQueue errQ;
@@ -227,7 +230,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
     try {
       stats = st.session->generate(promptIds, effectiveMax, st.opts.policy, emitToken, req.sampling, clientStays);
     } catch (const std::exception &e) {
-      lock.unlock();
+      turn.release();
       std::fprintf(stderr, "gorilla-alloy serve: generation error: %s\n", e.what());
       if (!clientDisconnected) {
         unsent.append(reply.fail("internal server error"));
@@ -235,7 +238,7 @@ void handleChatCompletions(ServerState &st, int fd, const HttpRequest &httpReq) 
       }
       return;
     }
-    lock.unlock();
+    turn.release();
 
     if (clientDisconnected) return;
     unsent.append(reply.finish(stats));
@@ -268,7 +271,8 @@ void handleClient(ServerState &st, int fd) {
     sendError(fd, 400, "invalid_request_error", "missing Host header", st.corsHeaders);
     return;
   }
-  if (hostIt != req.headers.end() && !isAllowedHost(hostIt->second, st.opts.host, st.opts.allowedHosts)) {
+  if (hostIt != req.headers.end() && !isAllowedHost(hostIt->second, st.opts.host, st.opts.allowedHosts) &&
+      !isAllowedHost(hostIt->second, st.boundHost, st.opts.allowedHosts)) {
     sendError(fd, 403, "invalid_request_error", "disallowed Host header", st.corsHeaders);
     return;
   }
@@ -361,7 +365,8 @@ int runServer(const ServerOptions &options) {
   st.createdAt = int64_t(std::time(nullptr));
 
   const int listenFd = bindListenSocket(options.host, options.port);
-  if (!isLoopbackHost(options.host))
+  st.boundHost = boundHost(listenFd);
+  if (!isLoopbackHost(st.boundHost))
     std::fprintf(stderr, "gorilla-alloy serve: WARNING: bound to non-loopback host %s without authentication or TLS\n",
                  options.host.c_str());
   std::fprintf(stderr, "gorilla-alloy serve: listening on http://%s:%u (loading model %s ...)\n",
@@ -379,14 +384,11 @@ int runServer(const ServerOptions &options) {
         auto se = std::make_unique<Session>(*eng, *dr);
         auto tok = std::make_unique<Tokenizer>(eng->model());
         se->warmup(options.policy);
-        {
-          std::lock_guard<std::timed_mutex> lock(st.inferMutex);
-          st.draftWeights = std::move(dw);
-          st.engine = std::move(eng);
-          st.draft = std::move(dr);
-          st.session = std::move(se);
-          st.tokenizer = std::move(tok);
-        }
+        st.draftWeights = std::move(dw);
+        st.engine = std::move(eng);
+        st.draft = std::move(dr);
+        st.session = std::move(se);
+        st.tokenizer = std::move(tok);
         st.ready.store(true, std::memory_order_release);
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "gorilla-alloy serve: ready in %.2f s (model=%s, max_context=%u, rows=%u, lookup_rows=%u)\n",

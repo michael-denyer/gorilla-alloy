@@ -112,6 +112,8 @@ bool refuse(HttpError &err, int status, const char *message) {
   return false;
 }
 
+constexpr size_t kSlowestBody = 128 * 1024; // bytes a second
+
 bool isTokenChar(unsigned char c) {
   if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
   switch (c) {
@@ -332,8 +334,8 @@ void sendError(int fd, int status, const std::string &type, const std::string &m
   sendJson(fd, status, errorBody(type, message), extraHeaders);
 }
 
-bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kIoTimeoutSec);
+bool readHttpRequest(int fd, HttpRequest &req, HttpError &err, int headerTimeoutSec) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(headerTimeoutSec);
   std::string raw;
   size_t headerEnd = std::string::npos;
   while ((headerEnd = raw.find("\r\n\r\n")) == std::string::npos) {
@@ -355,8 +357,10 @@ bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
     if (auto it = req.headers.find("expect"); it != req.headers.end() && toLowerAscii(it->second) == "100-continue") {
       if (!sendAll(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return refuse(err, 400, "client closed before request body");
     }
+    // Its length is not known yet, so it gets the time of the largest body.
+    const auto bodyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(kMaxBodyBytes / kSlowestBody);
     return decodeChunkedBody(raw, bodyStart, req.body, err,
-                             [fd, deadline](std::string &buf) { return readSome(fd, buf, deadline); });
+                             [fd, bodyDeadline](std::string &buf) { return readSome(fd, buf, bodyDeadline); });
   }
 
   size_t contentLength = 0;
@@ -369,7 +373,7 @@ bool readHttpRequest(int fd, HttpRequest &req, HttpError &err) {
   if (auto it = req.headers.find("expect"); it != req.headers.end() && toLowerAscii(it->second) == "100-continue") {
     if (!sendAll(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return refuse(err, 400, "client closed before request body");
   }
-  const int64_t bodySec = std::max<int64_t>(kIoTimeoutSec, int64_t(contentLength / (128 * 1024)));
+  const int64_t bodySec = std::max<int64_t>(kIoTimeoutSec, int64_t(contentLength / kSlowestBody));
   const auto bodyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(bodySec);
   if (raw.capacity() < bodyStart + contentLength) raw.reserve(bodyStart + contentLength);
   while (raw.size() < bodyStart + contentLength) {
@@ -412,6 +416,17 @@ int bindListenSocket(const std::string &host, uint16_t port) {
   if (listenFd < 0)
     throw std::runtime_error("cannot bind " + host + ":" + portStr + ": " + std::strerror(lastErr));
   return listenFd;
+}
+
+std::string boundHost(int listenFd) {
+  struct sockaddr_storage addr {};
+  socklen_t len = sizeof addr;
+  char host[NI_MAXHOST];
+  auto *sa = reinterpret_cast<struct sockaddr *>(&addr);
+  if (::getsockname(listenFd, sa, &len) != 0 ||
+      ::getnameinfo(sa, len, host, sizeof host, nullptr, 0, NI_NUMERICHOST) != 0)
+    throw std::runtime_error("cannot tell which address the server listens on");
+  return host;
 }
 
 } // namespace q4e
