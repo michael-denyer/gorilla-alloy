@@ -168,7 +168,9 @@ struct DraftAcceptArgs {
 };
 
 // <|endoftext|> or <|im_end|>.
-inline bool isStopToken(u32 token) { return token == 248044 || token == 248046; }
+#define kStopTokenEndOfText 248044u
+#define kStopTokenImEnd 248046u
+inline bool isStopToken(u32 token) { return token == kStopTokenEndOfText || token == kStopTokenImEnd; }
 
 // The longest path of a verify tree along which each row holds the target's own next token and no stop token, at
 // most `most` rows. next[r] is the target's token after row r. Fills in `path` and returns its length. At

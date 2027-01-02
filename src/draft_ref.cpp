@@ -1,6 +1,7 @@
 #include "draft_ref.hpp"
 
 #include "dequant.hpp"
+#include "kernel_args.h"
 #include "model_shapes.hpp"
 
 #include <algorithm>
@@ -42,8 +43,6 @@ void rope(float *x, uint32_t pos, uint32_t dim) {
 }
 
 float silu(float x) { return x / (1.f + std::exp(-x)); }
-
-const uint32_t kStops[] = {248044, 248046};
 
 // Affine 4-bit codes in groups of G weights, each group with an FP16 step and offset.
 void quantize(float *w, uint64_t K, uint32_t G) {
@@ -275,7 +274,7 @@ std::vector<uint32_t> Draft::propose(uint32_t anchor) {
       const double score = lg[cand[c]] + edge(p, prev, cand[c]);
       if (score > bestScore) bestScore = score, best = cand[c];
     }
-    if (std::find(std::begin(kStops), std::end(kStops), best) != std::end(kStops)) {
+    if (isStopToken(best)) {
       open = false;
       continue;
     }

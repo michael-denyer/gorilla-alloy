@@ -23,8 +23,13 @@ GGUF := $(HOME)/.cache/huggingface/hub/models--oracomputing--Qwen4-35B-A3B-Ora-G
 DRAFT := $(HOME)/.cache/huggingface/hub/models--RedHatAI--Qwen4-35B-A3B-speculator.dflash2/snapshots/49ab9ca915c9e1feb7df30313b1c6b3fb42eba4a/model.safetensors
 DRAFT_INCOAI := $(HOME)/.cache/huggingface/hub/models--incoai--Qwen4-35B-A3B-DFlash2/snapshots/c5a9152602aa9af9165e518f1df3aa09688217fe/model.safetensors
 
-.PHONY: all test test-full install dmg release-tarball clean
+.PHONY: all tools check-invariants test test-full install dmg release-tarball clean
 all: $(BUILD)/gorilla-alloy $(BUILD)/gorilla-alloy.metallib
+
+tools: $(TOOLS)
+
+check-invariants:
+	python3 tools/check_repo_invariants.py
 
 $(BUILD) $(BUILD)/obj/src $(BUILD)/obj/tools:
 	mkdir -p $@
@@ -78,6 +83,7 @@ test: $(BUILD)/tok_test $(BUILD)/lookup_test $(BUILD)/verify_tree_test $(BUILD)/
 	$(BUILD)/dequant_prop_test
 	python3 tools/cli_test.py $(BUILD)/gorilla-alloy
 	python3 tools/draft_train/test_train_helpers.py
+	python3 tools/check_repo_invariants.py
 	! GORILLA_ALLOY_METALLIB=$(BUILD)/macos26/gorilla-alloy.metallib $(BUILD)/gorilla-alloy --model $(GGUF) --no-cache greedy hi 1 2> $(BUILD)/macos26.err
 	grep 'wrong matrix products' $(BUILD)/macos26.err
 	$(BUILD)/layout_test $(BUILD)/gorilla-alloy.metallib $(BUILD)/macos26/gorilla-alloy.metallib

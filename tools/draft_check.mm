@@ -12,6 +12,7 @@
 #include "../src/draft.hpp"
 #include "../src/draft_ref.hpp"
 #include "../src/encoder.hpp"
+#include "../src/kernel_args.h"
 #include "../src/tokenizer.hpp"
 
 #include <algorithm>
@@ -29,7 +30,7 @@ using namespace q4e;
 
 namespace {
 constexpr uint32_t P = DraftModel::kProposals, C = DraftModel::kCandidates, W = DraftModel::kCaptureWidth;
-constexpr uint32_t kRows = Engine::kMaxRows, kStops[] = {248044, 248046};
+constexpr uint32_t kRows = Engine::kMaxRows, kStops[] = {kStopTokenEndOfText, kStopTokenImEnd};
 // Of a lattice's largest value: about twice what a correct build reaches on LICENSE.
 constexpr double kReferenceLimit = 0.03;
 

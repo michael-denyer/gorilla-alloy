@@ -4,6 +4,7 @@
 #include "../src/draft.hpp"
 #include "../src/encoder.hpp"
 #include "../src/engine.hpp"
+#include "../src/kernel_args.h"
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
 #include "../src/speculate.hpp"
@@ -345,7 +346,7 @@ int main(int argc, char **argv) {
       std::vector<uint32_t> ids;
       while (true) {
         const uint32_t nxt = plainSampler.sampleRow(engine.s.logits, row, Engine::kVocab, ssp, rng);
-        if (ids.size() == 32 || nxt == 248044 || nxt == 248046) return ids;
+        if (ids.size() == 32 || isStopToken(nxt)) return ids;
         ids.push_back(nxt);
         engine.forward(&nxt, 1);
         engine.accept(1);
